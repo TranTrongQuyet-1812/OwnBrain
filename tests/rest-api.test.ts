@@ -738,4 +738,367 @@ describe("P3-03 REST API for Web UI (Q6 cookie sessions, CSRF, rate-limit, RBAC 
       await adapter.close();
     }
   });
+
+  it("blocks DB-read admin session forgery (forging HMAC from token_hash or replaying stored session_hash)", async () => {
+    const adapter = new SQLiteAdapter(":memory:");
+    await adapter.init();
+    const now = new Date("2026-12-04T10:00:00.000Z");
+
+    try {
+      const { token: adminToken, record: adminRecord } =
+        await createDeviceToken(
+          adapter,
+          {
+            name: "home-admin",
+            allowed_scenes: ["*"],
+            permissions: "admin",
+          },
+          { now },
+        );
+
+      const app = createHttpApp({
+        adapter,
+        now: () => now,
+        rateLimiter: new InMemoryAuthRateLimiter({ maxFailures: 50 }),
+      });
+
+      // Attacker reads `device_tokens` from DB backup / init-admin.sql / D1 dump
+      const dbTokens = await adapter.listTokens();
+      const leakedAdminRow = dbTokens.find((t) => t.id === adminRecord.id);
+      expect(leakedAdminRow).toBeDefined();
+      const leakedTokenHash = leakedAdminRow!.token_hash;
+
+      // Exact attack from P3-03 review: forge HMAC-signed cookie + CSRF token using token_hash from DB
+      const encoder = new TextEncoder();
+      const payloadJson = JSON.stringify({
+        tid: adminRecord.id,
+        exp: now.getTime() + 3600_000,
+        nonce: "deadbeef0123456789abcdef01234567",
+      });
+      const payloadB64 = Buffer.from(payloadJson, "utf8").toString("base64url");
+      const hmacKey = await crypto.subtle.importKey(
+        "raw",
+        encoder.encode(leakedTokenHash),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"],
+      );
+      const signHex = async (msg: string) => {
+        const buf = await crypto.subtle.sign("HMAC", hmacKey, encoder.encode(msg));
+        return Buffer.from(buf).toString("hex");
+      };
+      const forgedSig = await signHex(`sess:${payloadB64}`);
+      const forgedCsrf = await signHex(`csrf:${payloadB64}`);
+      const forgedCookie = `ownbrain_session=${payloadB64}.${forgedSig}`;
+
+      const forgedCreateRes = await app.fetch(
+        new Request("https://brain.example.com/api/tokens", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://brain.example.com",
+            Cookie: forgedCookie,
+            "X-CSRF-Token": forgedCsrf,
+          },
+          body: JSON.stringify({
+            name: "attacker-backdoor-admin",
+            allowed_scenes: ["*"],
+            permissions: "admin",
+          }),
+        }),
+      );
+      // Reading DB must NEVER allow forging a valid admin session!
+      expect(forgedCreateRes.status).toBe(401);
+
+      // Even after a real user logs in, stealing the raw SHA-256 hash of the cookie cannot authenticate
+      const realLogin = await app.fetch(
+        new Request("https://brain.example.com/api/auth/login", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://brain.example.com",
+          },
+          body: JSON.stringify({ token: adminToken }),
+        }),
+      );
+      expect(realLogin.status).toBe(200);
+      const realCookiePair = extractCookiePair(
+        realLogin.headers.get("Set-Cookie"),
+      );
+      const realCookieValue = realCookiePair.slice("ownbrain_session=".length);
+      const sha256Digest = Buffer.from(
+        await crypto.subtle.digest("SHA-256", encoder.encode(realCookieValue)),
+      ).toString("hex");
+
+      const replayHashAsCookie = await app.fetch(
+        new Request("https://brain.example.com/api/status", {
+          headers: { Cookie: `ownbrain_session=${sha256Digest}` },
+        }),
+      );
+      expect(replayHashAsCookie.status).toBe(401);
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("invalidates copied session cookies server-side upon POST /api/auth/logout", async () => {
+    const adapter = new SQLiteAdapter(":memory:");
+    await adapter.init();
+    const now = new Date("2026-12-04T10:00:00.000Z");
+
+    try {
+      const { token: adminToken } = await createDeviceToken(
+        adapter,
+        {
+          name: "home-admin",
+          allowed_scenes: ["*"],
+          permissions: "admin",
+        },
+        { now },
+      );
+
+      const app = createHttpApp({
+        adapter,
+        now: () => now,
+        rateLimiter: new InMemoryAuthRateLimiter({ maxFailures: 50 }),
+      });
+
+      const loginRes = await app.fetch(
+        new Request("https://brain.example.com/api/auth/login", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://brain.example.com",
+          },
+          body: JSON.stringify({ token: adminToken }),
+        }),
+      );
+      expect(loginRes.status).toBe(200);
+      const copiedCookie = extractCookiePair(loginRes.headers.get("Set-Cookie"));
+      const { csrf_token: copiedCsrf } = (await loginRes.json()) as {
+        csrf_token: string;
+      };
+
+      // Works before logout
+      expect(
+        (
+          await app.fetch(
+            new Request("https://brain.example.com/api/status", {
+              headers: { Cookie: copiedCookie },
+            }),
+          )
+        ).status,
+      ).toBe(200);
+
+      // Logout with valid CSRF
+      const logoutRes = await app.fetch(
+        new Request("https://brain.example.com/api/auth/logout", {
+          method: "POST",
+          headers: {
+            Origin: "https://brain.example.com",
+            Cookie: copiedCookie,
+            "X-CSRF-Token": copiedCsrf,
+          },
+        }),
+      );
+      expect(logoutRes.status).toBe(200);
+      expect(logoutRes.headers.get("Set-Cookie")).toMatch(/Max-Age=0/i);
+
+      // Replaying the copied cookie after logout MUST return 401 (both GET and POST)
+      expect(
+        (
+          await app.fetch(
+            new Request("https://brain.example.com/api/status", {
+              headers: { Cookie: copiedCookie },
+            }),
+          )
+        ).status,
+      ).toBe(401);
+
+      expect(
+        (
+          await app.fetch(
+            new Request("https://brain.example.com/api/tokens", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Origin: "https://brain.example.com",
+                Cookie: copiedCookie,
+                "X-CSRF-Token": copiedCsrf,
+              },
+              body: JSON.stringify({
+                name: "post-logout-token",
+                allowed_scenes: ["Work"],
+                permissions: "read",
+                expires_at: "2026-12-10T10:00:00.000Z",
+              }),
+            }),
+          )
+        ).status,
+      ).toBe(401);
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("enforces the 3650-day maximum token expiry on POST /api/tokens", async () => {
+    const adapter = new SQLiteAdapter(":memory:");
+    await adapter.init();
+    const now = new Date("2026-12-04T10:00:00.000Z");
+
+    try {
+      const { token: adminToken } = await createDeviceToken(
+        adapter,
+        {
+          name: "home-admin",
+          allowed_scenes: ["*"],
+          permissions: "admin",
+        },
+        { now },
+      );
+
+      const app = createHttpApp({
+        adapter,
+        now: () => now,
+      });
+
+      const year9999Res = await app.fetch(
+        new Request("https://brain.example.com/api/tokens", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            name: "too-long-token",
+            allowed_scenes: ["Work"],
+            permissions: "read",
+            expires_at: "9999-01-01T00:00:00.000Z",
+          }),
+        }),
+      );
+      expect(year9999Res.status).toBe(400);
+      const errBody = (await year9999Res.json()) as { code?: string };
+      expect(errBody.code).toBe("INVALID_EXPIRY");
+
+      const exactMaxRes = await app.fetch(
+        new Request("https://brain.example.com/api/tokens", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            name: "valid-10y-token",
+            allowed_scenes: ["Work"],
+            permissions: "read",
+            expires_at: new Date(
+              now.getTime() + 3650 * 24 * 60 * 60 * 1000,
+            ).toISOString(),
+          }),
+        }),
+      );
+      expect(exactMaxRes.status).toBe(201);
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("supports explicit publicUrl behind TLS reverse proxy without blindly trusting X-Forwarded-* headers", async () => {
+    const adapter = new SQLiteAdapter(":memory:");
+    await adapter.init();
+    const now = new Date("2026-12-04T10:00:00.000Z");
+
+    try {
+      const { token: adminToken } = await createDeviceToken(
+        adapter,
+        {
+          name: "home-admin",
+          allowed_scenes: ["*"],
+          permissions: "admin",
+        },
+        { now },
+      );
+
+      // 1. WITHOUT publicUrl: even if attacker spoofs X-Forwarded-Proto/Host, mismatching HTTPS Origin MUST be 403
+      const appWithoutPublicUrl = createHttpApp({
+        adapter,
+        now: () => now,
+      });
+      const spoofedForwardedRes = await appWithoutPublicUrl.fetch(
+        new Request("http://127.0.0.1:3777/api/auth/login", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://brain.tailnet.ts.net",
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "brain.tailnet.ts.net",
+          },
+          body: JSON.stringify({ token: adminToken }),
+        }),
+      );
+      expect(spoofedForwardedRes.status).toBe(403);
+
+      // 2. WITH explicit publicUrl (e.g. Tailscale serve / cloudflared / nginx TLS proxy):
+      const appWithPublicUrl = createHttpApp({
+        adapter,
+        now: () => now,
+        publicUrl: "https://brain.tailnet.ts.net/dashboard",
+      });
+
+      const proxyLoginRes = await appWithPublicUrl.fetch(
+        new Request("http://127.0.0.1:3777/api/auth/login", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://brain.tailnet.ts.net",
+          },
+          body: JSON.stringify({ token: adminToken }),
+        }),
+      );
+      expect(proxyLoginRes.status).toBe(200);
+      // Treated as same-origin (not cross-origin CORS)
+      expect(proxyLoginRes.headers.get("Access-Control-Allow-Origin")).toBeNull();
+      const proxyCookie = extractCookiePair(
+        proxyLoginRes.headers.get("Set-Cookie"),
+      );
+      const { csrf_token: proxyCsrf } = (await proxyLoginRes.json()) as {
+        csrf_token: string;
+      };
+
+      const proxyWriteRes = await appWithPublicUrl.fetch(
+        new Request("http://127.0.0.1:3777/api/memories", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://brain.tailnet.ts.net",
+            Cookie: proxyCookie,
+            "X-CSRF-Token": proxyCsrf,
+          },
+          body: JSON.stringify({
+            content: "Saved cleanly behind Tailscale HTTPS reverse proxy",
+            scene: "General",
+          }),
+        }),
+      );
+      expect(proxyWriteRes.status).toBe(201);
+
+      // Unknown Origin is STILL blocked even if X-Forwarded-* headers are spoofed to match evil.example
+      const evilProxyRes = await appWithPublicUrl.fetch(
+        new Request("http://127.0.0.1:3777/api/auth/login", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://evil.example",
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "evil.example",
+          },
+          body: JSON.stringify({ token: adminToken }),
+        }),
+      );
+      expect(evilProxyRes.status).toBe(403);
+    } finally {
+      await adapter.close();
+    }
+  });
 });

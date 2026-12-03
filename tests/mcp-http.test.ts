@@ -398,6 +398,11 @@ describe("MCP Streamable HTTP app (auth, scope, origin, rate-limit, size limit, 
       listTokens: () => adapter.listTokens(),
       revokeToken: (id, at) => adapter.revokeToken(id, at),
       touchTokenLastUsed: (id, at) => adapter.touchTokenLastUsed(id, at),
+      createWebSession: (r) => adapter.createWebSession(r),
+      getWebSessionByHash: (h) => adapter.getWebSessionByHash(h),
+      deleteWebSessionByHash: (h) => adapter.deleteWebSessionByHash(h),
+      deleteWebSessionsByTokenId: (id) => adapter.deleteWebSessionsByTokenId(id),
+      deleteExpiredWebSessions: (at) => adapter.deleteExpiredWebSessions(at),
     };
 
     const loggedErrors: string[] = [];
@@ -721,6 +726,26 @@ describe("ownbrain start CLI command", () => {
 
     stdout = "";
     stderr = "";
+    const badPublicUrlCode = await runCli(
+      ["start", "--public-url", "ftp://invalid.example"],
+      {
+        io: {
+          stdout: (c) => {
+            stdout += c;
+          },
+          stderr: (c) => {
+            stderr += c;
+          },
+        },
+        env: { OWNBRAIN_LANG: "vi" },
+      },
+    );
+    expect(badPublicUrlCode).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toContain("ftp://invalid.example");
+
+    stdout = "";
+    stderr = "";
     const helpCode = await runCli(["start", "--help"], {
       io: {
         stdout: (c) => {
@@ -735,5 +760,6 @@ describe("ownbrain start CLI command", () => {
     expect(helpCode).toBe(0);
     expect(stderr).toBe("");
     expect(stdout).toContain("ownbrain start");
+    expect(stdout).toContain("--public-url");
   });
 });

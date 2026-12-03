@@ -6,6 +6,7 @@ import {
   type MemorySearchResult,
   type MemoryType,
   type TokenPermission,
+  type WebSession,
 } from "../core/index.js";
 
 export type SqlParam = string | number | null;
@@ -201,6 +202,16 @@ export function mapTokenRow(row: SqlRow): DeviceToken {
     expires_at: row.expires_at == null ? null : String(row.expires_at),
     revoked_at: row.revoked_at == null ? null : String(row.revoked_at),
     last_used_at: row.last_used_at == null ? null : String(row.last_used_at),
+    created_at: String(row.created_at),
+  };
+}
+
+export function mapWebSessionRow(row: SqlRow): WebSession {
+  return {
+    id: String(row.id),
+    session_hash: String(row.session_hash),
+    token_id: String(row.token_id),
+    expires_at: String(row.expires_at),
     created_at: String(row.created_at),
   };
 }

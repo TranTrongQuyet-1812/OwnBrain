@@ -18,12 +18,15 @@ export const en = {
     "  -h, --help        Show help",
   ].join("\n"),
   startUsage: [
-    "Usage: ownbrain start [--host <host>] [--port <port>] [--origins <o1,o2>] [--db <path>] [--lang <en|vi>]",
+    "Usage: ownbrain start [--host <host>] [--port <port>] [--public-url <url>] [--origins <o1,o2>] [--db <path>] [--lang <en|vi>]",
     "",
-    "Starts the OwnBrain stateless MCP Streamable HTTP server (POST /mcp).",
+    "Starts the OwnBrain stateless MCP Streamable HTTP & Web UI API server.",
     "Defaults to listening on 127.0.0.1:3777 (override with --host/--port or OWNBRAIN_HOST/OWNBRAIN_PORT).",
+    "Behind a TLS reverse proxy (Tailscale serve, cloudflared, nginx), set --public-url or OWNBRAIN_PUBLIC_URL to your HTTPS URL.",
   ].join("\n"),
   invalidPort: "Invalid --port value: {port}. Must be an integer from 0 to 65535.",
+  invalidPublicUrl:
+    "Invalid --public-url / OWNBRAIN_PUBLIC_URL value: {url}. Must be a valid http:// or https:// URL.",
   startListening: "OwnBrain MCP HTTP server listening at http://{host}:{port}/mcp",
   startNoTokensHint:
     'Warning: No active device tokens exist yet. Create one first with: ownbrain token create --name "home-pc" --scenes "*" --permissions admin',

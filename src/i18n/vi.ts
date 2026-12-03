@@ -20,12 +20,15 @@ export const vi: Messages = {
     "  -h, --help        Xem hướng dẫn",
   ].join("\n"),
   startUsage: [
-    "Cách dùng: ownbrain start [--host <địa chỉ>] [--port <cổng>] [--origins <o1,o2>] [--db <đường dẫn>] [--lang <en|vi>]",
+    "Cách dùng: ownbrain start [--host <địa chỉ>] [--port <cổng>] [--public-url <url>] [--origins <o1,o2>] [--db <đường dẫn>] [--lang <en|vi>]",
     "",
-    "Khởi chạy OwnBrain MCP Streamable HTTP server stateless (POST /mcp).",
+    "Khởi chạy OwnBrain MCP Streamable HTTP & Web UI API server stateless.",
     "Mặc định chỉ nghe trên 127.0.0.1:3777 (đổi bằng --host/--port hoặc OWNBRAIN_HOST/OWNBRAIN_PORT).",
+    "Khi chạy sau reverse proxy TLS (Tailscale serve, cloudflared, nginx), đặt --public-url hoặc OWNBRAIN_PUBLIC_URL bằng URL HTTPS bên ngoài.",
   ].join("\n"),
   invalidPort: "Giá trị --port không hợp lệ: {port}. Phải là số nguyên từ 0 đến 65535.",
+  invalidPublicUrl:
+    "Giá trị --public-url / OWNBRAIN_PUBLIC_URL không hợp lệ: {url}. Phải là URL http:// hoặc https:// hợp lệ.",
   startListening: "OwnBrain MCP HTTP server đang lắng nghe tại http://{host}:{port}/mcp",
   startNoTokensHint:
     'Cảnh báo: Chưa có token thiết bị nào đang hoạt động. Hãy tạo token trước bằng: ownbrain token create --name "home-pc" --scenes "*" --permissions admin',

@@ -7,6 +7,7 @@ import {
   type BatchCreateMemoriesResult,
   type CreateDeviceTokenRecord,
   type CreateMemoryRecord,
+  type CreateWebSessionRecord,
   type DeviceToken,
   type ListMemoriesQuery,
   type ListMemoriesResult,
@@ -16,6 +17,7 @@ import {
   type SearchMemoriesQuery,
   type StorageAdapter,
   type UpdateMemoryRecord,
+  type WebSession,
 } from "../core/index.js";
 import {
   buildFtsMatchQuery,
@@ -25,6 +27,7 @@ import {
   isDuplicateMemoryConstraintError,
   mapMemoryRow,
   mapTokenRow,
+  mapWebSessionRow,
   rankSearchRows,
   type SqlParam,
   type SqlRow,
@@ -36,6 +39,9 @@ const MEMORY_COLUMNS =
 
 const TOKEN_COLUMNS =
   "id, name, token_hash, allowed_scenes, permissions, expires_at, revoked_at, last_used_at, created_at";
+
+const WEB_SESSION_COLUMNS =
+  "id, session_hash, token_id, expires_at, created_at";
 
 const INIT_BUSY_MAX_ATTEMPTS = 20;
 
@@ -611,12 +617,25 @@ export class SQLiteAdapter implements StorageAdapter {
 
   async revokeToken(id: string, revokedAt: string): Promise<boolean> {
     const db = this.requireDb();
-    const info = db
-      .prepare(
-        "UPDATE device_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-      )
-      .run(revokedAt, id);
-    return Number(info.changes) > 0;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const info = db
+        .prepare(
+          "UPDATE device_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+        )
+        .run(revokedAt, id);
+      // Immediately terminate every web session linked to this token.
+      db.prepare("DELETE FROM web_sessions WHERE token_id = ?").run(id);
+      db.exec("COMMIT");
+      return Number(info.changes) > 0;
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure.
+      }
+      throw err;
+    }
   }
 
   async touchTokenLastUsed(id: string, usedAt: string): Promise<void> {
@@ -625,5 +644,55 @@ export class SQLiteAdapter implements StorageAdapter {
       usedAt,
       id,
     );
+  }
+
+  async createWebSession(record: CreateWebSessionRecord): Promise<WebSession> {
+    const db = this.requireDb();
+    db.prepare(
+      `INSERT INTO web_sessions (
+        id, session_hash, token_id, expires_at, created_at
+      ) VALUES (?, ?, ?, ?, ?)`,
+    ).run(
+      record.id,
+      record.session_hash,
+      record.token_id,
+      record.expires_at,
+      record.created_at,
+    );
+    return { ...record };
+  }
+
+  async getWebSessionByHash(sessionHash: string): Promise<WebSession | null> {
+    const db = this.requireDb();
+    const row = db
+      .prepare(
+        `SELECT ${WEB_SESSION_COLUMNS} FROM web_sessions WHERE session_hash = ?`,
+      )
+      .get(sessionHash) as SqlRow | undefined;
+    return row ? mapWebSessionRow(row) : null;
+  }
+
+  async deleteWebSessionByHash(sessionHash: string): Promise<boolean> {
+    const db = this.requireDb();
+    const info = db
+      .prepare("DELETE FROM web_sessions WHERE session_hash = ?")
+      .run(sessionHash);
+    return Number(info.changes) > 0;
+  }
+
+  async deleteWebSessionsByTokenId(tokenId: string): Promise<number> {
+    const db = this.requireDb();
+    const info = db
+      .prepare("DELETE FROM web_sessions WHERE token_id = ?")
+      .run(tokenId);
+    return Number(info.changes);
+  }
+
+  async deleteExpiredWebSessions(nowIso: string): Promise<number> {
+    const db = this.requireDb();
+    const info = db
+      .prepare("DELETE FROM web_sessions WHERE expires_at <= ?")
+      .run(nowIso);
+    return Number(info.changes);
   }
 }

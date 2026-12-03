@@ -810,5 +810,54 @@ export function runStorageAdapterContractTests(
       });
       expect(fallbackHits.map((h) => h.memory.id)).toEqual(["long_punct_1"]);
     });
+
+    it("manages web_sessions lifecycle and purges sessions when revoking the parent token", async () => {
+      const tokenA = await adapter.createToken(makeToken({ id: "tok_sess_a" }));
+      const tokenB = await adapter.createToken(makeToken({ id: "tok_sess_b" }));
+
+      const s1 = await adapter.createWebSession({
+        id: "ses_1",
+        session_hash: "a".repeat(64),
+        token_id: tokenA.id,
+        expires_at: "2026-12-03T11:00:00.000Z",
+        created_at: "2026-12-03T10:00:00.000Z",
+      });
+      const s2 = await adapter.createWebSession({
+        id: "ses_2",
+        session_hash: "b".repeat(64),
+        token_id: tokenA.id,
+        expires_at: "2026-12-03T12:00:00.000Z",
+        created_at: "2026-12-03T10:00:00.000Z",
+      });
+      const s3 = await adapter.createWebSession({
+        id: "ses_3",
+        session_hash: "c".repeat(64),
+        token_id: tokenB.id,
+        expires_at: "2026-12-03T13:00:00.000Z",
+        created_at: "2026-12-03T10:00:00.000Z",
+      });
+
+      expect(await adapter.getWebSessionByHash(s1.session_hash)).toEqual(s1);
+      expect(await adapter.getWebSessionByHash("f".repeat(64))).toBeNull();
+
+      // Sweep expired sessions (s1 expired at 11:00)
+      expect(
+        await adapter.deleteExpiredWebSessions("2026-12-03T11:30:00.000Z"),
+      ).toBe(1);
+      expect(await adapter.getWebSessionByHash(s1.session_hash)).toBeNull();
+      expect(await adapter.getWebSessionByHash(s2.session_hash)).toEqual(s2);
+
+      // Revoking tokenA must purge remaining web_sessions for tokenA without affecting tokenB
+      expect(
+        await adapter.revokeToken(tokenA.id, "2026-12-03T11:35:00.000Z"),
+      ).toBe(true);
+      expect(await adapter.getWebSessionByHash(s2.session_hash)).toBeNull();
+      expect(await adapter.getWebSessionByHash(s3.session_hash)).toEqual(s3);
+
+      // Server-side logout deletion by hash
+      expect(await adapter.deleteWebSessionByHash(s3.session_hash)).toBe(true);
+      expect(await adapter.deleteWebSessionByHash(s3.session_hash)).toBe(false);
+      expect(await adapter.getWebSessionByHash(s3.session_hash)).toBeNull();
+    });
   });
 }

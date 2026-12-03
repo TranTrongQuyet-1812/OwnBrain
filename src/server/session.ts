@@ -1,18 +1,18 @@
 import type { AuthContext, DeviceToken, StorageAdapter } from "../core/index.js";
 
 export const SESSION_COOKIE_NAME = "ownbrain_session";
+export const SESSION_ID_PREFIX = "obs_";
 export const DEFAULT_SESSION_TTL_SECONDS = 3600; // 1 hour
 
+const SESSION_RANDOM_BYTES = 32; // 256-bit entropy
+const SESSION_ROW_ID_BYTES = 12;
+const RAW_SESSION_PATTERN = /^obs_[A-Za-z0-9_-]{43}$/;
+const BASE64URL_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
 
-interface SessionPayload {
-  tid: string;
-  exp: number;
-  nonce: string;
-}
-
-export interface SignedSession {
+export interface IssuedWebSession {
   cookieValue: string;
   csrfToken: string;
   expiresAt: string;
@@ -33,50 +33,51 @@ function bytesToHex(bytes: Uint8Array): string {
   return hex;
 }
 
-function toBase64Url(input: string): string {
-  const bytes = textEncoder.encode(input);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]!);
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i] ?? 0;
+    const b1 = bytes[i + 1] ?? 0;
+    const b2 = bytes[i + 2] ?? 0;
+    const remaining = bytes.length - i;
 
-function fromBase64Url(input: string): string | null {
-  try {
-    const padded = input.replace(/-/g, "+").replace(/_/g, "/");
-    const padLen = (4 - (padded.length % 4)) % 4;
-    const binary = atob(padded + "=".repeat(padLen));
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
+    out += BASE64URL_ALPHABET[b0 >> 2];
+    out += BASE64URL_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)];
+    if (remaining > 1) {
+      out += BASE64URL_ALPHABET[((b1 & 0x0f) << 2) | (b2 >> 6)];
     }
-    return textDecoder.decode(bytes);
-  } catch {
-    return null;
+    if (remaining > 2) {
+      out += BASE64URL_ALPHABET[b2 & 0x3f];
+    }
   }
+  return out;
 }
 
-function randomHex(byteLength: number): string {
-  const bytes = new Uint8Array(byteLength);
+function generateRawSessionId(): string {
+  const bytes = new Uint8Array(SESSION_RANDOM_BYTES);
   crypto.getRandomValues(bytes);
-  return bytesToHex(bytes);
+  return `${SESSION_ID_PREFIX}${bytesToBase64Url(bytes)}`;
 }
 
-async function hmacSha256Hex(keyMaterial: string, data: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    textEncoder.encode(keyMaterial),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const sig = await crypto.subtle.sign("HMAC", key, textEncoder.encode(data));
-  return bytesToHex(new Uint8Array(sig));
+function generateSessionRowId(): string {
+  const bytes = new Uint8Array(SESSION_ROW_ID_BYTES);
+  crypto.getRandomValues(bytes);
+  return `ses_${bytesToHex(bytes)}`;
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(input));
+  return bytesToHex(new Uint8Array(digest));
+}
+
+async function deriveCsrfToken(rawSessionId: string): Promise<string> {
+  // Derived with domain separation from the raw cookie secret (never stored in DB),
+  // so reading the DB yields neither the cookie nor a valid CSRF token.
+  return sha256Hex(`csrf:${rawSessionId}`);
 }
 
 /**
- * Constant-time string comparison for fixed-format hex MACs / CSRF tokens.
+ * Constant-time string comparison for fixed-format hex digests / CSRF tokens.
  */
 export function constantTimeEqual(a: string, b: string): boolean {
   const aBytes = textEncoder.encode(a);
@@ -115,42 +116,61 @@ export function buildClearSessionCookieHeader(): string {
 }
 
 /**
- * Issues a short-lived signed session cookie (`HttpOnly; Secure; SameSite=Strict; Path=/api`)
- * keyed by the server-side `token_hash` (never places the raw token or `token_hash` inside
- * the cookie). Because verification re-reads the backing token on every request, revoking
- * the token immediately kills every session derived from it.
+ * Issues a short-lived server-backed session (`HttpOnly; Secure; SameSite=Strict; Path=/api`).
+ * Generates a 256-bit cryptographically random session secret and persists ONLY its SHA-256 hash
+ * in `web_sessions` — so read-only access to the database or backups can never forge a session.
  */
-export async function signSessionCookie(
+export async function createWebSessionCookie(
+  adapter: StorageAdapter,
   tokenRecord: DeviceToken,
   now: Date,
   ttlSeconds = DEFAULT_SESSION_TTL_SECONDS,
-): Promise<SignedSession> {
-  const expMs = now.getTime() + ttlSeconds * 1000;
-  const payload: SessionPayload = {
-    tid: tokenRecord.id,
-    exp: expMs,
-    nonce: randomHex(16),
-  };
-  const payloadB64 = toBase64Url(JSON.stringify(payload));
-  const sig = await hmacSha256Hex(tokenRecord.token_hash, `sess:${payloadB64}`);
-  const csrfToken = await hmacSha256Hex(
-    tokenRecord.token_hash,
-    `csrf:${payloadB64}`,
-  );
-  const cookieValue = `${payloadB64}.${sig}`;
-  const setCookieHeader = `${SESSION_COOKIE_NAME}=${cookieValue}; HttpOnly; Secure; SameSite=Strict; Path=/api; Max-Age=${ttlSeconds}`;
+): Promise<IssuedWebSession> {
+  const nowIso = now.toISOString();
+  const expiresAt = new Date(now.getTime() + ttlSeconds * 1000).toISOString();
+
+  // Opportunistically sweep expired sessions so the table stays bounded.
+  await adapter.deleteExpiredWebSessions(nowIso);
+
+  const rawSessionId = generateRawSessionId();
+  const sessionHash = await sha256Hex(rawSessionId);
+  const csrfToken = await deriveCsrfToken(rawSessionId);
+
+  await adapter.createWebSession({
+    id: generateSessionRowId(),
+    session_hash: sessionHash,
+    token_id: tokenRecord.id,
+    expires_at: expiresAt,
+    created_at: nowIso,
+  });
+
+  const setCookieHeader = `${SESSION_COOKIE_NAME}=${rawSessionId}; HttpOnly; Secure; SameSite=Strict; Path=/api; Max-Age=${ttlSeconds}`;
 
   return {
-    cookieValue,
+    cookieValue: rawSessionId,
     csrfToken,
-    expiresAt: new Date(expMs).toISOString(),
+    expiresAt,
     setCookieHeader,
   };
 }
 
 /**
- * Verifies a session cookie against live storage on EVERY request:
- * - Rejects malformed, tampered, or expired cookies.
+ * Invalidates a session server-side so copied cookies cannot be replayed after logout.
+ */
+export async function revokeWebSession(
+  adapter: StorageAdapter,
+  cookieValue: string,
+): Promise<boolean> {
+  if (!RAW_SESSION_PATTERN.test(cookieValue)) {
+    return false;
+  }
+  const sessionHash = await sha256Hex(cookieValue);
+  return adapter.deleteWebSessionByHash(sessionHash);
+}
+
+/**
+ * Verifies a session cookie against `web_sessions` AND live `device_tokens` on EVERY request:
+ * - Rejects malformed, unknown, logged-out, or expired cookies.
  * - Rejects immediately if the backing `device_tokens` row was revoked or expired.
  * - Returns a fresh `AuthContext` matching the backing token's live permissions & scenes.
  */
@@ -159,45 +179,32 @@ export async function verifySessionCookie(
   cookieValue: string,
   now: Date,
 ): Promise<VerifiedSession | null> {
-  const dotIdx = cookieValue.indexOf(".");
-  if (dotIdx <= 0 || dotIdx !== cookieValue.lastIndexOf(".")) {
-    return null;
-  }
-  const payloadB64 = cookieValue.slice(0, dotIdx);
-  const providedSig = cookieValue.slice(dotIdx + 1);
-  if (!payloadB64 || !providedSig) {
+  if (!RAW_SESSION_PATTERN.test(cookieValue)) {
     return null;
   }
 
-  const decodedText = fromBase64Url(payloadB64);
-  if (!decodedText) {
+  const sessionHash = await sha256Hex(cookieValue);
+  const sessionRow = await adapter.getWebSessionByHash(sessionHash);
+  if (!sessionRow) {
+    return null;
+  }
+  if (!constantTimeEqual(sessionRow.session_hash, sessionHash)) {
     return null;
   }
 
-  let payload: Partial<SessionPayload>;
-  try {
-    payload = JSON.parse(decodedText) as Partial<SessionPayload>;
-  } catch {
-    return null;
-  }
-
-  if (
-    typeof payload.tid !== "string" ||
-    typeof payload.exp !== "number" ||
-    typeof payload.nonce !== "string"
-  ) {
-    return null;
-  }
-  if (!Number.isFinite(payload.exp) || payload.exp <= now.getTime()) {
+  const sessionExpMs = Date.parse(sessionRow.expires_at);
+  if (Number.isNaN(sessionExpMs) || sessionExpMs <= now.getTime()) {
+    await adapter.deleteWebSessionByHash(sessionHash);
     return null;
   }
 
   const tokens = await adapter.listTokens();
-  const tokenRecord = tokens.find((t) => t.id === payload.tid);
+  const tokenRecord = tokens.find((t) => t.id === sessionRow.token_id);
   if (!tokenRecord) {
     return null;
   }
   if (tokenRecord.revoked_at !== null) {
+    await adapter.deleteWebSessionsByTokenId(tokenRecord.id);
     return null;
   }
   if (tokenRecord.allowed_scenes.length === 0) {
@@ -220,19 +227,7 @@ export async function verifySessionCookie(
     }
   }
 
-  const expectedSig = await hmacSha256Hex(
-    tokenRecord.token_hash,
-    `sess:${payloadB64}`,
-  );
-  if (!constantTimeEqual(expectedSig, providedSig)) {
-    return null;
-  }
-
-  const csrfToken = await hmacSha256Hex(
-    tokenRecord.token_hash,
-    `csrf:${payloadB64}`,
-  );
-
+  const csrfToken = await deriveCsrfToken(cookieValue);
   const auth: AuthContext = {
     tokenId: tokenRecord.id,
     name: tokenRecord.name,
@@ -244,6 +239,6 @@ export async function verifySessionCookie(
   return {
     auth,
     csrfToken,
-    expiresAt: new Date(payload.exp).toISOString(),
+    expiresAt: sessionRow.expires_at,
   };
 }

@@ -3,6 +3,7 @@ import {
   type BatchCreateMemoriesResult,
   type CreateDeviceTokenRecord,
   type CreateMemoryRecord,
+  type CreateWebSessionRecord,
   type DeviceToken,
   type ListMemoriesQuery,
   type ListMemoriesResult,
@@ -12,6 +13,7 @@ import {
   type SearchMemoriesQuery,
   type StorageAdapter,
   type UpdateMemoryRecord,
+  type WebSession,
 } from "../core/index.js";
 import {
   buildFtsMatchQuery,
@@ -21,6 +23,7 @@ import {
   isDuplicateMemoryConstraintError,
   mapMemoryRow,
   mapTokenRow,
+  mapWebSessionRow,
   rankSearchRows,
   type SqlParam,
   type SqlRow,
@@ -32,6 +35,9 @@ const MEMORY_COLUMNS =
 
 const TOKEN_COLUMNS =
   "id, name, token_hash, allowed_scenes, permissions, expires_at, revoked_at, last_used_at, created_at";
+
+const WEB_SESSION_COLUMNS =
+  "id, session_hash, token_id, expires_at, created_at";
 
 /**
  * Structural subset of Cloudflare Workers `D1Database` so `D1Adapter` stays
@@ -534,13 +540,18 @@ export class D1Adapter implements StorageAdapter {
   }
 
   async revokeToken(id: string, revokedAt: string): Promise<boolean> {
-    const res = await this.db
-      .prepare(
-        "UPDATE device_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL RETURNING id",
-      )
-      .bind(revokedAt, id)
-      .all<SqlRow>();
-    return res.results.length > 0;
+    // Atomically mark token revoked and purge all web sessions tied to it in one D1 batch query.
+    const [updateRes] = await this.db.batch<SqlRow>([
+      this.db
+        .prepare(
+          "UPDATE device_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL RETURNING id",
+        )
+        .bind(revokedAt, id),
+      this.db
+        .prepare("DELETE FROM web_sessions WHERE token_id = ?")
+        .bind(id),
+    ]);
+    return (updateRes?.results.length ?? 0) > 0;
   }
 
   async touchTokenLastUsed(id: string, usedAt: string): Promise<void> {
@@ -548,5 +559,57 @@ export class D1Adapter implements StorageAdapter {
       .prepare("UPDATE device_tokens SET last_used_at = ? WHERE id = ?")
       .bind(usedAt, id)
       .run();
+  }
+
+  async createWebSession(record: CreateWebSessionRecord): Promise<WebSession> {
+    await this.db
+      .prepare(
+        `INSERT INTO web_sessions (
+          id, session_hash, token_id, expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        record.id,
+        record.session_hash,
+        record.token_id,
+        record.expires_at,
+        record.created_at,
+      )
+      .run();
+    return { ...record };
+  }
+
+  async getWebSessionByHash(sessionHash: string): Promise<WebSession | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT ${WEB_SESSION_COLUMNS} FROM web_sessions WHERE session_hash = ?`,
+      )
+      .bind(sessionHash)
+      .first<SqlRow>();
+    return row ? mapWebSessionRow(row) : null;
+  }
+
+  async deleteWebSessionByHash(sessionHash: string): Promise<boolean> {
+    const res = await this.db
+      .prepare("DELETE FROM web_sessions WHERE session_hash = ? RETURNING id")
+      .bind(sessionHash)
+      .all<SqlRow>();
+    return res.results.length > 0;
+  }
+
+  async deleteWebSessionsByTokenId(tokenId: string): Promise<number> {
+    const res = await this.db
+      .prepare("DELETE FROM web_sessions WHERE token_id = ? RETURNING id")
+      .bind(tokenId)
+      .all<SqlRow>();
+    return res.results.length;
+  }
+
+  async deleteExpiredWebSessions(nowIso: string): Promise<number> {
+    const res = await this.db
+      .prepare("DELETE FROM web_sessions WHERE expires_at <= ? RETURNING id")
+      .bind(nowIso)
+      .all<SqlRow>();
+    return res.results.length;
   }
 }

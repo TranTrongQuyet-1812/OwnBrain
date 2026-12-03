@@ -44,7 +44,8 @@ docker compose exec ownbrain node dist/cli/index.js token list
 
 - Opens **zero** public ports on your VPS firewall.
 - OwnBrain listens on `127.0.0.1:3777` inside the shared Tailscale container network; Tailscale Serve terminates TLS on port 443 inside your private Tailnet (`https://ownbrain.<tailnet>.ts.net/mcp`).
-- Set `TS_AUTHKEY` in `.env` (generate a reusable/ephemeral auth key in the Tailscale admin console), then run:
+- Set `TS_AUTHKEY` in `.env` (generate a reusable/ephemeral auth key in the Tailscale admin console).
+- If you will log into the Web UI over Tailscale HTTPS, also set `OWNBRAIN_PUBLIC_URL=https://ownbrain.<tailnet>.ts.net` in `.env` (OwnBrain never trusts `X-Forwarded-*` headers blindly, so explicit `OWNBRAIN_PUBLIC_URL` tells it your real HTTPS origin). Then run:
 
 ```bash
 docker compose -f docker-compose.tailscale.yml up -d --build
@@ -58,7 +59,7 @@ docker compose -f docker-compose.tailscale.yml up -d --build
 
 - Opens **zero** inbound ports on your VPS; `cloudflared` establishes an outbound tunnel to Cloudflare edge.
 - Forces `OWNBRAIN_PUBLIC=true` on the `ownbrain` service.
-- In Cloudflare Zero Trust Dashboard, create a Tunnel, copy its token into `CLOUDFLARE_TUNNEL_TOKEN` in `.env`, and add a Public Hostname pointing to service `http://ownbrain:3777`.
+- In Cloudflare Zero Trust Dashboard, create a Tunnel, copy its token into `CLOUDFLARE_TUNNEL_TOKEN` in `.env`, add a Public Hostname pointing to service `http://ownbrain:3777`, and set `OWNBRAIN_PUBLIC_URL=https://<your-hostname>` in `.env` so Web UI login behind TLS proxy passes same-origin checks without trusting `X-Forwarded-*`.
 - Start the stack:
 
 ```bash

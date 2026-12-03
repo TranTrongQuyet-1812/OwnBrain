@@ -3,6 +3,7 @@ import type {
   Memory,
   MemoryType,
   StorageDriver,
+  WebSession,
 } from "./types.js";
 
 /**
@@ -127,6 +128,7 @@ export interface BatchCreateMemoriesResult {
 }
 
 export type CreateDeviceTokenRecord = DeviceToken;
+export type CreateWebSessionRecord = WebSession;
 
 /**
  * Runtime-agnostic async storage contract shared by SQLite and Cloudflare D1.
@@ -169,4 +171,10 @@ export interface StorageAdapter {
   listTokens(): Promise<DeviceToken[]>;
   revokeToken(id: string, revokedAt: string): Promise<boolean>;
   touchTokenLastUsed(id: string, usedAt: string): Promise<void>;
+
+  createWebSession(record: CreateWebSessionRecord): Promise<WebSession>;
+  getWebSessionByHash(sessionHash: string): Promise<WebSession | null>;
+  deleteWebSessionByHash(sessionHash: string): Promise<boolean>;
+  deleteWebSessionsByTokenId(tokenId: string): Promise<number>;
+  deleteExpiredWebSessions(nowIso: string): Promise<number>;
 }

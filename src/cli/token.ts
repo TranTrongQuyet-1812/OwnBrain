@@ -5,6 +5,7 @@ import {
   AuthError,
   createDeviceToken,
   isoDateTimeSchema,
+  MAX_TOKEN_LIFETIME_MS,
   sanitizeTokenForDisplay,
   SecretDetectedError,
   TOKEN_PERMISSIONS,
@@ -29,7 +30,6 @@ export interface TokenCommandDeps {
 }
 
 const DURATION_PATTERN = /^(\d+)([mhd])$/i;
-const MAX_DURATION_MS = 3650 * 24 * 60 * 60 * 1000; // 10 years cap
 const VALID_PERMISSIONS = new Set<string>(TOKEN_PERMISSIONS);
 
 function parseExpiryValue(raw: string, now: Date): string | null {
@@ -44,7 +44,7 @@ function parseExpiryValue(raw: string, now: Date): string | null {
     const unitMs =
       unit === "m" ? 60_000 : unit === "h" ? 3_600_000 : 86_400_000;
     const totalMs = amount * unitMs;
-    if (totalMs > MAX_DURATION_MS) {
+    if (totalMs > MAX_TOKEN_LIFETIME_MS) {
       return null;
     }
     return new Date(now.getTime() + totalMs).toISOString();

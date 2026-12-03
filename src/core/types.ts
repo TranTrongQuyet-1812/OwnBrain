@@ -58,6 +58,14 @@ export interface DeviceToken {
   created_at: string;
 }
 
+export interface WebSession {
+  id: string;
+  session_hash: string;
+  token_id: string;
+  expires_at: string;
+  created_at: string;
+}
+
 export interface AuthContext {
   tokenId: string | null;
   name: string;

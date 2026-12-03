@@ -92,11 +92,17 @@ async function createInMemoryD1Shim(): Promise<{
 describe("P3-02 Cloudflare Workers entry, wrangler.toml, rate limiting, and safe D1 bootstrap", () => {
   it("ships clean wrangler.toml (no secrets/personal IDs, OWNBRAIN_PUBLIC=true, ratelimits), matching migration SQL, and deployment guide with 2FA & Vietnamese public warnings", () => {
     const wranglerPath = join(process.cwd(), "wrangler.toml");
-    const migrationPath = join(process.cwd(), "migrations", "0001_initial.sql");
+    const migration1Path = join(process.cwd(), "migrations", "0001_initial.sql");
+    const migration2Path = join(
+      process.cwd(),
+      "migrations",
+      "0002_web_sessions.sql",
+    );
     const guidePath = join(process.cwd(), "deploy", "CLOUDFLARE_WORKERS.md");
 
     expect(existsSync(wranglerPath)).toBe(true);
-    expect(existsSync(migrationPath)).toBe(true);
+    expect(existsSync(migration1Path)).toBe(true);
+    expect(existsSync(migration2Path)).toBe(true);
     expect(existsSync(guidePath)).toBe(true);
 
     const wrangler = readFileSync(wranglerPath, "utf8");
@@ -111,9 +117,12 @@ describe("P3-02 Cloudflare Workers entry, wrangler.toml, rate limiting, and safe
     expect(wrangler).not.toMatch(/account_id\s*=/i);
     expect(checkSecret(wrangler).allowed).toBe(true);
 
-    const migration = readFileSync(migrationPath, "utf8");
+    const combinedMigrations =
+      readFileSync(migration1Path, "utf8") +
+      "\n" +
+      readFileSync(migration2Path, "utf8");
     for (const stmt of SCHEMA_STATEMENTS) {
-      expect(migration).toContain(stmt.trim().split("\n")[0]!.trim());
+      expect(combinedMigrations).toContain(stmt.trim().split("\n")[0]!.trim());
     }
 
     const guide = readFileSync(guidePath, "utf8");

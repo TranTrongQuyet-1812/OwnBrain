@@ -59,6 +59,21 @@ function parseAllowedOrigins(raw: string | undefined): string[] {
     .filter((item) => item.length > 0);
 }
 
+function parsePublicUrl(raw: string | undefined): string | null | undefined {
+  if (raw === undefined || raw.trim().length === 0) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 function isTruthyFlag(raw: string | undefined): boolean {
   if (!raw) {
     return false;
@@ -74,6 +89,7 @@ export async function runStartCommand(
   let values: {
     host?: string;
     port?: string;
+    "public-url"?: string;
     origins?: string;
     db?: string;
     lang?: string;
@@ -87,6 +103,7 @@ export async function runStartCommand(
       options: {
         host: { type: "string" },
         port: { type: "string" },
+        "public-url": { type: "string" },
         origins: { type: "string" },
         db: { type: "string" },
         lang: { type: "string" },
@@ -146,6 +163,14 @@ export async function runStartCommand(
   const allowedOrigins = parseAllowedOrigins(
     values.origins ?? deps.env.OWNBRAIN_ALLOWED_ORIGINS,
   );
+  const rawPublicUrl = values["public-url"] ?? deps.env.OWNBRAIN_PUBLIC_URL;
+  const publicUrl = parsePublicUrl(rawPublicUrl);
+  if (publicUrl === null) {
+    deps.io.stderr(
+      `${formatMessage(deps.messages.invalidPublicUrl, { url: rawPublicUrl ?? "" })}\n`,
+    );
+    return 1;
+  }
   const dbPath = resolveDbPath(values.db, deps.defaultDbPath, deps.env);
 
   const adapter = new SQLiteAdapter(dbPath);
@@ -172,6 +197,7 @@ export async function runStartCommand(
     adapter,
     now: deps.now,
     allowedOrigins,
+    publicUrl,
     rateLimiter: new InMemoryAuthRateLimiter(),
     getClientKey: (c) => {
       try {

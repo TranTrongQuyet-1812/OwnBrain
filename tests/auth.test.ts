@@ -215,6 +215,36 @@ describe("device token creation and authentication", () => {
         now: new Date("2026-12-03T12:00:01.000Z"),
       }),
     ).rejects.toMatchObject({ code: "TOKEN_EXPIRED" });
+
+    // Enforces 3650-day maximum token lifetime in core (not just CLI)
+    const exactMaxExpiry = new Date(
+      now.getTime() + 3650 * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    await expect(
+      createDeviceToken(
+        adapter,
+        {
+          name: "max-10y-token",
+          allowed_scenes: ["Work"],
+          permissions: "read",
+          expires_at: exactMaxExpiry,
+        },
+        { now },
+      ),
+    ).resolves.toMatchObject({ record: { name: "max-10y-token" } });
+
+    await expect(
+      createDeviceToken(
+        adapter,
+        {
+          name: "year-9999-token",
+          allowed_scenes: ["Work"],
+          permissions: "read",
+          expires_at: "9999-01-01T00:00:00.000Z",
+        },
+        { now },
+      ),
+    ).rejects.toMatchObject({ code: "INVALID_EXPIRY" });
   });
 
   it("rejects revoked tokens immediately even before expires_at", async () => {

@@ -39,6 +39,7 @@ services:
       OWNBRAIN_DB_PATH: "/data/brain.db"
       OWNBRAIN_LANG: "${OWNBRAIN_LANG:-en}"
       OWNBRAIN_ALLOWED_ORIGINS: "${OWNBRAIN_ALLOWED_ORIGINS:-}"
+      OWNBRAIN_PUBLIC_URL: "${OWNBRAIN_PUBLIC_URL:-}"
       # Keep false for private Tailnet Serve; set OWNBRAIN_PUBLIC=true in .env if enabling Funnel.
       OWNBRAIN_PUBLIC: "${OWNBRAIN_PUBLIC:-false}"
     volumes:

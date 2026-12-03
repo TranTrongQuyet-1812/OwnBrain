@@ -33,6 +33,12 @@ export interface HttpAppOptions {
   adapter: StorageAdapter;
   now?: () => Date;
   allowedOrigins?: readonly string[];
+  /**
+   * Explicit external origin when OwnBrain runs behind a TLS-terminating reverse proxy
+   * (e.g. `https://brain.tailnet.ts.net` for Tailscale serve / cloudflared / nginx).
+   * Treated as same-origin for Web UI requests without ever trusting `X-Forwarded-*` headers.
+   */
+  publicUrl?: string;
   maxBodyBytes?: number;
   rateLimiter?: AuthRateLimiter;
   getClientKey?: (c: Context) => string;
@@ -180,6 +186,9 @@ export function createHttpApp(options: HttpAppOptions): Hono {
       allowedOriginSet.add(normalized);
     }
   }
+  const publicOrigin = options.publicUrl
+    ? normalizeOrigin(options.publicUrl)
+    : null;
 
   // Global error handler: never expose stack traces or sensitive values; log only name + code.
   app.onError((err) => {
@@ -348,6 +357,7 @@ export function createHttpApp(options: HttpAppOptions): Hono {
     adapter: options.adapter,
     now,
     allowedOriginSet,
+    publicOrigin,
     maxBodyBytes,
     rateLimiter,
     getClientKey,

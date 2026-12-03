@@ -25,6 +25,7 @@ services:
       OWNBRAIN_DB_PATH: "/data/brain.db"
       OWNBRAIN_LANG: "${OWNBRAIN_LANG:-en}"
       OWNBRAIN_ALLOWED_ORIGINS: "${OWNBRAIN_ALLOWED_ORIGINS:-}"
+      OWNBRAIN_PUBLIC_URL: "${OWNBRAIN_PUBLIC_URL:-}"
       OWNBRAIN_PUBLIC: "true"
     volumes:
       - ownbrain_data:/data

@@ -29,10 +29,11 @@ import type { AuthRateLimiter } from "./rate-limit.js";
 import {
   buildClearSessionCookieHeader,
   constantTimeEqual,
+  createWebSessionCookie,
   DEFAULT_SESSION_TTL_SECONDS,
   extractCookie,
+  revokeWebSession,
   SESSION_COOKIE_NAME,
-  signSessionCookie,
   verifySessionCookie,
 } from "./session.js";
 
@@ -40,6 +41,7 @@ export interface RestApiDeps {
   adapter: StorageAdapter;
   now: () => Date;
   allowedOriginSet: ReadonlySet<string>;
+  publicOrigin: string | null;
   maxBodyBytes: number;
   rateLimiter: AuthRateLimiter;
   getClientKey: (c: Context) => string;
@@ -160,8 +162,12 @@ export function registerRestApiRoutes(app: Hono, deps: RestApiDeps): void {
         ),
       };
     }
-    if (requestOrigin && normalized === requestOrigin) {
-      // Same-origin browser requests (e.g. Web UI served by OwnBrain) are allowed without cross-origin CORS headers.
+    if (
+      (requestOrigin && normalized === requestOrigin) ||
+      (deps.publicOrigin && normalized === deps.publicOrigin)
+    ) {
+      // Same-origin browser requests (direct or via explicitly configured TLS reverse proxy publicUrl)
+      // are allowed without emitting cross-origin CORS headers. Never trust X-Forwarded-* headers.
       return { ok: true, corsOrigin: null };
     }
     if (deps.allowedOriginSet.has(normalized)) {
@@ -439,7 +445,8 @@ export function registerRestApiRoutes(app: Hono, deps: RestApiDeps): void {
       return rejectFailedAuth(c, originCheck.corsOrigin);
     }
 
-    const signed = await signSessionCookie(
+    const signed = await createWebSessionCookie(
+      deps.adapter,
       tokenRecord,
       currentDate,
       sessionTtlSeconds,
@@ -496,6 +503,8 @@ export function registerRestApiRoutes(app: Hono, deps: RestApiDeps): void {
             originCheck.corsOrigin !== null,
           );
         }
+        // Invalidate the session row server-side so copied cookies cannot be replayed.
+        await revokeWebSession(deps.adapter, rawCookie);
       }
     }
     return deps.withResponseHeaders(

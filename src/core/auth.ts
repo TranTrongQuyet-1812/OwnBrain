@@ -10,6 +10,9 @@ import {
 } from "./types.js";
 
 export const TOKEN_PREFIX = "ob_";
+export const MAX_TOKEN_LIFETIME_DAYS = 3650;
+export const MAX_TOKEN_LIFETIME_MS =
+  MAX_TOKEN_LIFETIME_DAYS * 24 * 60 * 60 * 1000;
 const TOKEN_RANDOM_BYTES = 32; // 256-bit entropy
 const TOKEN_ID_RANDOM_BYTES = 12;
 const RAW_TOKEN_PATTERN = /^ob_[A-Za-z0-9_-]{32,128}$/;
@@ -221,6 +224,12 @@ export async function createDeviceToken(
       throw new AuthError(
         "INVALID_EXPIRY",
         "Token expires_at must be in the future",
+      );
+    }
+    if (expiresMs - nowMs > MAX_TOKEN_LIFETIME_MS) {
+      throw new AuthError(
+        "INVALID_EXPIRY",
+        `Token expires_at cannot exceed ${MAX_TOKEN_LIFETIME_DAYS} days`,
       );
     }
   }
