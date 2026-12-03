@@ -1,0 +1,21 @@
+{
+  "name": "ownbrain",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Self-hosted long-term AI memory server via MCP",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.16.0 <23.0.0 || >=24.0.0"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "devDependencies": {
+    "@types/node": "~22.16",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

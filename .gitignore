@@ -1,0 +1,43 @@
+# Thư mục tài liệu nội bộ (KHÔNG đẩy lên Git)
+Docs/
+docs-internal/
+scratchpad/
+
+# Dữ liệu bộ nhớ cá nhân & SQLite cục bộ (TUYỆT ĐỐI KHÔNG push)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+live_persona.md
+memory_export.md
+memory_export.json
+
+# Biến môi trường & cấu hình cá nhân
+.env
+.env.*
+!.env.example
+config.local.json
+.dev.vars
+
+# Công cụ kiểm thử cục bộ (KHÔNG push)
+Tools/
+
+# Build & Dependencies
+node_modules/
+dist/
+.wrangler/
+coverage/
+
+# Quy tắc & cấu hình cục bộ của công cụ AI
+.agents/
+.antigravity/
+.claude/
+AGENTS.md
+GEMINI.md
+CLAUDE.md
+
+# Hệ điều hành & Editor
+.DS_Store
+Thumbs.db
+*.log
