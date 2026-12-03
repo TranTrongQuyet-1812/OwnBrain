@@ -26,11 +26,26 @@
 
 ### 1. Tải mã nguồn và build
 
+**Cài đầy đủ** (kèm `wrangler` và `vitest` để chạy test/Cloudflare, `node_modules` khoảng 377 MB):
+
 ```bash
 git clone https://github.com/<ten-github-cua-ban>/ownbrain.git
 cd ownbrain
 npm install
 npm run build
+# (Tùy chọn) Giải phóng ~350 MB sau khi build nếu bạn chỉ chạy cục bộ:
+# npm prune --omit=dev
+```
+
+**Cài gọn chỉ chạy cục bộ** (không tải `wrangler` hay `vitest` — tải tổng ~61 MB, sau khi dọn chỉ còn ~27 MB trong `node_modules`):
+
+```bash
+git clone https://github.com/<ten-github-cua-ban>/ownbrain.git
+cd ownbrain
+npm install --omit=dev
+npm install --prefix .build-tools typescript @types/node
+node .build-tools/node_modules/typescript/bin/tsc -p tsconfig.build.json --typeRoots .build-tools/node_modules/@types
+rm -rf .build-tools
 ```
 
 *(Tùy chọn)* Nếu muốn gõ lệnh `ownbrain` ở bất kỳ thư mục nào thay vì `node dist/cli/index.js`:
@@ -41,24 +56,40 @@ npm link
 
 ### 2. Sinh cấu hình cho AI client (kèm bộ rule & skill)
 
-Chạy `init-client` trong thư mục dự án của bạn (hoặc thêm `--dir <thư-mục>`). Lệnh này **không bao giờ ghi đè file cấu hình đang có** — nếu file đã tồn tại, OwnBrain sẽ ghi file mẫu `.ownbrain.example` bên cạnh để bạn tự gộp.
+Chạy các lệnh dưới đây **ngay trong thư mục `ownbrain`** và truyền `--dir /duong/dan/du-an-cua-ban` để ghi cấu hình vào đúng dự án mục tiêu (không ghi nhầm vào chính repo `ownbrain`). Nếu đã chạy `npm link`, bạn có thể chạy thẳng `ownbrain init-client ...` ngay trong thư mục dự án của mình mà không cần `--dir`.
+
+Lệnh này **không bao giờ ghi đè file cấu hình đang có** — nếu file đã tồn tại, OwnBrain sẽ ghi file mẫu `.ownbrain.example` bên cạnh để bạn tự gộp.
 
 ```bash
 # Claude Code (.mcp.json + CLAUDE.md + .claude/skills/ownbrain/SKILL.md)
-node dist/cli/index.js init-client --client claude-code --install-rules
+node dist/cli/index.js init-client --client claude-code --install-rules --dir /duong/dan/du-an-cua-ban
 
 # Antigravity (.agents/mcp_config.json + GEMINI.md + .agents/skills/ownbrain/SKILL.md)
-node dist/cli/index.js init-client --client antigravity --install-rules
+node dist/cli/index.js init-client --client antigravity --install-rules --dir /duong/dan/du-an-cua-ban
 
 # Cursor (.cursor/mcp.json + .cursor/rules/ownbrain.mdc + .cursor/skills/ownbrain/SKILL.md)
-node dist/cli/index.js init-client --client cursor --install-rules
+node dist/cli/index.js init-client --client cursor --install-rules --dir /duong/dan/du-an-cua-ban
 
 # Hoặc sinh cả ba cùng lúc
-node dist/cli/index.js init-client --client all --install-rules
+node dist/cli/index.js init-client --client all --install-rules --dir /duong/dan/du-an-cua-ban
 ```
 
-> Thêm `--global` cùng `--install-rules` để cài khối rule và skill cấp người dùng (`~/.claude/`, `~/.gemini/`, `~/.cursor/`).
 > Thêm `--db /duong/dan/brain.db` nếu muốn đặt file SQLite ở vị trí riêng.
+
+#### Cài toàn cục cho mọi dự án (`--global`)
+
+Cờ `--global` đi kèm `--install-rules` **chỉ** cài khối rule và `SKILL.md` ở cấp người dùng (`~/.claude/`, `~/.gemini/`, `~/.cursor/`). Cấu hình máy chủ MCP do `init-client` sinh ra vẫn nằm ở **cấp dự án** (`--dir`).
+
+> **Lưu ý quan trọng:** Chỉ dùng `--global` khi bạn cũng đăng ký OwnBrain làm **máy chủ MCP cấp người dùng** theo hướng dẫn bên dưới — nếu không, rule toàn cục sẽ bảo AI gọi các công cụ OwnBrain ở những dự án chưa nối MCP.
+
+Cách đăng ký OwnBrain một lần ở cấp người dùng cho mọi dự án:
+
+- **Claude Code** (lưu vào `~/.claude.json`):
+  ```bash
+  claude mcp add --scope user ownbrain -- node /duong/dan/toi/ownbrain/dist/cli/index.js stdio
+  ```
+- **Cursor:** chép mục `mcpServers.ownbrain` mà `init-client` sinh ra vào `~/.cursor/mcp.json`.
+- **Antigravity:** chép mục `mcpServers.ownbrain` mà `init-client` sinh ra vào `~/.gemini/config/mcp_config.json` (kiểm tra lại trong **Additional Options (...) → MCP Servers**).
 
 ### 3. Khởi động lại AI client và dùng thử
 
@@ -104,12 +135,13 @@ Chỉ cần làm phần này nếu bạn muốn máy ở nhà, máy công ty, m�
      --expires 4h
    ```
 
-4. **Sinh cấu hình MCP qua HTTP:**
+4. **Sinh cấu hình MCP qua HTTP** (chạy trong thư mục `ownbrain`):
    ```bash
    node dist/cli/index.js init-client \
      --client claude-code \
      --mode http \
-     --url "https://dia-chi-ownbrain-cua-ban/mcp"
+     --url "https://dia-chi-ownbrain-cua-ban/mcp" \
+     --dir /duong/dan/du-an-cua-ban
    ```
    Thay `<YOUR_OWNBRAIN_TOKEN>` bằng token vừa tạo. **Tuyệt đối không commit `.mcp.json` (hay file cấu hình có chứa token thật) lên git.**
 
@@ -137,13 +169,14 @@ Khi mở OwnBrain qua tên miền riêng (Cloudflare Tunnel hoặc Worker có cu
 3. Vào **Access → Applications → Add an application → Self-hosted** cho tên miền của bạn (ví dụ `brain.example.com`):
    - Tạo chính sách **Service Auth** cho phép Service Token vừa tạo (dành cho AI client MCP).
    - Tạo chính sách **Allow** theo email của bạn (OTP / passkey) để bạn mở Web Dashboard trên trình duyệt máy tính và điện thoại.
-4. Dùng cờ `--cf-access` để `init-client` sinh sẵn đủ **3 header bắt buộc**:
+4. Dùng cờ `--cf-access` để `init-client` sinh sẵn đủ **3 header bắt buộc** (chạy trong thư mục `ownbrain`):
    ```bash
    node dist/cli/index.js init-client \
      --client claude-code \
      --mode http \
      --url "https://brain.example.com/mcp" \
-     --cf-access
+     --cf-access \
+     --dir /duong/dan/du-an-cua-ban
    ```
    File cấu hình sinh ra sẽ có đủ 3 header (ví dụ với Claude Code / Cursor):
    ```json
@@ -257,13 +290,15 @@ Khi chạy ở chế độ công khai (`OWNBRAIN_PUBLIC=true` — Cloudflare Tun
 | `get_persona` | `read` | Lấy các ký ức loại `persona` cho ngữ cảnh hiện tại |
 | `memory_status` | `read` | Thống kê số ký ức theo scene, loại lưu trữ, phạm vi quyền |
 | `export_memory` | `read` | Xuất ký ức dạng JSON hoặc Markdown trực tiếp trong phản hồi |
-| `remember` | `read_write` | Lưu ký ức mới (Secret Guard + chống trùng + gợi ý ký ức tương đồng + `superseded_by`) |
+| `remember` | `read_write` | Lưu ký ức mới (Secret Guard + chống trùng + gợi ý ký ức tương đồng + `supersedes`) |
 | `update_memory` | `read_write` | Sửa nội dung, scene, loại, độ ưu tiên hoặc `superseded_by` |
 | `forget_memory` | `read_write` | Tìm trước theo từ khóa hoặc xóa thật theo đúng `id` (tự nối lại chuỗi superseded) |
 | `import_memory` | `admin` | Nhập file JSON xuất từ OwnBrain (tự lọc trùng & kiểm tra Secret Guard) |
 | `clear_memory` | `admin` | Xóa toàn bộ ký ức (giữ nguyên danh sách token thiết bị) |
 
 ### Lệnh CLI cơ bản
+
+Chạy trong thư mục `ownbrain` (hoặc thay `node dist/cli/index.js` bằng `ownbrain` sau khi chạy `npm link`):
 
 ```bash
 # Chạy MCP qua stdio (mặc định trên máy cá nhân)
@@ -277,8 +312,8 @@ node dist/cli/index.js token create --name <tên> --scenes <s1,s2> --permissions
 node dist/cli/index.js token list
 node dist/cli/index.js token revoke <token-id>
 
-# Sinh cấu hình AI client và cài bộ rule/skill
-node dist/cli/index.js init-client --client <antigravity|claude-code|cursor|all> [--mode <stdio|http>] [--url <url>] [--cf-access] [--install-rules] [--global]
+# Sinh cấu hình AI client và cài bộ rule/skill vào thư mục dự án mục tiêu
+node dist/cli/index.js init-client --client <antigravity|claude-code|cursor|all> --dir <thư-mục-dự-án> [--mode <stdio|http>] [--url <url>] [--cf-access] [--install-rules] [--global]
 
 # Sao lưu SQLite an toàn khi đang chạy WAL (mặc định giữ 14 bản gần nhất)
 node dist/cli/index.js backup [--db <đường-dẫn>] [--out <thư-mục>] [--keep 14]
