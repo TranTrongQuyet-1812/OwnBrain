@@ -257,14 +257,17 @@ export class SQLiteAdapter implements StorageAdapter {
         ? `memories_fts MATCH ? AND ${filter.sql}`
         : "memories_fts MATCH ?";
 
-      // Fetch a wider BM25 candidate pool for multi-token queries so strong multi-keyword
-      // matches in other scenes are never crowded out before LIMIT by 1-word noise in current_scene.
-      const candidateLimit =
-        queryTokens.length >= 2
-          ? Math.max(query.limit * 8, 50)
-          : query.limit;
+      // For multi-token queries, fetch two candidate pools and merge by id:
+      //  1. Scene-prioritized pool (currentScene -> General -> others) so high-cardinality
+      //     matches in other scenes never cut off a strong match in currentScene/General.
+      //  2. Global BM25 score pool so strong multi-keyword matches in other scenes are
+      //     never crowded out by weak 1-word hits in currentScene.
+      const isMultiToken = queryTokens.length >= 2;
+      const candidateLimit = isMultiToken
+        ? Math.max(query.limit * 8, 50)
+        : query.limit;
 
-      const sql = `
+      const buildQuerySql = (orderBy: string) => `
         SELECT
           ${MEMORY_COLUMNS},
           (${tier.sql}) AS scene_tier,
@@ -272,7 +275,7 @@ export class SQLiteAdapter implements StorageAdapter {
         FROM memories_fts
         JOIN memories m ON m.row_id = memories_fts.rowid
         WHERE ${whereClause}
-        ORDER BY ${queryTokens.length >= 2 ? "score DESC, scene_tier ASC" : "scene_tier ASC, score DESC"}, m.created_at DESC, m.id ASC
+        ORDER BY ${orderBy}, m.created_at DESC, m.id ASC
         LIMIT ?
       `;
 
@@ -284,19 +287,38 @@ export class SQLiteAdapter implements StorageAdapter {
       ];
 
       try {
-        const rows = db.prepare(sql).all(...params) as SqlRow[];
+        const sceneFirstRows = db
+          .prepare(buildQuerySql("scene_tier ASC, score DESC"))
+          .all(...params) as SqlRow[];
+
+        let rows: SqlRow[] = sceneFirstRows;
+        if (isMultiToken) {
+          const scoreFirstRows = db
+            .prepare(buildQuerySql("score DESC, scene_tier ASC"))
+            .all(...params) as SqlRow[];
+          const merged = new Map<string, SqlRow>();
+          for (const row of sceneFirstRows) {
+            merged.set(String(row.id), row);
+          }
+          for (const row of scoreFirstRows) {
+            const id = String(row.id);
+            if (!merged.has(id)) {
+              merged.set(id, row);
+            }
+          }
+          rows = Array.from(merged.values());
+        }
+
         if (rows.length > 0) {
-          const strongThreshold =
-            queryTokens.length >= 2
-              ? Math.max(2, Math.ceil(queryTokens.length * 0.4))
-              : 1;
+          const strongThreshold = isMultiToken
+            ? Math.max(2, Math.ceil(queryTokens.length * 0.4))
+            : 1;
 
           const ranked = rows.map((row) => {
             const memory = mapMemoryRow(row);
-            const matchedCount =
-              queryTokens.length >= 2
-                ? countMatchedSearchTokens(memory.content_normalized, queryTokens)
-                : 1;
+            const matchedCount = isMultiToken
+              ? countMatchedSearchTokens(memory.content_normalized, queryTokens)
+              : 1;
             const matchQuality = matchedCount >= strongThreshold ? 0 : 1;
             return {
               memory,

@@ -27,88 +27,6 @@ export interface MemoryFilterOptions {
 
 const FTS_TOKEN_PATTERN = /[\p{L}\p{N}]+/gu;
 
-// Conservative function words (normalized unaccented Vietnamese + English) stripped
-// from multi-token FTS5 OR queries so filler words cannot flood results or let weak
-// current_scene matches outrank strong content matches in other scenes.
-const SEARCH_STOPWORDS = new Set([
-  // English function words
-  "a",
-  "an",
-  "the",
-  "and",
-  "or",
-  "of",
-  "to",
-  "in",
-  "on",
-  "at",
-  "for",
-  "with",
-  "by",
-  "from",
-  "is",
-  "are",
-  "was",
-  "were",
-  "be",
-  "been",
-  "it",
-  "this",
-  "that",
-  "these",
-  "those",
-  "as",
-  "what",
-  "how",
-  "when",
-  "where",
-  "which",
-  "who",
-  "why",
-  "do",
-  "does",
-  "did",
-  "can",
-  "could",
-  "should",
-  "would",
-  "my",
-  "our",
-  "your",
-  "about",
-  "into",
-  // Vietnamese normalized function words
-  "cua",
-  "va",
-  "la",
-  "cho",
-  "voi",
-  "trong",
-  "ve",
-  "o",
-  "vao",
-  "cac",
-  "nhung",
-  "nay",
-  "gi",
-  "nao",
-  "de",
-  "thi",
-  "toi",
-  "minh",
-  "tren",
-  "tu",
-  "den",
-  "cach",
-  "viec",
-  "bao",
-  "nhieu",
-  "nhu",
-  "tai",
-  "sao",
-  "xem",
-]);
-
 /**
  * Escapes `\`, `%`, and `_` for parameterized `LIKE ? ESCAPE '\'` queries so
  * wildcards in user input are matched literally.
@@ -118,20 +36,16 @@ export function escapeLikePattern(value: string): string {
 }
 
 /**
- * Extracts unique meaningful normalized tokens (filtering conservative Vietnamese
- * and English stopwords unless all tokens are stopwords).
+ * Extracts unique normalized tokens for FTS5 matching. Stopword filtering happens
+ * earlier in `src/core/normalize.ts` on accented text so unaccented Vietnamese
+ * homographs (`thi`, `sao`, `an`, `o`, `de`, `va`, `the`) are never dropped here.
  */
 export function extractSearchTokens(normalizedQuery: string): string[] {
   const rawTokens = normalizedQuery.match(FTS_TOKEN_PATTERN);
   if (!rawTokens || rawTokens.length === 0) {
     return [];
   }
-
-  const uniqueTokens = Array.from(new Set(rawTokens));
-  const meaningful = uniqueTokens.filter(
-    (token) => !SEARCH_STOPWORDS.has(token),
-  );
-  return meaningful.length > 0 ? meaningful : uniqueTokens;
+  return Array.from(new Set(rawTokens));
 }
 
 /**

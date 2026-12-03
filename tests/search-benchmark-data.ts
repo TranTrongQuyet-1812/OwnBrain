@@ -7,7 +7,9 @@ export type BenchmarkGroup =
   | "synonyms"
   | "paraphrase"
   | "cross_lingual"
-  | "or_noise_and_scene";
+  | "or_noise_and_scene"
+  | "vi_stopword_homographs"
+  | "high_cardinality_scene";
 
 export interface BenchmarkMemory {
   id: string;
@@ -781,3 +783,130 @@ export const BENCHMARK_QUESTIONS: readonly BenchmarkQuestion[] = [
     expectedIds: ["m37"],
   },
 ];
+
+/**
+ * Group 8 (added after P1-12 review without altering the original 60 questions):
+ * Vietnamese terms whose unaccented forms collide with stopwords (`thi`, `sao`,
+ * `an`, `o`, `de`, `va`, `the`, `den`), surrounded by distractors sharing the
+ * non-colliding companion word so dropping the first word pushes targets out of top 5.
+ */
+export const HOMOGRAPH_BENCHMARK_MEMORIES: readonly BenchmarkMemory[] = [
+  { id: "h01", content: "Lịch thi cuối kỳ môn mạng máy tính diễn ra sáng thứ Tư", type: "fact", scene: "School", priority: 85 },
+  { id: "h02", content: "Quy trình sao lưu cơ sở dữ liệu hàng đêm bằng VACUUM INTO", type: "decision", scene: "OwnBrain", priority: 85 },
+  { id: "h03", content: "Kiểm tra an toàn thông tin trước khi phát hành bản mới", type: "decision", scene: "OwnBrain", priority: 85 },
+  { id: "h04", content: "Ổ cứng SSD dự phòng gắn ngoài dung lượng 2TB định dạng ext4", type: "fact", scene: "Personal", priority: 85 },
+  { id: "h05", content: "Đề cương ôn tập môn thuật toán gồm cây cân bằng và quy hoạch động", type: "fact", scene: "School", priority: 85 },
+  { id: "h06", content: "Vá lỗi bảo mật trên reverse proxy trước khi mở kết nối từ xa", type: "decision", scene: "DevOps", priority: 85 },
+  { id: "h07", content: "Thẻ nhớ microSD 256GB dùng cho máy ảnh du lịch cuối tuần", type: "fact", scene: "Personal", priority: 85 },
+  { id: "h08", content: "Đèn bàn học chống cận dùng nhiệt độ màu 4000K ấm dịu mắt", type: "fact", scene: "Personal", priority: 85 },
+  // Distractors with higher priority sharing the companion words (`lịch`, `lưu`, `toàn`, `cứng`, `cương`, `lỗi`, `nhớ`, `bàn`)
+  ...Array.from({ length: 6 }, (_, i) => ({
+    id: `hd_lich_${i}`,
+    content: `Lịch họp nhóm dự án số ${i + 1} vào chiều thứ Năm`,
+    type: "fact" as const,
+    scene: "Work",
+    priority: 95,
+  })),
+  ...Array.from({ length: 6 }, (_, i) => ({
+    id: `hd_luu_${i}`,
+    content: `Lưu nháp tài liệu thiết kế giao diện phần ${i + 1}`,
+    type: "fact" as const,
+    scene: "Work",
+    priority: 95,
+  })),
+  ...Array.from({ length: 6 }, (_, i) => ({
+    id: `hd_toan_${i}`,
+    content: `Báo cáo toàn bộ tiến độ sản phẩm quý ${i + 1}`,
+    type: "fact" as const,
+    scene: "Work",
+    priority: 95,
+  })),
+  ...Array.from({ length: 6 }, (_, i) => ({
+    id: `hd_cung_${i}`,
+    content: `Vỏ cứng bảo vệ thiết bị đo lường mẫu ${i + 1}`,
+    type: "fact" as const,
+    scene: "Work",
+    priority: 95,
+  })),
+  ...Array.from({ length: 6 }, (_, i) => ({
+    id: `hd_loi_${i}`,
+    content: `Danh sách lỗi giao diện trình duyệt bản ${i + 1}`,
+    type: "fact" as const,
+    scene: "Work",
+    priority: 95,
+  })),
+  ...Array.from({ length: 6 }, (_, i) => ({
+    id: `hd_nho_${i}`,
+    content: `Ghi nhớ kiểm tra hóa đơn điện nước tháng ${i + 1}`,
+    type: "fact" as const,
+    scene: "Work",
+    priority: 95,
+  })),
+  ...Array.from({ length: 6 }, (_, i) => ({
+    id: `hd_ban_${i}`,
+    content: `Bàn làm việc gỗ sồi kích thước mẫu ${i + 1}`,
+    type: "fact" as const,
+    scene: "Work",
+    priority: 95,
+  })),
+];
+
+export const HOMOGRAPH_BENCHMARK_QUESTIONS: readonly BenchmarkQuestion[] = [
+  { id: "q61", group: "vi_stopword_homographs", query: "lịch thi", expectedIds: ["h01"] },
+  { id: "q62", group: "vi_stopword_homographs", query: "lich thi", expectedIds: ["h01"] },
+  { id: "q63", group: "vi_stopword_homographs", query: "sao lưu", expectedIds: ["h02"] },
+  { id: "q64", group: "vi_stopword_homographs", query: "sao luu", expectedIds: ["h02"] },
+  { id: "q65", group: "vi_stopword_homographs", query: "an toàn", expectedIds: ["h03"] },
+  { id: "q66", group: "vi_stopword_homographs", query: "ổ cứng", expectedIds: ["h04"] },
+  { id: "q67", group: "vi_stopword_homographs", query: "vá lỗi", expectedIds: ["h06"] },
+  { id: "q68", group: "vi_stopword_homographs", query: "thẻ nhớ", expectedIds: ["h07"] },
+  { id: "q69", group: "vi_stopword_homographs", query: "the nho", expectedIds: ["h07"] },
+  { id: "q70", group: "vi_stopword_homographs", query: "đèn bàn", expectedIds: ["h08"] },
+];
+
+/**
+ * Group 9 (added after P1-12 review):
+ * More than 60 matching records in another scene (exceeding the 50-row candidate cap)
+ * with higher priority than a strong matching record in `current_scene`.
+ */
+export const HIGH_CARDINALITY_BENCHMARK_MEMORIES: readonly BenchmarkMemory[] = [
+  ...Array.from({ length: 65 }, (_, i) => ({
+    id: `hc_other_${i + 1}`,
+    content: `deploy server replica node ${i + 1} with automated health check`,
+    type: "fact" as const,
+    scene: "Other",
+    priority: 98,
+  })),
+  {
+    id: "hc_current_1",
+    content: "deploy server production checklist for OwnBrain release",
+    type: "decision",
+    scene: "OwnBrain",
+    priority: 75,
+  },
+  {
+    id: "hc_general_1",
+    content: "deploy server general fallback runbook",
+    type: "fact",
+    scene: "General",
+    priority: 75,
+  },
+];
+
+export const HIGH_CARDINALITY_BENCHMARK_QUESTIONS: readonly BenchmarkQuestion[] = [
+  {
+    id: "q71",
+    group: "high_cardinality_scene",
+    query: "deploy server",
+    currentScene: "OwnBrain",
+    expectedIds: ["hc_current_1"],
+  },
+  {
+    id: "q72",
+    group: "high_cardinality_scene",
+    query: "deploy server",
+    currentScene: "Work",
+    expectedIds: ["hc_general_1"],
+  },
+];
+

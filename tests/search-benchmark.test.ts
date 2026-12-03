@@ -9,7 +9,13 @@ import {
 import {
   BENCHMARK_MEMORIES,
   BENCHMARK_QUESTIONS,
+  HIGH_CARDINALITY_BENCHMARK_MEMORIES,
+  HIGH_CARDINALITY_BENCHMARK_QUESTIONS,
+  HOMOGRAPH_BENCHMARK_MEMORIES,
+  HOMOGRAPH_BENCHMARK_QUESTIONS,
   type BenchmarkGroup,
+  type BenchmarkMemory,
+  type BenchmarkQuestion,
 } from "./search-benchmark-data.js";
 
 export interface GroupStats {
@@ -37,6 +43,7 @@ export interface BenchmarkSummary {
 async function evaluateBenchmark(
   adapter: SQLiteAdapter,
   logicalToRealId: ReadonlyMap<string, string>,
+  questions: readonly BenchmarkQuestion[] = BENCHMARK_QUESTIONS,
 ): Promise<BenchmarkSummary> {
   const auth = createLocalStdioAuthContext();
   const groupBuckets = new Map<
@@ -51,7 +58,7 @@ async function evaluateBenchmark(
   >();
   const allLatencies: number[] = [];
 
-  for (const q of BENCHMARK_QUESTIONS) {
+  for (const q of questions) {
     let bucket = groupBuckets.get(q.group);
     if (!bucket) {
       bucket = {
@@ -197,5 +204,59 @@ describe("Tier-1 keyword search benchmark (P1-12 synthetic dataset)", () => {
       ).toBeGreaterThanOrEqual(0.7);
     }
     expect(first.withRetryRate).toBeGreaterThanOrEqual(first.hitRate);
+  });
+
+  it("preserves Vietnamese stopword homographs (lịch thi, sao lưu, an toàn, ổ cứng, vá lỗi, thẻ nhớ) and high-cardinality current_scene ranking (>60 matches)", async () => {
+    const seedAndEval = async (
+      memories: readonly BenchmarkMemory[],
+      questions: readonly BenchmarkQuestion[],
+    ) => {
+      const db = new SQLiteAdapter(":memory:");
+      await db.init();
+      try {
+        const auth = createLocalStdioAuthContext();
+        const idMap = new Map<string, string>();
+        for (const mem of memories) {
+          const saved = await rememberTool(
+            { adapter: db, auth, now: fixedNow },
+            {
+              content: mem.content,
+              type: mem.type,
+              scene: mem.scene,
+              priority: mem.priority,
+            },
+          );
+          idMap.set(mem.id, saved.id);
+        }
+        return await evaluateBenchmark(db, idMap, questions);
+      } finally {
+        await db.close();
+      }
+    };
+
+    const homographSummary = await seedAndEval(
+      HOMOGRAPH_BENCHMARK_MEMORIES,
+      HOMOGRAPH_BENCHMARK_QUESTIONS,
+    );
+    const highCardSummary = await seedAndEval(
+      HIGH_CARDINALITY_BENCHMARK_MEMORIES,
+      HIGH_CARDINALITY_BENCHMARK_QUESTIONS,
+    );
+
+    if (process.env.OWNBRAIN_BENCH_PRINT === "1") {
+      console.log(
+        "EXTRA_GROUPS:",
+        JSON.stringify({ homographSummary, highCardSummary }, null, 2),
+      );
+    }
+
+    expect(
+      homographSummary.hitRate,
+      `Missed homograph queries: ${homographSummary.byGroup[0]?.missedIds.join(", ")}`,
+    ).toBe(1);
+    expect(
+      highCardSummary.hitRate,
+      `Missed high-cardinality queries: ${highCardSummary.byGroup[0]?.missedIds.join(", ")}`,
+    ).toBe(1);
   });
 });

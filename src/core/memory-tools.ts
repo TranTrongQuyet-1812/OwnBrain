@@ -5,7 +5,7 @@ import {
   canAccessScene,
   resolveAllowedScenes,
 } from "./auth.js";
-import { normalizeForSearch } from "./normalize.js";
+import { normalizeForSearch, prepareSearchQuery } from "./normalize.js";
 import {
   forgetMemoryInputSchema,
   listMemoriesInputSchema,
@@ -252,7 +252,7 @@ export async function recallTool(
       : undefined;
 
   const hits = await ctx.adapter.searchMemories({
-    query: normalizeForSearch(input.query),
+    query: prepareSearchQuery(input.query),
     allowedScenes,
     scene: input.scene,
     currentScene,

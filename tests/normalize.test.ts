@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { normalizeForSearch } from "../src/core/normalize.js";
+import { normalizeForSearch, prepareSearchQuery } from "../src/core/normalize.js";
 
 describe("normalizeForSearch", () => {
   it("matches Vietnamese accented and unaccented phrases including đ/Đ", () => {
@@ -83,5 +83,25 @@ describe("normalizeForSearch", () => {
       "noinhau khoangtrang test",
     );
     expect(normalizeForSearch("👨‍👩‍👧‍👦 \u200Btest")).toBe("👨‍👩‍👧‍👦 test");
+  });
+
+  it("prepareSearchQuery strips only accented Vietnamese & non-colliding English stopwords while preserving unaccented homographs", () => {
+    // Accented Vietnamese stopwords are stripped
+    expect(prepareSearchQuery("quyết định của dự án về chống trùng lặp là gì")).toBe(
+      "quyet dinh du an chong trung lap",
+    );
+    // Unaccented Vietnamese homographs MUST be preserved intact
+    expect(prepareSearchQuery("lich thi")).toBe("lich thi");
+    expect(prepareSearchQuery("lịch thi")).toBe("lich thi");
+    expect(prepareSearchQuery("sao luu")).toBe("sao luu");
+    expect(prepareSearchQuery("an toan")).toBe("an toan");
+    expect(prepareSearchQuery("o cung")).toBe("o cung");
+    expect(prepareSearchQuery("the nho")).toBe("the nho");
+    // Unambiguous English stopwords (and contextual "the") are stripped
+    expect(prepareSearchQuery("what is the configuration for Prometheus")).toBe(
+      "configuration prometheus",
+    );
+    // All-stopword query falls back to keeping all tokens
+    expect(prepareSearchQuery("của và là")).toBe("cua va la");
   });
 });
