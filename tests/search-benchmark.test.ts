@@ -1,0 +1,201 @@
+import { performance } from "node:perf_hooks";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { SQLiteAdapter } from "../src/adapters/sqlite.js";
+import {
+  createLocalStdioAuthContext,
+  recallTool,
+  rememberTool,
+} from "../src/core/index.js";
+import {
+  BENCHMARK_MEMORIES,
+  BENCHMARK_QUESTIONS,
+  type BenchmarkGroup,
+} from "./search-benchmark-data.js";
+
+export interface GroupStats {
+  group: BenchmarkGroup;
+  total: number;
+  hitTop5: number;
+  hitRate: number;
+  withRetryHitTop5: number;
+  withRetryRate: number;
+  avgMs: number;
+  missedIds: string[];
+}
+
+export interface BenchmarkSummary {
+  total: number;
+  hitTop5: number;
+  hitRate: number;
+  withRetryHitTop5: number;
+  withRetryRate: number;
+  avgMs: number;
+  p95Ms: number;
+  byGroup: GroupStats[];
+}
+
+async function evaluateBenchmark(
+  adapter: SQLiteAdapter,
+  logicalToRealId: ReadonlyMap<string, string>,
+): Promise<BenchmarkSummary> {
+  const auth = createLocalStdioAuthContext();
+  const groupBuckets = new Map<
+    BenchmarkGroup,
+    {
+      total: number;
+      hitTop5: number;
+      withRetryHitTop5: number;
+      latencies: number[];
+      missedIds: string[];
+    }
+  >();
+  const allLatencies: number[] = [];
+
+  for (const q of BENCHMARK_QUESTIONS) {
+    let bucket = groupBuckets.get(q.group);
+    if (!bucket) {
+      bucket = {
+        total: 0,
+        hitTop5: 0,
+        withRetryHitTop5: 0,
+        latencies: [],
+        missedIds: [],
+      };
+      groupBuckets.set(q.group, bucket);
+    }
+
+    const expectedRealIds = q.expectedIds.map((lid) => logicalToRealId.get(lid)!);
+    const t0 = performance.now();
+    const res = await recallTool(
+      { adapter, auth },
+      { query: q.query, current_scene: q.currentScene, limit: 5 },
+    );
+    const elapsedMs = performance.now() - t0;
+    allLatencies.push(elapsedMs);
+    bucket.latencies.push(elapsedMs);
+    bucket.total++;
+
+    const returnedIds = new Set(res.items.map((item) => item.id));
+    const hit = expectedRealIds.some((id) => returnedIds.has(id));
+    if (hit) {
+      bucket.hitTop5++;
+      bucket.withRetryHitTop5++;
+    } else {
+      bucket.missedIds.push(q.id);
+      // Simulated AI retry using pre-written synonym/cross-lingual fallback query
+      if (q.retryQuery) {
+        const retryRes = await recallTool(
+          { adapter, auth },
+          {
+            query: q.retryQuery,
+            current_scene: q.currentScene,
+            limit: 5,
+          },
+        );
+        const retryIds = new Set(retryRes.items.map((item) => item.id));
+        if (expectedRealIds.some((id) => retryIds.has(id))) {
+          bucket.withRetryHitTop5++;
+        }
+      }
+    }
+  }
+
+  const sortedLat = [...allLatencies].sort((a, b) => a - b);
+  const p95Idx = Math.min(
+    sortedLat.length - 1,
+    Math.floor(sortedLat.length * 0.95),
+  );
+  const avgMs =
+    allLatencies.reduce((sum, v) => sum + v, 0) /
+    Math.max(1, allLatencies.length);
+
+  const byGroup: GroupStats[] = [];
+  let total = 0;
+  let hitTop5 = 0;
+  let withRetryHitTop5 = 0;
+
+  for (const [group, b] of groupBuckets.entries()) {
+    total += b.total;
+    hitTop5 += b.hitTop5;
+    withRetryHitTop5 += b.withRetryHitTop5;
+    byGroup.push({
+      group,
+      total: b.total,
+      hitTop5: b.hitTop5,
+      hitRate: b.hitTop5 / b.total,
+      withRetryHitTop5: b.withRetryHitTop5,
+      withRetryRate: b.withRetryHitTop5 / b.total,
+      avgMs:
+        b.latencies.reduce((s, v) => s + v, 0) / Math.max(1, b.latencies.length),
+      missedIds: b.missedIds,
+    });
+  }
+
+  return {
+    total,
+    hitTop5,
+    hitRate: hitTop5 / Math.max(1, total),
+    withRetryHitTop5,
+    withRetryRate: withRetryHitTop5 / Math.max(1, total),
+    avgMs,
+    p95Ms: sortedLat[p95Idx] ?? 0,
+    byGroup,
+  };
+}
+
+describe("Tier-1 keyword search benchmark (P1-12 synthetic dataset)", () => {
+  let adapter: SQLiteAdapter;
+  const logicalToRealId = new Map<string, string>();
+  const fixedNow = () => new Date("2026-12-03T10:00:00.000Z");
+
+  beforeAll(async () => {
+    adapter = new SQLiteAdapter(":memory:");
+    await adapter.init();
+    const auth = createLocalStdioAuthContext();
+
+    for (const mem of BENCHMARK_MEMORIES) {
+      const saved = await rememberTool(
+        { adapter, auth, now: fixedNow },
+        {
+          content: mem.content,
+          type: mem.type,
+          scene: mem.scene,
+          priority: mem.priority,
+        },
+      );
+      logicalToRealId.set(mem.id, saved.id);
+    }
+  });
+
+  afterAll(async () => {
+    await adapter.close();
+  });
+
+  it("meets Q9 thresholds (>=85% overall top-5, >=70% every group) deterministically across 60 synthetic questions", async () => {
+    expect(BENCHMARK_QUESTIONS.length).toBeGreaterThanOrEqual(50);
+
+    const first = await evaluateBenchmark(adapter, logicalToRealId);
+    const second = await evaluateBenchmark(adapter, logicalToRealId);
+
+    // Deterministic repeatability
+    expect(second.hitTop5).toBe(first.hitTop5);
+    expect(second.withRetryHitTop5).toBe(first.withRetryHitTop5);
+    expect(second.byGroup.map((g) => g.missedIds)).toEqual(
+      first.byGroup.map((g) => g.missedIds),
+    );
+
+    if (process.env.OWNBRAIN_BENCH_PRINT === "1") {
+      console.log(JSON.stringify(first, null, 2));
+    }
+
+    // Q9 acceptance thresholds on synthetic benchmark
+    expect(first.hitRate).toBeGreaterThanOrEqual(0.85);
+    for (const group of first.byGroup) {
+      expect(
+        group.hitRate,
+        `Group ${group.group} fell below Q9 70% floor`,
+      ).toBeGreaterThanOrEqual(0.7);
+    }
+    expect(first.withRetryRate).toBeGreaterThanOrEqual(first.hitRate);
+  });
+});

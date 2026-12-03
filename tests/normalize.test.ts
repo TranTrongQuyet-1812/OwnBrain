@@ -74,4 +74,14 @@ describe("normalizeForSearch", () => {
       "cafe naive uber istanbul",
     );
   });
+
+  it("folds Eth (Ð/ð) to d and strips invisible U+200B, U+00AD, U+FEFF without breaking ZWJ emoji", () => {
+    expect(normalizeForSearch("\u00D0ồng bộ \u00F0ường dẫn")).toBe(
+      "dong bo duong dan",
+    );
+    expect(normalizeForSearch("nối\u00ADnhau khoảng\u200Btrắng \uFEFFtest")).toBe(
+      "noinhau khoangtrang test",
+    );
+    expect(normalizeForSearch("👨‍👩‍👧‍👦 \u200Btest")).toBe("👨‍👩‍👧‍👦 test");
+  });
 });

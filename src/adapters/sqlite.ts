@@ -26,7 +26,9 @@ import {
   buildFtsMatchQuery,
   buildMemoryFilterClause,
   buildSceneTierExpression,
+  countMatchedSearchTokens,
   escapeLikePattern,
+  extractSearchTokens,
   isDuplicateMemoryConstraintError,
   mapMemoryRow,
   mapTokenRow,
@@ -227,12 +229,20 @@ export class SQLiteAdapter implements StorageAdapter {
     }
 
     const tier = buildSceneTierExpression(query.currentScene, "m");
+    const queryTokens = extractSearchTokens(trimmedQuery);
     const ftsQuery = buildFtsMatchQuery(trimmedQuery);
 
     if (ftsQuery !== null) {
       const whereClause = filter.sql
         ? `memories_fts MATCH ? AND ${filter.sql}`
         : "memories_fts MATCH ?";
+
+      // Fetch a wider BM25 candidate pool for multi-token queries so strong multi-keyword
+      // matches in other scenes are never crowded out before LIMIT by 1-word noise in current_scene.
+      const candidateLimit =
+        queryTokens.length >= 2
+          ? Math.max(query.limit * 8, 50)
+          : query.limit;
 
       const sql = `
         SELECT
@@ -242,7 +252,7 @@ export class SQLiteAdapter implements StorageAdapter {
         FROM memories_fts
         JOIN memories m ON m.row_id = memories_fts.rowid
         WHERE ${whereClause}
-        ORDER BY scene_tier ASC, score DESC, m.created_at DESC, m.id ASC
+        ORDER BY ${queryTokens.length >= 2 ? "score DESC, scene_tier ASC" : "scene_tier ASC, score DESC"}, m.created_at DESC, m.id ASC
         LIMIT ?
       `;
 
@@ -250,15 +260,51 @@ export class SQLiteAdapter implements StorageAdapter {
         ...tier.params,
         ftsQuery,
         ...filter.params,
-        query.limit,
+        candidateLimit,
       ];
 
       try {
         const rows = db.prepare(sql).all(...params) as SqlRow[];
         if (rows.length > 0) {
-          return rows.map((row) => ({
-            memory: mapMemoryRow(row),
-            score: Number(row.score),
+          const strongThreshold =
+            queryTokens.length >= 2
+              ? Math.max(2, Math.ceil(queryTokens.length * 0.4))
+              : 1;
+
+          const ranked = rows.map((row) => {
+            const memory = mapMemoryRow(row);
+            const matchedCount =
+              queryTokens.length >= 2
+                ? countMatchedSearchTokens(memory.content_normalized, queryTokens)
+                : 1;
+            const matchQuality = matchedCount >= strongThreshold ? 0 : 1;
+            return {
+              memory,
+              score: Number(row.score),
+              sceneTier: Number(row.scene_tier),
+              matchQuality,
+            };
+          });
+
+          ranked.sort((a, b) => {
+            if (a.matchQuality !== b.matchQuality) {
+              return a.matchQuality - b.matchQuality;
+            }
+            if (a.sceneTier !== b.sceneTier) {
+              return a.sceneTier - b.sceneTier;
+            }
+            if (b.score !== a.score) {
+              return b.score - a.score;
+            }
+            if (b.memory.created_at !== a.memory.created_at) {
+              return b.memory.created_at.localeCompare(a.memory.created_at);
+            }
+            return a.memory.id.localeCompare(b.memory.id);
+          });
+
+          return ranked.slice(0, query.limit).map(({ memory, score }) => ({
+            memory,
+            score,
           }));
         }
       } catch {

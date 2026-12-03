@@ -27,6 +27,88 @@ export interface MemoryFilterOptions {
 
 const FTS_TOKEN_PATTERN = /[\p{L}\p{N}]+/gu;
 
+// Conservative function words (normalized unaccented Vietnamese + English) stripped
+// from multi-token FTS5 OR queries so filler words cannot flood results or let weak
+// current_scene matches outrank strong content matches in other scenes.
+const SEARCH_STOPWORDS = new Set([
+  // English function words
+  "a",
+  "an",
+  "the",
+  "and",
+  "or",
+  "of",
+  "to",
+  "in",
+  "on",
+  "at",
+  "for",
+  "with",
+  "by",
+  "from",
+  "is",
+  "are",
+  "was",
+  "were",
+  "be",
+  "been",
+  "it",
+  "this",
+  "that",
+  "these",
+  "those",
+  "as",
+  "what",
+  "how",
+  "when",
+  "where",
+  "which",
+  "who",
+  "why",
+  "do",
+  "does",
+  "did",
+  "can",
+  "could",
+  "should",
+  "would",
+  "my",
+  "our",
+  "your",
+  "about",
+  "into",
+  // Vietnamese normalized function words
+  "cua",
+  "va",
+  "la",
+  "cho",
+  "voi",
+  "trong",
+  "ve",
+  "o",
+  "vao",
+  "cac",
+  "nhung",
+  "nay",
+  "gi",
+  "nao",
+  "de",
+  "thi",
+  "toi",
+  "minh",
+  "tren",
+  "tu",
+  "den",
+  "cach",
+  "viec",
+  "bao",
+  "nhieu",
+  "nhu",
+  "tai",
+  "sao",
+  "xem",
+]);
+
 /**
  * Escapes `\`, `%`, and `_` for parameterized `LIKE ? ESCAPE '\'` queries so
  * wildcards in user input are matched literally.
@@ -36,18 +118,55 @@ export function escapeLikePattern(value: string): string {
 }
 
 /**
+ * Extracts unique meaningful normalized tokens (filtering conservative Vietnamese
+ * and English stopwords unless all tokens are stopwords).
+ */
+export function extractSearchTokens(normalizedQuery: string): string[] {
+  const rawTokens = normalizedQuery.match(FTS_TOKEN_PATTERN);
+  if (!rawTokens || rawTokens.length === 0) {
+    return [];
+  }
+
+  const uniqueTokens = Array.from(new Set(rawTokens));
+  const meaningful = uniqueTokens.filter(
+    (token) => !SEARCH_STOPWORDS.has(token),
+  );
+  return meaningful.length > 0 ? meaningful : uniqueTokens;
+}
+
+/**
+ * Counts how many distinct query tokens appear in `contentNormalized`.
+ */
+export function countMatchedSearchTokens(
+  contentNormalized: string,
+  queryTokens: readonly string[],
+): number {
+  if (queryTokens.length === 0) {
+    return 0;
+  }
+  const contentTokens = new Set(contentNormalized.match(FTS_TOKEN_PATTERN) ?? []);
+  let matched = 0;
+  for (const token of queryTokens) {
+    if (contentTokens.has(token)) {
+      matched++;
+    }
+  }
+  return matched;
+}
+
+/**
  * Builds a safe FTS5 MATCH expression by extracting Unicode letter/digit tokens,
- * quoting each token as a literal, and joining them with `OR` so natural-language
- * multi-word queries match partial overlaps while BM25 ranks higher-overlap rows first.
+ * removing common Vietnamese/English stopwords (falling back to all tokens if every
+ * token is a stopword), quoting each unique token as a literal, and joining with `OR`.
  * Quoting neutralizes FTS5 operators (`OR`, `AND`, `NOT`, `NEAR`) and syntax characters.
  * Returns `null` when no alphanumeric tokens exist (caller should use LIKE fallback).
  */
 export function buildFtsMatchQuery(normalizedQuery: string): string | null {
-  const tokens = normalizedQuery.match(FTS_TOKEN_PATTERN);
-  if (!tokens || tokens.length === 0) {
+  const selected = extractSearchTokens(normalizedQuery);
+  if (selected.length === 0) {
     return null;
   }
-  return tokens.map((token) => `"${token}"`).join(" OR ");
+  return selected.map((token) => `"${token}"`).join(" OR ");
 }
 
 /**
