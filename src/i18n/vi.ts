@@ -112,14 +112,16 @@ export const vi: Messages = {
   initClientHttpHint:
     "Bước tiếp theo: thay <YOUR_OWNBRAIN_TOKEN> bằng token tạo từ `ownbrain token create`. CẢNH BÁO: khi đã điền token thật vào `.mcp.json` (hoặc file cấu hình client), tuyệt đối không commit file đó lên git.",
   migrateTencentUsage: [
-    "Cách dùng: ownbrain migrate-tencent <đường-dẫn-vectors.db> [--dry-run] [--db <db-đích>] [--lang <en|vi>]",
+    "Cách dùng: ownbrain migrate-tencent <đường-dẫn-vectors.db> [--dry-run] [--scene-map <file.json>] [--db <db-đích>] [--lang <en|vi>]",
     "",
     "Mở file nguồn `vectors.db` ở chế độ chỉ đọc, ánh xạ dữ liệu `l1_records`, lọc trùng và kiểm tra Secret Guard trước khi nhập vào OwnBrain.",
   ].join("\n"),
   migrateTencentMissingSource:
-    "Thiếu đường dẫn file nguồn. Cách dùng: ownbrain migrate-tencent <đường-dẫn-vectors.db> [--dry-run]",
+    "Thiếu đường dẫn file nguồn. Cách dùng: ownbrain migrate-tencent <đường-dẫn-vectors.db> [--dry-run] [--scene-map <file.json>]",
   migrateTencentSourceNotFound: "Không tìm thấy file cơ sở dữ liệu nguồn: {path}",
   migrateTencentInvalidSource: "File Tencent Memory không hợp lệ: {detail}",
+  migrateTencentSceneMapNotFound: "Không tìm thấy file --scene-map: {path}",
+  migrateTencentSceneMapInvalid: "File --scene-map không hợp lệ: {detail}",
   migrateTencentDryRunHeader: "Chuyển dữ liệu Tencent Memory (CHẠY THỬ --dry-run — không ghi dữ liệu):",
   migrateTencentCompleteHeader: "Hoàn tất chuyển dữ liệu Tencent Memory:",
   migrateTencentPaths: "Nguồn: {source}\nĐích: {target}",
@@ -127,7 +129,9 @@ export const vi: Messages = {
     "Tổng kết: Tổng nguồn: {total} = Dự kiến nhập: {imported} + Trùng: {duplicates} + Bị chặn: {blocked}",
   migrateTencentSummaryApplied:
     "Tổng kết: Tổng nguồn: {total} = Đã nhập: {imported} + Trùng: {duplicates} + Bị chặn: {blocked}",
-  migrateTencentScenesHeader: "Danh sách scene (giữ nguyên từ dữ liệu cũ):",
+  migrateTencentRemappedScenes:
+    "Đã áp dụng --scene-map cho {count} bản ghi.",
+  migrateTencentScenesHeader: "Danh sách scene (sau khi ánh xạ):",
   migrateTencentMappedTypes: "Các loại ký ức cũ đã ánh xạ: {mappings}",
   migrateTencentBlockedHeader:
     "Danh sách ID bản ghi bị chặn (không nhập; ẩn nội dung để đảm bảo an toàn):",

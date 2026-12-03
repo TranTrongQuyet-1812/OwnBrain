@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
@@ -18,8 +18,10 @@ import { formatMessage, type Messages } from "../i18n/index.js";
 import type { CliIo } from "./token.js";
 
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/g;
+const HAS_CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
 const MAX_CONTENT_LENGTH = 10_000;
 const MAX_SCENE_LENGTH = 100;
+const MAX_LEGACY_TYPE_LABEL_LENGTH = 50;
 
 export interface MigrateTencentCommandDeps {
   io: CliIo;
@@ -33,6 +35,7 @@ export interface MigrateTencentOptions {
   sourcePath: string;
   targetDbPath: string;
   dryRun: boolean;
+  sceneMap?: ReadonlyMap<string, string>;
   now?: () => Date;
 }
 
@@ -58,6 +61,7 @@ export interface MigrateTencentResult {
   imported: number;
   duplicates: number;
   blocked: number;
+  remappedScenes: number;
   scenes: MigrateSceneStat[];
   blockedRecords: MigrateBlockedRecord[];
   mappedTypeCounts: Record<string, number>;
@@ -79,25 +83,39 @@ function mapLegacyType(rawType: unknown): {
   mapped: MemoryType;
   legacyLabel: string | null;
 } {
-  const normalized =
-    typeof rawType === "string" ? rawType.trim().toLowerCase() : "";
+  // Strip ASCII control chars (ESC, CR, LF, TAB, NUL) before printing legacy type labels.
+  const sanitized =
+    typeof rawType === "string"
+      ? rawType
+          .replace(CONTROL_CHAR_PATTERN, "")
+          .normalize("NFC")
+          .trim()
+          .toLowerCase()
+          .slice(0, MAX_LEGACY_TYPE_LABEL_LENGTH)
+      : "";
   if (
-    normalized === "fact" ||
-    normalized === "decision" ||
-    normalized === "persona" ||
-    normalized === "project"
+    sanitized === "fact" ||
+    sanitized === "decision" ||
+    sanitized === "persona" ||
+    sanitized === "project"
   ) {
-    return { mapped: normalized, legacyLabel: null };
+    return { mapped: sanitized, legacyLabel: null };
   }
-  if (normalized === "milestone") {
+  if (sanitized === "milestone") {
     return { mapped: "project", legacyLabel: "milestone->project" };
   }
-  if (normalized === "convention") {
+  if (sanitized === "convention") {
     return { mapped: "decision", legacyLabel: "convention->decision" };
   }
+  if (sanitized.length === 0) {
+    return { mapped: "fact", legacyLabel: "(empty)->fact" };
+  }
+  const safeLabel = checkSecret(sanitized).allowed
+    ? sanitized
+    : "<redacted-type>";
   return {
     mapped: "fact",
-    legacyLabel: normalized ? `${normalized}->fact` : "(empty)->fact",
+    legacyLabel: `${safeLabel}->fact`,
   };
 }
 
@@ -114,6 +132,75 @@ function mapLegacyScene(rawScene: unknown): string {
     return DEFAULT_SCENE;
   }
   return cleaned;
+}
+
+/**
+ * Loads and strictly validates a `--scene-map <file.json>` mapping (`{ "OldScene": "NewScene" }`).
+ * Rejects control characters, wildcard `"*"`, empty/oversized values, and secret-like target scenes
+ * without ever echoing rejected target values.
+ */
+export function loadSceneMapFile(filePath: string): ReadonlyMap<string, string> {
+  const resolvedPath = resolve(filePath);
+  if (!existsSync(resolvedPath)) {
+    throw new Error(`SCENE_MAP_NOT_FOUND:${resolvedPath}`);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(resolvedPath, "utf8"));
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "Invalid JSON";
+    throw new Error(`SCENE_MAP_INVALID:${detail}`);
+  }
+
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(
+      'SCENE_MAP_INVALID:Scene map must be a JSON object mapping "oldScene": "newScene".',
+    );
+  }
+
+  const map = new Map<string, string>();
+  for (const [rawKey, rawValue] of Object.entries(
+    parsed as Record<string, unknown>,
+  )) {
+    const sourceKey = rawKey
+      .replace(CONTROL_CHAR_PATTERN, "")
+      .normalize("NFC")
+      .trim();
+    if (sourceKey.length === 0) {
+      throw new Error("SCENE_MAP_INVALID:Source scene key cannot be empty.");
+    }
+    if (typeof rawValue !== "string") {
+      throw new Error(
+        `SCENE_MAP_INVALID:Target scene for "${sourceKey}" must be a string.`,
+      );
+    }
+    if (HAS_CONTROL_CHAR_PATTERN.test(rawValue)) {
+      throw new Error(
+        `SCENE_MAP_INVALID:Target scene for "${sourceKey}" cannot contain control characters.`,
+      );
+    }
+    const targetScene = rawValue.normalize("NFC").trim();
+    if (targetScene.length === 0 || targetScene.length > MAX_SCENE_LENGTH) {
+      throw new Error(
+        `SCENE_MAP_INVALID:Target scene for "${sourceKey}" must be 1-${MAX_SCENE_LENGTH} characters.`,
+      );
+    }
+    if (targetScene === WILDCARD_SCENE) {
+      throw new Error(
+        `SCENE_MAP_INVALID:Target scene for "${sourceKey}" cannot be "*".`,
+      );
+    }
+    if (!checkSecret(targetScene).allowed) {
+      // Never echo the rejected target value in the error message.
+      throw new Error(
+        `SCENE_MAP_INVALID:Target scene for "${sourceKey}" was rejected by Secret Guard.`,
+      );
+    }
+    map.set(sourceKey, targetScene);
+  }
+
+  return map;
 }
 
 function mapLegacyPriority(rawPriority: unknown): number {
@@ -238,14 +325,31 @@ export async function migrateTencentDatabase(
     await adapter.init();
   }
 
-  const sceneMap = new Map<string, MigrateSceneStat>();
-  const getSceneStat = (scene: string): MigrateSceneStat => {
-    let stat = sceneMap.get(scene);
+  const sceneStatsMap = new Map<string, MigrateSceneStat>();
+  const getSceneStat = (sceneLabel: string): MigrateSceneStat => {
+    let stat = sceneStatsMap.get(sceneLabel);
     if (!stat) {
-      stat = { scene, total: 0, imported: 0, duplicates: 0, blocked: 0 };
-      sceneMap.set(scene, stat);
+      stat = {
+        scene: sceneLabel,
+        total: 0,
+        imported: 0,
+        duplicates: 0,
+        blocked: 0,
+      };
+      sceneStatsMap.set(sceneLabel, stat);
     }
     return stat;
+  };
+
+  // Stable masked labels for secret-like scene names so raw secrets never appear in output.
+  const redactedSceneLabels = new Map<string, string>();
+  const getRedactedSceneLabel = (secretScene: string): string => {
+    let label = redactedSceneLabels.get(secretScene);
+    if (!label) {
+      label = `<redacted-scene-#${redactedSceneLabels.size + 1}>`;
+      redactedSceneLabels.set(secretScene, label);
+    }
+    return label;
   };
 
   const blockedRecords: MigrateBlockedRecord[] = [];
@@ -253,15 +357,39 @@ export async function migrateTencentDatabase(
   let imported = 0;
   let duplicates = 0;
   let blocked = 0;
+  let remappedScenes = 0;
 
   try {
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i]!;
       const recordId =
         typeof row.record_id === "string" && row.record_id.trim().length > 0
-          ? row.record_id.trim()
+          ? row.record_id.replace(CONTROL_CHAR_PATTERN, "").trim()
           : `row_${i + 1}`;
-      const scene = mapLegacyScene(row.scene_name);
+      const baseScene = mapLegacyScene(row.scene_name);
+      const mappedScene = options.sceneMap?.get(baseScene);
+      const scene = mappedScene ?? baseScene;
+      if (mappedScene !== undefined && mappedScene !== baseScene) {
+        remappedScenes++;
+      }
+
+      // Check Secret Guard on scene BEFORE recording it in scene stats or blocked list
+      // so secret-like scene names are ALWAYS masked and never printed.
+      const sceneVerdict = checkSecret(scene);
+      if (!sceneVerdict.allowed) {
+        const maskedScene = getRedactedSceneLabel(scene);
+        const sceneStat = getSceneStat(maskedScene);
+        sceneStat.total++;
+        sceneStat.blocked++;
+        blocked++;
+        blockedRecords.push({
+          id: recordId,
+          scene: maskedScene,
+          reason: sceneVerdict.reason,
+        });
+        continue;
+      }
+
       const sceneStat = getSceneStat(scene);
       sceneStat.total++;
 
@@ -289,18 +417,6 @@ export async function migrateTencentDatabase(
           id: recordId,
           scene,
           reason: contentVerdict.reason,
-        });
-        continue;
-      }
-
-      const sceneVerdict = checkSecret(scene);
-      if (!sceneVerdict.allowed) {
-        blocked++;
-        sceneStat.blocked++;
-        blockedRecords.push({
-          id: recordId,
-          scene,
-          reason: sceneVerdict.reason,
         });
         continue;
       }
@@ -371,7 +487,7 @@ export async function migrateTencentDatabase(
     }
   }
 
-  const scenes = Array.from(sceneMap.values()).sort((a, b) => {
+  const scenes = Array.from(sceneStatsMap.values()).sort((a, b) => {
     if (b.total !== a.total) {
       return b.total - a.total;
     }
@@ -386,6 +502,7 @@ export async function migrateTencentDatabase(
     imported,
     duplicates,
     blocked,
+    remappedScenes,
     scenes,
     blockedRecords,
     mappedTypeCounts,
@@ -408,6 +525,7 @@ export async function runMigrateTencentCommand(
 ): Promise<number> {
   let values: {
     "dry-run"?: boolean;
+    "scene-map"?: string;
     db?: string;
     lang?: string;
     help?: boolean;
@@ -419,6 +537,7 @@ export async function runMigrateTencentCommand(
       args,
       options: {
         "dry-run": { type: "boolean" },
+        "scene-map": { type: "string" },
         db: { type: "string" },
         lang: { type: "string" },
         help: { type: "boolean", short: "h" },
@@ -460,6 +579,36 @@ export async function runMigrateTencentCommand(
     return 1;
   }
 
+  let sceneMap: ReadonlyMap<string, string> | undefined;
+  const rawSceneMapPath = values["scene-map"]?.trim();
+  if (rawSceneMapPath) {
+    try {
+      sceneMap = loadSceneMapFile(rawSceneMapPath);
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : "Invalid scene map";
+      if (raw.startsWith("SCENE_MAP_NOT_FOUND:")) {
+        deps.io.stderr(
+          `${formatMessage(deps.messages.migrateTencentSceneMapNotFound, {
+            path: raw.slice("SCENE_MAP_NOT_FOUND:".length),
+          })}\n`,
+        );
+      } else if (raw.startsWith("SCENE_MAP_INVALID:")) {
+        deps.io.stderr(
+          `${formatMessage(deps.messages.migrateTencentSceneMapInvalid, {
+            detail: raw.slice("SCENE_MAP_INVALID:".length),
+          })}\n`,
+        );
+      } else {
+        deps.io.stderr(
+          `${formatMessage(deps.messages.migrateTencentSceneMapInvalid, {
+            detail: raw,
+          })}\n`,
+        );
+      }
+      return 1;
+    }
+  }
+
   const targetDbPath =
     values.db?.trim() ||
     deps.defaultDbPath?.trim() ||
@@ -473,6 +622,7 @@ export async function runMigrateTencentCommand(
       sourcePath: rawSourcePath,
       targetDbPath,
       dryRun,
+      sceneMap,
       now: deps.now,
     });
   } catch (err) {
@@ -516,6 +666,14 @@ export async function runMigrateTencentCommand(
     })}\n`,
   );
 
+  if (result.remappedScenes > 0) {
+    deps.io.stdout(
+      `${formatMessage(deps.messages.migrateTencentRemappedScenes, {
+        count: String(result.remappedScenes),
+      })}\n`,
+    );
+  }
+
   deps.io.stdout(`${deps.messages.migrateTencentScenesHeader}\n`);
   for (const s of result.scenes) {
     deps.io.stdout(
@@ -538,9 +696,11 @@ export async function runMigrateTencentCommand(
 
   if (result.blockedRecords.length > 0) {
     deps.io.stdout(`${deps.messages.migrateTencentBlockedHeader}\n`);
-    // Never print memory content or secret text; output ID, scene, and reason code only.
+    // Never print memory content or secret values; output ID, masked/safe scene, and reason code only.
     for (const item of result.blockedRecords) {
-      deps.io.stdout(`  - ${item.id} (scene: ${item.scene}, reason: ${item.reason})\n`);
+      deps.io.stdout(
+        `  - ${item.id} (scene: ${item.scene}, reason: ${item.reason})\n`,
+      );
     }
   }
 

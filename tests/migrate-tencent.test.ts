@@ -430,4 +430,205 @@ describe("P2-01 migrate-tencent CLI", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("masks secret-like scene names in both scene breakdown and blocked list, and strips control chars from legacy type labels", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "ownbrain-migrate-redact-"));
+    try {
+      const sourceDb = join(tempDir, "vectors.db");
+      const targetDb = join(tempDir, "brain.db");
+      const secretScene = ["ghp", "abcdef1234567890abcdef1234567890abcd"].join("_");
+      const db = new DatabaseSync(sourceDb);
+      db.exec(`
+        CREATE TABLE l1_records (
+          record_id TEXT PRIMARY KEY,
+          content TEXT NOT NULL,
+          type TEXT DEFAULT '',
+          priority INTEGER DEFAULT 50,
+          scene_name TEXT DEFAULT '',
+          session_key TEXT DEFAULT '',
+          session_id TEXT DEFAULT '',
+          timestamp_str TEXT DEFAULT '',
+          timestamp_start TEXT DEFAULT '',
+          timestamp_end TEXT DEFAULT '',
+          created_time TEXT DEFAULT '',
+          updated_time TEXT DEFAULT '',
+          metadata_json TEXT DEFAULT '{}'
+        );
+      `);
+      const insert = db.prepare(`
+        INSERT INTO l1_records (record_id, content, type, priority, scene_name, created_time, updated_time)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+      insert.run(
+        "l1_sec_scene_1",
+        "Benign note placed under a secret-like scene name.",
+        "fact",
+        85,
+        secretScene,
+        "2026-09-25T10:00:00.000Z",
+        "2026-09-25T10:00:00.000Z",
+      );
+      insert.run(
+        "l1_ctrl_type_1",
+        "Note with control characters in legacy type label.",
+        "weird\u001b[31m\nfake_line\r\tlabel",
+        85,
+        "OwnBrain",
+        "2026-09-25T10:05:00.000Z",
+        "2026-09-25T10:05:00.000Z",
+      );
+      db.close();
+
+      let out = "";
+      let err = "";
+      const code = await runCli(
+        ["migrate-tencent", sourceDb, "--dry-run", "--db", targetDb],
+        {
+          io: {
+            stdout: (c) => {
+              out += c;
+            },
+            stderr: (c) => {
+              err += c;
+            },
+          },
+          env: { OWNBRAIN_LANG: "en" },
+        },
+      );
+
+      expect(code).toBe(0);
+      expect(err).toBe("");
+      // Secret scene name MUST NEVER appear in stdout or stderr
+      expect(out).not.toContain(secretScene);
+      expect(err).not.toContain(secretScene);
+      expect(out).toContain("l1_sec_scene_1");
+      expect(out).toMatch(/<redacted-scene-#1>/);
+      // Control chars (ESC, raw injected newline/CR/TAB) MUST NOT appear inside mapped legacy type label
+      expect(out).not.toContain("\u001b");
+      expect(out).not.toContain("\r");
+      expect(out).not.toMatch(/Mapped legacy types:[^\n]*\nfake_line/);
+      expect(out).toContain("weird[31mfake_linelabel->fact");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports --scene-map <file.json> to merge scenes, deduplicate across merged scenes, and reject invalid/secret map targets", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "ownbrain-migrate-map-"));
+    try {
+      const sourceDb = join(tempDir, "vectors.db");
+      const targetDb = join(tempDir, "brain.db");
+      const { secretId } = createSyntheticTencentDb(sourceDb);
+      const beforeHash = sha256File(sourceDb);
+
+      // Map "Work" -> "OwnBrain": note #3 in Work has identical content to #1 in OwnBrain,
+      // so merging Work -> OwnBrain MUST deduplicate #3 against #1!
+      const mapPath = join(tempDir, "scene-map.json");
+      writeFileSync(
+        mapPath,
+        JSON.stringify({ Work: "OwnBrain" }, null, 2),
+        "utf8",
+      );
+
+      let dryOut = "";
+      let dryErr = "";
+      const dryCode = await runCli(
+        [
+          "migrate-tencent",
+          sourceDb,
+          "--dry-run",
+          "--scene-map",
+          mapPath,
+          "--db",
+          targetDb,
+        ],
+        {
+          io: {
+            stdout: (c) => {
+              dryOut += c;
+            },
+            stderr: (c) => {
+              dryErr += c;
+            },
+          },
+          env: { OWNBRAIN_LANG: "en" },
+        },
+      );
+
+      expect(dryCode).toBe(0);
+      expect(dryErr).toBe("");
+      expect(existsSync(targetDb)).toBe(false);
+      expect(sha256File(sourceDb)).toBe(beforeHash);
+      // 8 total = 5 would import (since Work copy of #1 is now duplicate!) + 2 duplicates + 1 blocked
+      expect(dryOut).toMatch(/Total source:\s*8\b/i);
+      expect(dryOut).toMatch(/Would import:\s*5\b/i);
+      expect(dryOut).toMatch(/Duplicates:\s*2\b/i);
+      expect(dryOut).toMatch(/Blocked:\s*1\b/i);
+      expect(dryOut).toContain("OwnBrain");
+      expect(dryOut).not.toMatch(/^\s*-\s*Work:/m);
+      expect(dryOut).toContain(secretId);
+
+      // Real run with --scene-map writes records under mapped scene
+      const realCode = await runCli(
+        [
+          "migrate-tencent",
+          sourceDb,
+          "--scene-map",
+          mapPath,
+          "--db",
+          targetDb,
+        ],
+        {
+          io: { stdout: () => {}, stderr: () => {} },
+          env: { OWNBRAIN_LANG: "en" },
+        },
+      );
+      expect(realCode).toBe(0);
+      const adapter = new SQLiteAdapter(targetDb);
+      await adapter.init();
+      try {
+        const stats = await adapter.getMemoryStats(["*"]);
+        expect(stats.total).toBe(5);
+        expect(stats.byScene["Work"]).toBeUndefined();
+        expect(stats.byScene["OwnBrain"]).toBe(2);
+        expect(stats.byScene["General"]).toBe(3);
+      } finally {
+        await adapter.close();
+      }
+
+      // Invalid scene-map targets (wildcard "*", secret token, missing file) MUST fail cleanly
+      const wildcardMapPath = join(tempDir, "bad-wildcard.json");
+      writeFileSync(wildcardMapPath, JSON.stringify({ Work: "*" }), "utf8");
+      const wildcardCode = await runCli(
+        ["migrate-tencent", sourceDb, "--dry-run", "--scene-map", wildcardMapPath],
+        { io: { stdout: () => {}, stderr: () => {} }, env: { OWNBRAIN_LANG: "en" } },
+      );
+      expect(wildcardCode).toBe(1);
+
+      const secretTarget = ["ghp", "999988887777666655554444333322221111"].join("_");
+      const secretMapPath = join(tempDir, "bad-secret.json");
+      writeFileSync(
+        secretMapPath,
+        JSON.stringify({ Work: secretTarget }),
+        "utf8",
+      );
+      let secretErr = "";
+      const secretCode = await runCli(
+        ["migrate-tencent", sourceDb, "--dry-run", "--scene-map", secretMapPath],
+        {
+          io: {
+            stdout: () => {},
+            stderr: (c) => {
+              secretErr += c;
+            },
+          },
+          env: { OWNBRAIN_LANG: "en" },
+        },
+      );
+      expect(secretCode).toBe(1);
+      expect(secretErr).not.toContain(secretTarget);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

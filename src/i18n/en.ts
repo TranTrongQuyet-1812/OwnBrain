@@ -109,14 +109,16 @@ export const en = {
   initClientHttpHint:
     "Next step: replace <YOUR_OWNBRAIN_TOKEN> with a token from `ownbrain token create`. WARNING: once a real token is placed in `.mcp.json` (or any client config), do NOT commit that file to git.",
   migrateTencentUsage: [
-    "Usage: ownbrain migrate-tencent <vectors.db-path> [--dry-run] [--db <target-db>] [--lang <en|vi>]",
+    "Usage: ownbrain migrate-tencent <vectors.db-path> [--dry-run] [--scene-map <file.json>] [--db <target-db>] [--lang <en|vi>]",
     "",
     "Reads legacy Tencent Memory `l1_records` strictly read-only, maps fields, deduplicates, checks Secret Guard, and imports into OwnBrain SQLite.",
   ].join("\n"),
   migrateTencentMissingSource:
-    "Missing source database path. Usage: ownbrain migrate-tencent <vectors.db-path> [--dry-run]",
+    "Missing source database path. Usage: ownbrain migrate-tencent <vectors.db-path> [--dry-run] [--scene-map <file.json>]",
   migrateTencentSourceNotFound: "Source database file not found: {path}",
   migrateTencentInvalidSource: "Invalid Tencent Memory database: {detail}",
+  migrateTencentSceneMapNotFound: "Scene map file not found: {path}",
+  migrateTencentSceneMapInvalid: "Invalid --scene-map file: {detail}",
   migrateTencentDryRunHeader: "Tencent Memory migration (DRY RUN — no data written):",
   migrateTencentCompleteHeader: "Tencent Memory migration complete:",
   migrateTencentPaths: "Source: {source}\nTarget: {target}",
@@ -124,7 +126,9 @@ export const en = {
     "Summary: Total source: {total} = Would import: {imported} + Duplicates: {duplicates} + Blocked: {blocked}",
   migrateTencentSummaryApplied:
     "Summary: Total source: {total} = Imported: {imported} + Duplicates: {duplicates} + Blocked: {blocked}",
-  migrateTencentScenesHeader: "Scenes (preserved from legacy database):",
+  migrateTencentRemappedScenes:
+    "Applied --scene-map to {count} record(s).",
+  migrateTencentScenesHeader: "Scenes (after mapping):",
   migrateTencentMappedTypes: "Mapped legacy types: {mappings}",
   migrateTencentBlockedHeader:
     "Blocked record IDs (never imported; content omitted for safety):",
