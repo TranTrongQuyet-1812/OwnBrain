@@ -12,6 +12,7 @@ import {
   InMemoryAuthRateLimiter,
   type AuthRateLimiter,
 } from "./rate-limit.js";
+import { registerRestApiRoutes } from "./rest-api.js";
 
 export const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
 
@@ -88,6 +89,7 @@ function unauthorizedResponse(): Response {
 function withResponseHeaders(
   response: Response,
   allowedOrigin: string | null,
+  allowCredentials = false,
 ): Response {
   const headers = new Headers(response.headers);
   headers.set("X-Content-Type-Options", "nosniff");
@@ -96,6 +98,9 @@ function withResponseHeaders(
 
   if (allowedOrigin) {
     headers.set("Access-Control-Allow-Origin", allowedOrigin);
+    if (allowCredentials) {
+      headers.set("Access-Control-Allow-Credentials", "true");
+    }
     const existingVary = headers.get("Vary");
     if (!existingVary) {
       headers.set("Vary", "Origin");
@@ -337,6 +342,21 @@ export function createHttpApp(options: HttpAppOptions): Hono {
     } finally {
       await mcpServer.close().catch(() => {});
     }
+  });
+
+  registerRestApiRoutes(app, {
+    adapter: options.adapter,
+    now,
+    allowedOriginSet,
+    maxBodyBytes,
+    rateLimiter,
+    getClientKey,
+    onUnexpectedError,
+    normalizeOrigin,
+    hasTokenInUrl,
+    extractBearerToken,
+    readBoundedBodyText,
+    withResponseHeaders,
   });
 
   return app;
