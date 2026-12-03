@@ -378,9 +378,12 @@ export function canAccessScene(auth: AuthContext, scene: string): boolean {
 
 export function assertSceneAccess(auth: AuthContext, scene: string): void {
   if (!canAccessScene(auth, scene)) {
+    const allowedList = isValidAuthContextScope(auth)
+      ? auth.allowedScenes.join(", ")
+      : "none";
     throw new AuthorizationError(
       "FORBIDDEN_SCENE",
-      "Access to requested scene is forbidden by token scope",
+      `Access to scene "${scene}" is forbidden by token scope (allowed scenes: ${allowedList})`,
     );
   }
 }

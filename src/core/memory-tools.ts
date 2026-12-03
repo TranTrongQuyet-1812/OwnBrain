@@ -1,0 +1,436 @@
+import {
+  assertSceneAccess,
+  assertSceneMoveAccess,
+  assertToolPermission,
+  canAccessScene,
+  resolveAllowedScenes,
+} from "./auth.js";
+import { normalizeForSearch } from "./normalize.js";
+import {
+  forgetMemoryInputSchema,
+  listMemoriesInputSchema,
+  recallInputSchema,
+  rememberInputSchema,
+  updateMemoryInputSchema,
+} from "./schemas.js";
+import { assertNoSecret } from "./secret-guard.js";
+import {
+  DuplicateMemoryError,
+  type StorageAdapter,
+  type UpdateMemoryRecord,
+} from "./storage.js";
+import type { AuthContext, Memory, MemoryType } from "./types.js";
+
+const MEMORY_ID_RANDOM_BYTES = 12;
+const KEYWORD_PREVIEW_PAGE_SIZE = 100;
+const EXCERPT_MAX_LENGTH = 160;
+const WHITESPACE_RUN = /\s+/g;
+
+/**
+ * Thrown for both non-existent memory IDs and out-of-scope IDs so callers
+ * cannot probe whether an ID exists in another scene.
+ */
+export class MemoryNotFoundError extends Error {
+  readonly code = "MEMORY_NOT_FOUND";
+
+  constructor() {
+    super("Memory not found");
+    this.name = "MemoryNotFoundError";
+  }
+}
+
+export type MemoryView = Omit<Memory, "content_normalized" | "content_hash">;
+
+export interface ToolExecutionContext {
+  adapter: StorageAdapter;
+  auth: AuthContext;
+  now?: () => Date;
+}
+
+export interface RememberResult {
+  duplicate: boolean;
+  id: string;
+  memory: MemoryView;
+}
+
+export interface RecallItem extends MemoryView {
+  score: number;
+}
+
+export interface RecallResult {
+  items: RecallItem[];
+}
+
+export interface ListMemoriesToolResult {
+  items: MemoryView[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface UpdateMemoryResult {
+  memory: MemoryView;
+}
+
+export interface ForgetPreviewMatch {
+  id: string;
+  excerpt: string;
+  scene: string;
+  type: MemoryType;
+}
+
+export type ForgetMemoryResult =
+  | {
+      mode: "deleted";
+      deleted: true;
+      id: string;
+    }
+  | {
+      mode: "preview";
+      deleted: false;
+      matches: ForgetPreviewMatch[];
+      has_more: boolean;
+    };
+
+function bytesToHex(bytes: Uint8Array): string {
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += (bytes[i] ?? 0).toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+function createMemoryId(): string {
+  const bytes = new Uint8Array(MEMORY_ID_RANDOM_BYTES);
+  crypto.getRandomValues(bytes);
+  return `mem_${bytesToHex(bytes)}`;
+}
+
+function canonicalizeAccented(value: string): string {
+  return value
+    .normalize("NFC")
+    .replace(WHITESPACE_RUN, " ")
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Computes the deduplication SHA-256 hash per Q3:
+ * preserves accents (NFC), collapses whitespace, lowercases, then hashes.
+ * This keeps accented pairs like "bán" and "bàn" distinct while collapsing case/spacing duplicates.
+ */
+export async function computeContentHash(content: string): Promise<string> {
+  const canonical = canonicalizeAccented(content);
+  const encoded = new TextEncoder().encode(canonical);
+  const digest = await crypto.subtle.digest("SHA-256", encoded);
+  return bytesToHex(new Uint8Array(digest));
+}
+
+export function toMemoryView(memory: Memory): MemoryView {
+  const {
+    content_normalized: _normalized,
+    content_hash: _hash,
+    ...view
+  } = memory;
+  return view;
+}
+
+function assertNoSecretFields(fields: {
+  content?: string;
+  scene?: string;
+  device?: string;
+  client?: string;
+}): void {
+  if (fields.content !== undefined) assertNoSecret(fields.content);
+  if (fields.scene !== undefined) assertNoSecret(fields.scene);
+  if (fields.device !== undefined) assertNoSecret(fields.device);
+  if (fields.client !== undefined) assertNoSecret(fields.client);
+}
+
+function buildExcerpt(content: string, accentedNeedle: string): string {
+  const compact = content.normalize("NFC").replace(WHITESPACE_RUN, " ").trim();
+  if (compact.length <= EXCERPT_MAX_LENGTH) {
+    return compact;
+  }
+
+  const matchIndex = compact.toLowerCase().indexOf(accentedNeedle);
+  const centerIndex = matchIndex >= 0 ? matchIndex : 0;
+  const contextBefore = Math.max(
+    0,
+    Math.floor((EXCERPT_MAX_LENGTH - accentedNeedle.length) / 2),
+  );
+
+  let start = Math.max(0, centerIndex - contextBefore);
+  let end = Math.min(compact.length, start + EXCERPT_MAX_LENGTH);
+  start = Math.max(0, end - EXCERPT_MAX_LENGTH);
+
+  const prefix = start > 0 ? "..." : "";
+  const suffix = end < compact.length ? "..." : "";
+  return `${prefix}${compact.slice(start, end)}${suffix}`;
+}
+
+export async function rememberTool(
+  ctx: ToolExecutionContext,
+  rawInput: unknown,
+): Promise<RememberResult> {
+  assertToolPermission(ctx.auth, "remember");
+  const input = rememberInputSchema.parse(rawInput);
+
+  // Run Secret Guard before scene access checks so a secret placed in `scene`
+  // is never echoed back in a FORBIDDEN_SCENE error message.
+  assertNoSecretFields({
+    content: input.content,
+    scene: input.scene,
+    device: input.device,
+    client: input.client,
+  });
+  assertSceneAccess(ctx.auth, input.scene);
+
+  const contentHash = await computeContentHash(input.content);
+  const existing = await ctx.adapter.findMemoryByHash(input.scene, contentHash);
+  if (existing) {
+    return {
+      duplicate: true,
+      id: existing.id,
+      memory: toMemoryView(existing),
+    };
+  }
+
+  const nowIso = (ctx.now ?? (() => new Date()))().toISOString();
+  const record: Memory = {
+    id: createMemoryId(),
+    content: input.content,
+    type: input.type,
+    scene: input.scene,
+    priority: input.priority,
+    device: input.device ?? null,
+    client: input.client ?? null,
+    content_normalized: normalizeForSearch(input.content),
+    content_hash: contentHash,
+    created_at: nowIso,
+    updated_at: nowIso,
+  };
+
+  try {
+    const saved = await ctx.adapter.createMemory(record);
+    return {
+      duplicate: false,
+      id: saved.id,
+      memory: toMemoryView(saved),
+    };
+  } catch (err) {
+    // Handle concurrent duplicate insert race cleanly by returning the winning record.
+    if (err instanceof DuplicateMemoryError) {
+      const winner = await ctx.adapter.findMemoryByHash(
+        input.scene,
+        contentHash,
+      );
+      if (winner) {
+        return {
+          duplicate: true,
+          id: winner.id,
+          memory: toMemoryView(winner),
+        };
+      }
+    }
+    throw err;
+  }
+}
+
+export async function recallTool(
+  ctx: ToolExecutionContext,
+  rawInput: unknown,
+): Promise<RecallResult> {
+  assertToolPermission(ctx.auth, "recall");
+  const input = recallInputSchema.parse(rawInput);
+  const allowedScenes = resolveAllowedScenes(ctx.auth, input.scene);
+
+  const currentScene =
+    input.current_scene !== undefined &&
+    canAccessScene(ctx.auth, input.current_scene)
+      ? input.current_scene
+      : undefined;
+
+  const hits = await ctx.adapter.searchMemories({
+    query: normalizeForSearch(input.query),
+    allowedScenes,
+    scene: input.scene,
+    currentScene,
+    type: input.type,
+    device: input.device,
+    limit: input.limit,
+  });
+
+  return {
+    items: hits.map(({ memory, score }) => ({
+      ...toMemoryView(memory),
+      score,
+    })),
+  };
+}
+
+export async function listMemoriesTool(
+  ctx: ToolExecutionContext,
+  rawInput: unknown,
+): Promise<ListMemoriesToolResult> {
+  assertToolPermission(ctx.auth, "list_memories");
+  const input = listMemoriesInputSchema.parse(rawInput);
+  const allowedScenes = resolveAllowedScenes(ctx.auth, input.scene);
+
+  const result = await ctx.adapter.listMemories({
+    allowedScenes,
+    scene: input.scene,
+    type: input.type,
+    device: input.device,
+    limit: input.limit,
+    offset: input.offset,
+  });
+
+  return {
+    items: result.items.map(toMemoryView),
+    total: result.total,
+    limit: input.limit,
+    offset: input.offset,
+  };
+}
+
+export async function updateMemoryTool(
+  ctx: ToolExecutionContext,
+  rawInput: unknown,
+): Promise<UpdateMemoryResult> {
+  assertToolPermission(ctx.auth, "update_memory");
+  const input = updateMemoryInputSchema.parse(rawInput);
+
+  // Run Secret Guard before scene move checks so secrets in target `scene` are never echoed.
+  assertNoSecretFields({
+    content: input.content,
+    scene: input.scene,
+  });
+
+  const existing = await ctx.adapter.getMemoryById(input.id);
+  // Out-of-scope IDs must behave identically to non-existent IDs.
+  if (!existing || !canAccessScene(ctx.auth, existing.scene)) {
+    throw new MemoryNotFoundError();
+  }
+
+  if (input.scene !== undefined && input.scene !== existing.scene) {
+    assertSceneMoveAccess(ctx.auth, existing.scene, input.scene);
+  }
+
+  const targetScene = input.scene ?? existing.scene;
+  const nextContentHash =
+    input.content !== undefined
+      ? await computeContentHash(input.content)
+      : existing.content_hash;
+
+  const conflicting = await ctx.adapter.findMemoryByHash(
+    targetScene,
+    nextContentHash,
+  );
+  if (conflicting && conflicting.id !== existing.id) {
+    throw new DuplicateMemoryError(targetScene, nextContentHash);
+  }
+
+  const nowIso = (ctx.now ?? (() => new Date()))().toISOString();
+  const patch: UpdateMemoryRecord =
+    input.content !== undefined
+      ? {
+          content: input.content,
+          content_normalized: normalizeForSearch(input.content),
+          content_hash: nextContentHash,
+          type: input.type,
+          scene: input.scene,
+          priority: input.priority,
+          updated_at: nowIso,
+        }
+      : {
+          type: input.type,
+          scene: input.scene,
+          priority: input.priority,
+          updated_at: nowIso,
+        };
+
+  const updated = await ctx.adapter.updateMemory(existing.id, patch);
+  if (!updated) {
+    throw new MemoryNotFoundError();
+  }
+
+  return { memory: toMemoryView(updated) };
+}
+
+export async function forgetMemoryTool(
+  ctx: ToolExecutionContext,
+  rawInput: unknown,
+): Promise<ForgetMemoryResult> {
+  assertToolPermission(ctx.auth, "forget_memory");
+  const input = forgetMemoryInputSchema.parse(rawInput);
+
+  if (input.id !== undefined) {
+    const existing = await ctx.adapter.getMemoryById(input.id);
+    // Out-of-scope IDs must behave identically to non-existent IDs.
+    if (!existing || !canAccessScene(ctx.auth, existing.scene)) {
+      throw new MemoryNotFoundError();
+    }
+
+    const deleted = await ctx.adapter.deleteMemory(existing.id);
+    if (!deleted) {
+      throw new MemoryNotFoundError();
+    }
+    return {
+      mode: "deleted",
+      deleted: true,
+      id: existing.id,
+    };
+  }
+
+  // Keyword mode: preview matches only (never deletes), matching accented text
+  // case-insensitively in JS after SQLite pre-filters on `content_normalized`.
+  const keyword = input.keyword!;
+  const allowedScenes = resolveAllowedScenes(ctx.auth);
+  const normalizedNeedle = normalizeForSearch(keyword);
+  const accentedNeedle = canonicalizeAccented(keyword);
+
+  const matches: ForgetPreviewMatch[] = [];
+  let offset = 0;
+  let hasMore = false;
+
+  while (matches.length <= input.limit) {
+    const page = await ctx.adapter.listMemories({
+      allowedScenes,
+      normalizedContains: normalizedNeedle,
+      limit: KEYWORD_PREVIEW_PAGE_SIZE,
+      offset,
+    });
+
+    for (const item of page.items) {
+      if (canonicalizeAccented(item.content).includes(accentedNeedle)) {
+        if (matches.length >= input.limit) {
+          hasMore = true;
+          break;
+        }
+        matches.push({
+          id: item.id,
+          excerpt: buildExcerpt(item.content, accentedNeedle),
+          scene: item.scene,
+          type: item.type,
+        });
+      }
+    }
+
+    if (hasMore) {
+      break;
+    }
+
+    offset += page.items.length;
+    if (page.items.length < KEYWORD_PREVIEW_PAGE_SIZE || offset >= page.total) {
+      break;
+    }
+  }
+
+  return {
+    mode: "preview",
+    deleted: false,
+    matches,
+    has_more: hasMore,
+  };
+}
