@@ -20,12 +20,11 @@ import {
   buildFtsMatchQuery,
   buildMemoryFilterClause,
   buildSceneTierExpression,
-  countMatchedSearchTokens,
-  escapeLikePattern,
   extractSearchTokens,
   isDuplicateMemoryConstraintError,
   mapMemoryRow,
   mapTokenRow,
+  rankSearchRows,
   type SqlParam,
   type SqlRow,
 } from "./sql-helpers.js";
@@ -310,42 +309,10 @@ export class SQLiteAdapter implements StorageAdapter {
         }
 
         if (rows.length > 0) {
-          const ranked = rows.map((row) => {
-            const memory = mapMemoryRow(row);
-            const matchedCount = isMultiToken
-              ? countMatchedSearchTokens(memory.content_normalized, queryTokens)
-              : 1;
-            return {
-              memory,
-              score: Number(row.score),
-              sceneTier: Number(row.scene_tier),
-              matchedCount,
-            };
-          });
-
-          ranked.sort((a, b) => {
-            if (b.matchedCount !== a.matchedCount) {
-              return b.matchedCount - a.matchedCount;
-            }
-            if (a.sceneTier !== b.sceneTier) {
-              return a.sceneTier - b.sceneTier;
-            }
-            if (b.score !== a.score) {
-              return b.score - a.score;
-            }
-            if (b.memory.created_at !== a.memory.created_at) {
-              return b.memory.created_at.localeCompare(a.memory.created_at);
-            }
-            return a.memory.id.localeCompare(b.memory.id);
-          });
-
-          return ranked.slice(0, query.limit).map(({ memory, score }) => ({
-            memory,
-            score,
-          }));
+          return rankSearchRows(rows, queryTokens, query.limit);
         }
       } catch {
-        // Fall through to parameterized LIKE fallback if FTS5 rejects a query.
+        // Fall through to parameterized INSTR fallback if FTS5 rejects a query.
       }
     }
 
@@ -365,10 +332,10 @@ export class SQLiteAdapter implements StorageAdapter {
     tier: { sql: string; params: SqlParam[] },
     limit: number,
   ): MemorySearchResult[] {
-    const likeCondition = "m.content_normalized LIKE ? ESCAPE '\\'";
+    const instrCondition = "INSTR(m.content_normalized, ?) > 0";
     const whereClause = filter.sql
-      ? `${likeCondition} AND ${filter.sql}`
-      : likeCondition;
+      ? `${instrCondition} AND ${filter.sql}`
+      : instrCondition;
 
     const sql = `
       SELECT
@@ -383,7 +350,7 @@ export class SQLiteAdapter implements StorageAdapter {
 
     const params: SqlParam[] = [
       ...tier.params,
-      `%${escapeLikePattern(trimmedQuery)}%`,
+      trimmedQuery.toLowerCase(),
       ...filter.params,
       limit,
     ];

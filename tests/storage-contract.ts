@@ -661,5 +661,101 @@ export function runStorageAdapterContractTests(
       const revoked = await adapter.getTokenByHash(tok1.token_hash);
       expect(revoked?.revoked_at).toBe("2026-12-03T13:00:00.000Z");
     });
+
+    it("supports tokens scoped to 100 allowedScenes without hitting D1's 100-bind-parameter limit", async () => {
+      const hundredScenes = Array.from(
+        { length: 100 },
+        (_, idx) => `scene_${String(idx + 1).padStart(3, "0")}`,
+      );
+
+      await adapter.createMemory(
+        makeMemory({
+          id: "s100_match",
+          content: "Đường dẫn cấu hình cho scene số 100",
+          type: "decision",
+          scene: "scene_100",
+          priority: 90,
+          device: "laptop",
+        }),
+      );
+      await adapter.createMemory(
+        makeMemory({
+          id: "s100_hidden",
+          content: "Đường dẫn cấu hình ngoài phạm vi 100 scene",
+          type: "decision",
+          scene: "scene_101_forbidden",
+          priority: 100,
+          device: "laptop",
+        }),
+      );
+
+      // Combine 100 allowedScenes WITH type, device, currentScene, limit -> would be 106+ params if expanded as IN (?,?,...)
+      const searchHits = await adapter.searchMemories({
+        query: normalizeForSearch("duong dan cau hinh"),
+        allowedScenes: hundredScenes,
+        currentScene: "scene_001",
+        type: "decision",
+        device: "laptop",
+        limit: 5,
+      });
+      expect(searchHits.map((h) => h.memory.id)).toEqual(["s100_match"]);
+
+      const listRes = await adapter.listMemories({
+        allowedScenes: hundredScenes,
+        type: "decision",
+        device: "laptop",
+        normalizedContains: "duong dan",
+        limit: 10,
+        offset: 0,
+      });
+      expect(listRes.total).toBe(1);
+      expect(listRes.items.map((m) => m.id)).toEqual(["s100_match"]);
+
+      const stats = await adapter.getMemoryStats(hundredScenes);
+      expect(stats).toEqual({
+        total: 1,
+        byScene: { scene_100: 1 },
+        byDevice: { laptop: 1 },
+      });
+    });
+
+    it("handles >50-byte substring queries in normalizedContains and fallback search without hitting D1's 50-byte LIKE limit", async () => {
+      const longSegment =
+        "long_configuration_marker_exceeding_fifty_bytes_threshold_1234567890";
+      expect(Buffer.byteLength(longSegment, "utf8")).toBeGreaterThan(50);
+
+      await adapter.createMemory(
+        makeMemory({
+          id: "long_needle_1",
+          content: `Prefix ${longSegment} suffix`,
+          scene: "OwnBrain",
+        }),
+      );
+
+      const listHits = await adapter.listMemories({
+        allowedScenes: ["OwnBrain"],
+        normalizedContains: normalizeForSearch(longSegment),
+        limit: 5,
+        offset: 0,
+      });
+      expect(listHits.total).toBe(1);
+      expect(listHits.items[0]?.id).toBe("long_needle_1");
+
+      // Punctuation-only >50-byte query triggers non-FTS fallback path
+      const longPunct = "%_".repeat(30); // 60 bytes
+      await adapter.createMemory(
+        makeMemory({
+          id: "long_punct_1",
+          content: `Marker ${longPunct} end`,
+          scene: "OwnBrain",
+        }),
+      );
+      const fallbackHits = await adapter.searchMemories({
+        query: normalizeForSearch(longPunct),
+        allowedScenes: ["OwnBrain"],
+        limit: 5,
+      });
+      expect(fallbackHits.map((h) => h.memory.id)).toEqual(["long_punct_1"]);
+    });
   });
 }

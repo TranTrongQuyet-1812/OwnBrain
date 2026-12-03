@@ -3,6 +3,7 @@ import {
   WILDCARD_SCENE,
   type DeviceToken,
   type Memory,
+  type MemorySearchResult,
   type MemoryType,
   type TokenPermission,
 } from "../core/index.js";
@@ -110,9 +111,17 @@ export function buildMemoryFilterClause(
     conditions.push(`${tableAlias}.scene = ?`);
     params.push(scene);
   } else if (!hasWildcard) {
-    const placeholders = allowedScenes.map(() => "?").join(", ");
-    conditions.push(`${tableAlias}.scene IN (${placeholders})`);
-    params.push(...allowedScenes);
+    if (allowedScenes.length === 1) {
+      conditions.push(`${tableAlias}.scene = ?`);
+      params.push(allowedScenes[0]!);
+    } else {
+      // Pass all allowed scenes as a single JSON array parameter via `json_each(?)`
+      // so tokens with up to 100 scenes stay well under Cloudflare D1's 100-bind-parameter limit.
+      conditions.push(
+        `${tableAlias}.scene IN (SELECT value FROM json_each(?))`,
+      );
+      params.push(JSON.stringify(allowedScenes));
+    }
   }
 
   if (type !== undefined) {
@@ -126,8 +135,10 @@ export function buildMemoryFilterClause(
   }
 
   if (normalizedContains !== undefined && normalizedContains.length > 0) {
-    conditions.push(`${tableAlias}.content_normalized LIKE ? ESCAPE '\\'`);
-    params.push(`%${escapeLikePattern(normalizedContains)}%`);
+    // Use INSTR(...) instead of LIKE so patterns > 50 bytes never trigger Cloudflare D1's
+    // 50-byte LIKE limit and `%`, `_`, `\` are matched literally.
+    conditions.push(`INSTR(${tableAlias}.content_normalized, ?) > 0`);
+    params.push(normalizedContains.toLowerCase());
   }
 
   return {
@@ -194,11 +205,63 @@ export function mapTokenRow(row: SqlRow): DeviceToken {
   };
 }
 
+/**
+ * Shared deterministic ranking across both `SQLiteAdapter` and `D1Adapter`:
+ * 1. Distinct matched query token count descending (for multi-token queries)
+ * 2. Scene tier ascending (`currentScene` -> `General` -> other)
+ * 3. Combined BM25 + priority score descending
+ * 4. `created_at` descending, then `id` ascending
+ */
+export function rankSearchRows(
+  rows: readonly SqlRow[],
+  queryTokens: readonly string[],
+  limit: number,
+): MemorySearchResult[] {
+  const isMultiToken = queryTokens.length >= 2;
+  const ranked = rows.map((row) => {
+    const memory = mapMemoryRow(row);
+    const matchedCount = isMultiToken
+      ? countMatchedSearchTokens(memory.content_normalized, queryTokens)
+      : 1;
+    return {
+      memory,
+      score: Number(row.score),
+      sceneTier: Number(row.scene_tier),
+      matchedCount,
+    };
+  });
+
+  ranked.sort((a, b) => {
+    if (b.matchedCount !== a.matchedCount) {
+      return b.matchedCount - a.matchedCount;
+    }
+    if (a.sceneTier !== b.sceneTier) {
+      return a.sceneTier - b.sceneTier;
+    }
+    if (b.score !== a.score) {
+      return b.score - a.score;
+    }
+    if (b.memory.created_at !== a.memory.created_at) {
+      return b.memory.created_at.localeCompare(a.memory.created_at);
+    }
+    return a.memory.id.localeCompare(b.memory.id);
+  });
+
+  return ranked.slice(0, limit).map(({ memory, score }) => ({
+    memory,
+    score,
+  }));
+}
+
 export function isDuplicateMemoryConstraintError(err: unknown): boolean {
   if (!(err instanceof Error)) {
     return false;
   }
-  return err.message.includes(
-    "UNIQUE constraint failed: memories.scene, memories.content_hash",
-  );
+  const needle =
+    "UNIQUE constraint failed: memories.scene, memories.content_hash";
+  if (err.message.includes(needle)) {
+    return true;
+  }
+  const cause = (err as { cause?: unknown }).cause;
+  return cause instanceof Error && cause.message.includes(needle);
 }

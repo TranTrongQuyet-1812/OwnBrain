@@ -1,0 +1,494 @@
+import {
+  DuplicateMemoryError,
+  type CreateDeviceTokenRecord,
+  type CreateMemoryRecord,
+  type DeviceToken,
+  type ListMemoriesQuery,
+  type ListMemoriesResult,
+  type Memory,
+  type MemorySearchResult,
+  type MemoryStats,
+  type SearchMemoriesQuery,
+  type StorageAdapter,
+  type UpdateMemoryRecord,
+} from "../core/index.js";
+import {
+  buildFtsMatchQuery,
+  buildMemoryFilterClause,
+  buildSceneTierExpression,
+  extractSearchTokens,
+  isDuplicateMemoryConstraintError,
+  mapMemoryRow,
+  mapTokenRow,
+  rankSearchRows,
+  type SqlParam,
+  type SqlRow,
+} from "./sql-helpers.js";
+import { SCHEMA_STATEMENTS } from "./sql-schema.js";
+
+const MEMORY_COLUMNS =
+  "m.id, m.content, m.type, m.scene, m.priority, m.device, m.client, m.content_normalized, m.content_hash, m.created_at, m.updated_at";
+
+const TOKEN_COLUMNS =
+  "id, name, token_hash, allowed_scenes, permissions, expires_at, revoked_at, last_used_at, created_at";
+
+/**
+ * Structural subset of Cloudflare Workers `D1Database` so `D1Adapter` stays
+ * runtime-agnostic and compiles cleanly in both Node and Workers TypeScript builds.
+ */
+export interface D1MetaLike {
+  changes?: number;
+}
+
+export interface D1ResultLike<T = SqlRow> {
+  results: T[];
+  success: boolean;
+  meta?: D1MetaLike;
+}
+
+export interface D1PreparedStatementLike {
+  bind(...values: unknown[]): D1PreparedStatementLike;
+  first<T = SqlRow>(): Promise<T | null>;
+  all<T = SqlRow>(): Promise<D1ResultLike<T>>;
+  run(): Promise<D1ResultLike<unknown>>;
+}
+
+export interface D1DatabaseLike {
+  prepare(query: string): D1PreparedStatementLike;
+  batch<T = SqlRow>(
+    statements: D1PreparedStatementLike[],
+  ): Promise<D1ResultLike<T>[]>;
+}
+
+/**
+ * Cloudflare D1 implementation of `StorageAdapter`.
+ * Shares the exact same SQL schema, FTS5 triggers, dual-pool multi-token ranking,
+ * single-parameter `json_each(?)` scene scope (supporting 100 scenes within D1's
+ * 100-parameter limit), and `INSTR(...)` substring search (avoiding D1's 50-byte LIKE limit).
+ */
+export class D1Adapter implements StorageAdapter {
+  readonly driver = "d1" as const;
+  private readonly db: D1DatabaseLike;
+
+  constructor(db: D1DatabaseLike) {
+    this.db = db;
+  }
+
+  async init(): Promise<void> {
+    for (const statement of SCHEMA_STATEMENTS) {
+      await this.db.prepare(statement).run();
+    }
+  }
+
+  async close(): Promise<void> {
+    // D1 binding lifecycle is managed by the Cloudflare Workers runtime.
+  }
+
+  async createMemory(record: CreateMemoryRecord): Promise<Memory> {
+    try {
+      await this.db
+        .prepare(
+          `INSERT INTO memories (
+            id, content, type, scene, priority, device, client,
+            content_normalized, content_hash, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          record.id,
+          record.content,
+          record.type,
+          record.scene,
+          record.priority,
+          record.device,
+          record.client,
+          record.content_normalized,
+          record.content_hash,
+          record.created_at,
+          record.updated_at,
+        )
+        .run();
+    } catch (err) {
+      if (isDuplicateMemoryConstraintError(err)) {
+        throw new DuplicateMemoryError(record.scene, record.content_hash);
+      }
+      throw err;
+    }
+    return { ...record };
+  }
+
+  async getMemoryById(id: string): Promise<Memory | null> {
+    const row = await this.db
+      .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.id = ?`)
+      .bind(id)
+      .first<SqlRow>();
+    return row ? mapMemoryRow(row) : null;
+  }
+
+  async findMemoryByHash(
+    scene: string,
+    contentHash: string,
+  ): Promise<Memory | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.scene = ? AND m.content_hash = ?`,
+      )
+      .bind(scene, contentHash)
+      .first<SqlRow>();
+    return row ? mapMemoryRow(row) : null;
+  }
+
+  async searchMemories(
+    query: SearchMemoriesQuery,
+  ): Promise<MemorySearchResult[]> {
+    const trimmedQuery = query.query.trim();
+    if (trimmedQuery.length === 0 || query.limit <= 0) {
+      return [];
+    }
+
+    const filter = buildMemoryFilterClause({
+      allowedScenes: query.allowedScenes,
+      scene: query.scene,
+      type: query.type,
+      device: query.device,
+    });
+    if (filter.impossible) {
+      return [];
+    }
+
+    const tier = buildSceneTierExpression(query.currentScene, "m");
+    const queryTokens = extractSearchTokens(trimmedQuery);
+    const ftsQuery = buildFtsMatchQuery(trimmedQuery);
+
+    if (ftsQuery !== null) {
+      const whereClause = filter.sql
+        ? `memories_fts MATCH ? AND ${filter.sql}`
+        : "memories_fts MATCH ?";
+
+      const isMultiToken = queryTokens.length >= 2;
+      const candidateLimit = isMultiToken
+        ? Math.max(query.limit * 8, 50)
+        : query.limit;
+
+      const buildQuerySql = (orderBy: string) => `
+        SELECT
+          ${MEMORY_COLUMNS},
+          (${tier.sql}) AS scene_tier,
+          (MAX(0.0, -bm25(memories_fts)) + (m.priority / 100.0)) AS score
+        FROM memories_fts
+        JOIN memories m ON m.row_id = memories_fts.rowid
+        WHERE ${whereClause}
+        ORDER BY ${orderBy}, m.created_at DESC, m.id ASC
+        LIMIT ?
+      `;
+
+      const params: SqlParam[] = [
+        ...tier.params,
+        ftsQuery,
+        ...filter.params,
+        candidateLimit,
+      ];
+
+      try {
+        const sceneFirst = await this.db
+          .prepare(buildQuerySql("scene_tier ASC, score DESC"))
+          .bind(...params)
+          .all<SqlRow>();
+
+        let rows: SqlRow[] = sceneFirst.results;
+        if (isMultiToken) {
+          const scoreFirst = await this.db
+            .prepare(buildQuerySql("score DESC, scene_tier ASC"))
+            .bind(...params)
+            .all<SqlRow>();
+
+          const merged = new Map<string, SqlRow>();
+          for (const row of sceneFirst.results) {
+            merged.set(String(row.id), row);
+          }
+          for (const row of scoreFirst.results) {
+            const id = String(row.id);
+            if (!merged.has(id)) {
+              merged.set(id, row);
+            }
+          }
+          rows = Array.from(merged.values());
+        }
+
+        if (rows.length > 0) {
+          return rankSearchRows(rows, queryTokens, query.limit);
+        }
+      } catch {
+        // Fall through to parameterized INSTR fallback if FTS5 rejects a query.
+      }
+    }
+
+    return this.searchMemoriesFallback(trimmedQuery, filter, tier, query.limit);
+  }
+
+  private async searchMemoriesFallback(
+    trimmedQuery: string,
+    filter: { sql: string; params: SqlParam[] },
+    tier: { sql: string; params: SqlParam[] },
+    limit: number,
+  ): Promise<MemorySearchResult[]> {
+    // Use INSTR(...) instead of LIKE to avoid Cloudflare D1's 50-byte LIKE limit
+    // and match `%`, `_`, `\` literally without escaping hazards.
+    const instrCondition = "INSTR(m.content_normalized, ?) > 0";
+    const whereClause = filter.sql
+      ? `${instrCondition} AND ${filter.sql}`
+      : instrCondition;
+
+    const sql = `
+      SELECT
+        ${MEMORY_COLUMNS},
+        (${tier.sql}) AS scene_tier,
+        (m.priority / 100.0) AS score
+      FROM memories m
+      WHERE ${whereClause}
+      ORDER BY scene_tier ASC, score DESC, m.created_at DESC, m.id ASC
+      LIMIT ?
+    `;
+
+    const params: SqlParam[] = [
+      ...tier.params,
+      trimmedQuery.toLowerCase(),
+      ...filter.params,
+      limit,
+    ];
+
+    const res = await this.db
+      .prepare(sql)
+      .bind(...params)
+      .all<SqlRow>();
+    return res.results.map((row) => ({
+      memory: mapMemoryRow(row),
+      score: Number(row.score),
+    }));
+  }
+
+  async listMemories(query: ListMemoriesQuery): Promise<ListMemoriesResult> {
+    const filter = buildMemoryFilterClause({
+      allowedScenes: query.allowedScenes,
+      scene: query.scene,
+      type: query.type,
+      device: query.device,
+      normalizedContains: query.normalizedContains,
+    });
+    if (filter.impossible) {
+      return { items: [], total: 0 };
+    }
+
+    const whereSql = filter.sql ? `WHERE ${filter.sql}` : "";
+    const countRow = await this.db
+      .prepare(`SELECT COUNT(*) AS total FROM memories m ${whereSql}`)
+      .bind(...filter.params)
+      .first<SqlRow>();
+
+    const rowsRes = await this.db
+      .prepare(
+        `SELECT ${MEMORY_COLUMNS}
+         FROM memories m
+         ${whereSql}
+         ORDER BY m.created_at DESC, m.id ASC
+         LIMIT ? OFFSET ?`,
+      )
+      .bind(...filter.params, query.limit, query.offset)
+      .all<SqlRow>();
+
+    return {
+      items: rowsRes.results.map(mapMemoryRow),
+      total: Number(countRow?.total ?? 0),
+    };
+  }
+
+  async updateMemory(
+    id: string,
+    patch: UpdateMemoryRecord,
+  ): Promise<Memory | null> {
+    const existing = await this.getMemoryById(id);
+    if (!existing) {
+      return null;
+    }
+
+    const assignments: string[] = [];
+    const params: SqlParam[] = [];
+
+    if (patch.content !== undefined) {
+      assignments.push(
+        "content = ?",
+        "content_normalized = ?",
+        "content_hash = ?",
+      );
+      params.push(
+        patch.content,
+        patch.content_normalized,
+        patch.content_hash,
+      );
+    }
+    if (patch.type !== undefined) {
+      assignments.push("type = ?");
+      params.push(patch.type);
+    }
+    if (patch.scene !== undefined) {
+      assignments.push("scene = ?");
+      params.push(patch.scene);
+    }
+    if (patch.priority !== undefined) {
+      assignments.push("priority = ?");
+      params.push(patch.priority);
+    }
+
+    assignments.push("updated_at = ?");
+    params.push(patch.updated_at, id);
+
+    try {
+      await this.db
+        .prepare(`UPDATE memories SET ${assignments.join(", ")} WHERE id = ?`)
+        .bind(...params)
+        .run();
+    } catch (err) {
+      if (isDuplicateMemoryConstraintError(err)) {
+        const targetScene = patch.scene ?? existing.scene;
+        const targetHash = patch.content_hash ?? existing.content_hash;
+        throw new DuplicateMemoryError(targetScene, targetHash);
+      }
+      throw err;
+    }
+
+    return this.getMemoryById(id);
+  }
+
+  async deleteMemory(id: string): Promise<boolean> {
+    const res = await this.db
+      .prepare("DELETE FROM memories WHERE id = ? RETURNING id")
+      .bind(id)
+      .all<SqlRow>();
+    return res.results.length > 0;
+  }
+
+  async clearMemories(): Promise<number> {
+    // D1's `meta.changes` includes FTS5 trigger shadow-table mutations, so count and delete
+    // atomically in a single `batch()` transaction to return exact deleted memory rows.
+    const [countRes] = await this.db.batch<SqlRow>([
+      this.db.prepare("SELECT COUNT(*) AS total FROM memories"),
+      this.db.prepare("DELETE FROM memories"),
+    ]);
+    return Number(countRes?.results[0]?.total ?? 0);
+  }
+
+  async getMemoryStats(allowedScenes: readonly string[]): Promise<MemoryStats> {
+    const filter = buildMemoryFilterClause({ allowedScenes });
+    if (filter.impossible) {
+      return { total: 0, byScene: {}, byDevice: {} };
+    }
+
+    const whereSql = filter.sql ? `WHERE ${filter.sql}` : "";
+    const sceneRes = await this.db
+      .prepare(
+        `SELECT m.scene AS scene, COUNT(*) AS count
+         FROM memories m
+         ${whereSql}
+         GROUP BY m.scene`,
+      )
+      .bind(...filter.params)
+      .all<SqlRow>();
+
+    const byScene: Record<string, number> = {};
+    let total = 0;
+    for (const row of sceneRes.results) {
+      const count = Number(row.count);
+      Object.defineProperty(byScene, String(row.scene), {
+        value: count,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+      total += count;
+    }
+
+    const deviceWhereSql = filter.sql
+      ? `WHERE ${filter.sql} AND m.device IS NOT NULL`
+      : "WHERE m.device IS NOT NULL";
+    const deviceRes = await this.db
+      .prepare(
+        `SELECT m.device AS device, COUNT(*) AS count
+         FROM memories m
+         ${deviceWhereSql}
+         GROUP BY m.device`,
+      )
+      .bind(...filter.params)
+      .all<SqlRow>();
+
+    const byDevice: Record<string, number> = {};
+    for (const row of deviceRes.results) {
+      Object.defineProperty(byDevice, String(row.device), {
+        value: Number(row.count),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+
+    return { total, byScene, byDevice };
+  }
+
+  async createToken(record: CreateDeviceTokenRecord): Promise<DeviceToken> {
+    await this.db
+      .prepare(
+        `INSERT INTO device_tokens (
+          id, name, token_hash, allowed_scenes, permissions,
+          expires_at, revoked_at, last_used_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        record.id,
+        record.name,
+        record.token_hash,
+        JSON.stringify(record.allowed_scenes),
+        record.permissions,
+        record.expires_at,
+        record.revoked_at,
+        record.last_used_at,
+        record.created_at,
+      )
+      .run();
+    return {
+      ...record,
+      allowed_scenes: [...record.allowed_scenes],
+    };
+  }
+
+  async getTokenByHash(tokenHash: string): Promise<DeviceToken | null> {
+    const row = await this.db
+      .prepare(`SELECT ${TOKEN_COLUMNS} FROM device_tokens WHERE token_hash = ?`)
+      .bind(tokenHash)
+      .first<SqlRow>();
+    return row ? mapTokenRow(row) : null;
+  }
+
+  async listTokens(): Promise<DeviceToken[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT ${TOKEN_COLUMNS} FROM device_tokens ORDER BY created_at DESC, id ASC`,
+      )
+      .all<SqlRow>();
+    return res.results.map(mapTokenRow);
+  }
+
+  async revokeToken(id: string, revokedAt: string): Promise<boolean> {
+    const res = await this.db
+      .prepare(
+        "UPDATE device_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL RETURNING id",
+      )
+      .bind(revokedAt, id)
+      .all<SqlRow>();
+    return res.results.length > 0;
+  }
+
+  async touchTokenLastUsed(id: string, usedAt: string): Promise<void> {
+    await this.db
+      .prepare("UPDATE device_tokens SET last_used_at = ? WHERE id = ?")
+      .bind(usedAt, id)
+      .run();
+  }
+}
