@@ -150,6 +150,8 @@ export function createWorkerHandler(options?: CreateWorkerHandlerOptions): {
         now: options?.now,
         allowedOrigins: parseAllowedOrigins(env.OWNBRAIN_ALLOWED_ORIGINS),
         publicUrl: env.OWNBRAIN_PUBLIC_URL,
+        isPublic,
+        defaultLang: detectLanguage({ OWNBRAIN_LANG: env.OWNBRAIN_LANG }),
         rateLimiter,
         getClientKey: (c) =>
           c.req.header("cf-connecting-ip")?.trim() ||

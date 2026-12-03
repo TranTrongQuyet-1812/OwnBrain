@@ -135,6 +135,7 @@ export async function runCli(
     return runStartCommand(leading.rest.slice(1), {
       io,
       messages,
+      lang,
       env,
       now,
       defaultDbPath: leading.db,

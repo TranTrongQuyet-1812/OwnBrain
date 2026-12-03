@@ -13,6 +13,8 @@ import {
   type AuthRateLimiter,
 } from "./rate-limit.js";
 import { registerRestApiRoutes } from "./rest-api.js";
+import { registerWebUiRoutes } from "./web-ui.js";
+import type { Language } from "../i18n/index.js";
 
 export const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
 
@@ -39,6 +41,10 @@ export interface HttpAppOptions {
    * Treated as same-origin for Web UI requests without ever trusting `X-Forwarded-*` headers.
    */
   publicUrl?: string;
+  /** Whether `OWNBRAIN_PUBLIC=true` is enabled (displays bilingual security warning in Web UI). */
+  isPublic?: boolean;
+  /** Default UI language (`"en"` | `"vi"`). */
+  defaultLang?: Language;
   maxBodyBytes?: number;
   rateLimiter?: AuthRateLimiter;
   getClientKey?: (c: Context) => string;
@@ -101,6 +107,10 @@ function withResponseHeaders(
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Cache-Control", "no-store");
   headers.set("X-Frame-Options", "DENY");
+  headers.set("Referrer-Policy", "no-referrer");
+  if (!headers.has("Content-Security-Policy")) {
+    headers.set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
+  }
 
   if (allowedOrigin) {
     headers.set("Access-Control-Allow-Origin", allowedOrigin);
@@ -351,6 +361,11 @@ export function createHttpApp(options: HttpAppOptions): Hono {
     } finally {
       await mcpServer.close().catch(() => {});
     }
+  });
+
+  registerWebUiRoutes(app, {
+    isPublic: Boolean(options.isPublic),
+    defaultLang: options.defaultLang ?? "en",
   });
 
   registerRestApiRoutes(app, {

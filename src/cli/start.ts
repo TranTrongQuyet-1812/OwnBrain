@@ -2,7 +2,7 @@ import { serve } from "@hono/node-server";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { parseArgs } from "node:util";
 import { SQLiteAdapter } from "../adapters/sqlite.js";
-import { formatMessage, type Messages } from "../i18n/index.js";
+import { formatMessage, type Language, type Messages } from "../i18n/index.js";
 import { createHttpApp } from "../server/http-app.js";
 import { InMemoryAuthRateLimiter } from "../server/rate-limit.js";
 import { resolveDbPath, type CliIo } from "./token.js";
@@ -18,6 +18,7 @@ export interface HttpServerStartedInfo {
 export interface StartCommandDeps {
   io: CliIo;
   messages: Messages;
+  lang?: Language;
   env: Record<string, string | undefined>;
   now: () => Date;
   defaultDbPath?: string;
@@ -188,8 +189,9 @@ export async function runStartCommand(
     deps.io.stderr(`${deps.messages.startNoTokensHint}\n`);
   }
 
+  const isPublic = isTruthyFlag(deps.env.OWNBRAIN_PUBLIC);
   // Public exposure warning is explicitly triggered by OWNBRAIN_PUBLIC, never guessed from host.
-  if (isTruthyFlag(deps.env.OWNBRAIN_PUBLIC)) {
+  if (isPublic) {
     deps.io.stderr(`${deps.messages.startPublicWarning}\n`);
   }
 
@@ -198,6 +200,8 @@ export async function runStartCommand(
     now: deps.now,
     allowedOrigins,
     publicUrl,
+    isPublic,
+    defaultLang: deps.lang ?? "en",
     rateLimiter: new InMemoryAuthRateLimiter(),
     getClientKey: (c) => {
       try {
