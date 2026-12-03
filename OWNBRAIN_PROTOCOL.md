@@ -8,7 +8,8 @@
 ## Lưu ký ức (`remember` & `update_memory`)
 - Chỉ gọi `remember` khi có quyết định kiến trúc/công nghệ, sở thích làm việc cá nhân, kinh nghiệm sửa lỗi khó, hoặc mốc quan trọng của dự án.
 - Tóm gọn 1–2 câu chứa bản chất kỹ thuật; không chép nguyên văn hội thoại.
-- Luôn điền `scene` (tên dự án hoặc `General`), `type` (`decision` | `persona` | `project` | `fact`), `priority` (`90-100` quyết định sống còn, `70-85` thông thường), cùng `device` và `client` (ví dụ `claude-code`, `antigravity`, `cursor`).
+- Trước khi ghi, gọi `memory_status` xem các `scene` đã có và ưu tiên dùng lại; chỉ tạo `scene` mới khi chưa có, đặt theo tên thư mục dự án (hoặc `General` cho việc chung).
+- Luôn điền `scene`, `type` (`decision` | `persona` | `project` | `fact`), `priority` (`90-100` quyết định sống còn, `70-85` thông thường), cùng `device` và `client` (ví dụ `claude-code`, `antigravity`, `cursor`).
 - Khi thông tin cũ thay đổi, dùng `update_memory` theo `id` thay vì ghi đúp; khi xóa, gọi `forget_memory` bằng `keyword` xem trước rồi mới xóa theo đúng `id`.
 
 ## Vùng cấm & Bảo mật

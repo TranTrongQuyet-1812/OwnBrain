@@ -55,6 +55,9 @@ describe("P2-04 Protocol, maintenance Skill, client/device auto-fill, and init-c
     // Must instruct synonym retry in both Vietnamese and English when recall misses
     expect(content).toMatch(/đồng nghĩa|synonym/i);
     expect(content).toMatch(/Việt.*Anh|Vietnamese.*English/i);
+    // Must instruct checking memory_status to reuse existing scenes and naming new scenes after project folder
+    expect(content).toContain("memory_status");
+    expect(content).toMatch(/thư mục dự án|project folder/i);
     // Must forbid storing secrets/tokens/passwords
     expect(content).toMatch(/token|mật khẩu|API key|secret/i);
   });
