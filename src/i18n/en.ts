@@ -1,0 +1,63 @@
+export const en = {
+  cliUsage: [
+    "Usage: ownbrain <command> [options]",
+    "",
+    "Commands:",
+    "  token create   Create a new device token",
+    "  token list     List device tokens (never displays token values or hashes)",
+    "  token revoke   Revoke a device token by ID",
+    "",
+    "Global options:",
+    "  --db <path>       Path to SQLite database (default: ~/.ownbrain/brain.db)",
+    "  --lang <en|vi>    Override display language (default: OWNBRAIN_LANG or system locale)",
+    "  -h, --help        Show help",
+  ].join("\n"),
+  tokenUsage: [
+    "Usage:",
+    "  ownbrain token create --name <name> --scenes <s1,s2> --permissions <read|read_write|admin> [--expires <4h|7d|ISO>] [--db <path>]",
+    "  ownbrain token list [--db <path>]",
+    "  ownbrain token revoke <id> [--db <path>]",
+  ].join("\n"),
+  unknownCommand: "Unknown command: {command}",
+  unknownSubcommand: "Unknown token subcommand: {subcommand}",
+  unknownOption: "Unknown option: {option}",
+  invalidArguments: "Invalid arguments: {detail}",
+  missingRequiredOption: "Missing required option: {option}",
+  missingTokenId: "Missing token ID. Usage: ownbrain token revoke <id>",
+  invalidPermissions:
+    "Invalid --permissions value. Must be one of: read, read_write, admin.",
+  emptyScenes: "--scenes must include at least one valid scene name.",
+  invalidExpiryFormat:
+    "Invalid --expires value. Use a duration like 30m, 4h, 7d or an ISO-8601 UTC/offset timestamp.",
+  expiryMustBeFuture: "Token expiration must be in the future.",
+  nonAdminRequiresExpiry:
+    "Non-admin tokens (read, read_write) must specify --expires.",
+  adminRequiresWildcardScenes:
+    'Admin tokens must use --scenes "*" only. Use read or read_write for scoped devices.',
+  tokenNameContainsSecret:
+    "Rejected: token name appears to contain a secret value.",
+  validationFailed: "Validation error: {detail}",
+  tokenCreatedHeader: "Device token created:",
+  tokenCreatedWarning:
+    "IMPORTANT: Copy this token now. It is shown only once and is not stored in plaintext.",
+  tokenFieldId: "ID",
+  tokenFieldName: "Name",
+  tokenFieldPermissions: "Permissions",
+  tokenFieldScenes: "Allowed scenes",
+  tokenFieldExpires: "Expires at",
+  tokenFieldLastUsed: "Last used",
+  tokenFieldStatus: "Status",
+  tokenFieldToken: "Token",
+  tokenNoExpiry: "never",
+  tokenNeverUsed: "never",
+  tokenStatusActive: "active",
+  tokenStatusExpired: "expired",
+  tokenStatusRevoked: "revoked",
+  tokenListEmpty:
+    'No device tokens found. Create one with: ownbrain token create --name "home-pc" --scenes "*" --permissions admin',
+  tokenRevokedSuccess: "Revoked device token: {id}",
+  tokenRevokeNotFound: "Token not found or already revoked: {id}",
+} as const;
+
+export type MessageKey = keyof typeof en;
+export type Messages = Record<MessageKey, string>;

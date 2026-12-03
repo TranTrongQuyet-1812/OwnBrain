@@ -1,4 +1,5 @@
 import { createTokenInputSchema, type CreateTokenInput } from "./schemas.js";
+import { assertNoSecret } from "./secret-guard.js";
 import type { StorageAdapter } from "./storage.js";
 import {
   WILDCARD_SCENE,
@@ -207,6 +208,8 @@ export async function createDeviceToken(
   options?: { now?: Date },
 ): Promise<CreatedDeviceToken> {
   const parsed: CreateTokenInput = createTokenInputSchema.parse(rawInput);
+  // Prevent accidental secrets from being stored in plaintext token names.
+  assertNoSecret(parsed.name);
   const now = options?.now ?? new Date();
   const nowMs = now.getTime();
   const nowIso = now.toISOString();

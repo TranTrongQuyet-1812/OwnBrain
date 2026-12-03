@@ -62,7 +62,7 @@ interface DirectSecretRule {
 const DIRECT_SECRET_RULES: readonly DirectSecretRule[] = [
   {
     id: "ownbrain_token",
-    pattern: /(?<![A-Za-z0-9_-])ob_[A-Za-z0-9_-]{32,}(?![A-Za-z0-9_-])/,
+    pattern: /(?<![A-Za-z0-9])ob_[A-Za-z0-9_-]{43}(?![A-Za-z0-9]|_[A-Za-z0-9])/,
     reason: "Blocked: content appears to contain an OwnBrain device token",
   },
   {
@@ -108,7 +108,7 @@ const SLACK_TOKEN_PATTERN =
   /(?<![A-Za-z0-9_-])xox[baprs]-([A-Za-z0-9-]{16,})(?![A-Za-z0-9_-])/g;
 
 const OPENAI_STYLE_KEY_PATTERN =
-  /(?<![A-Za-z0-9_-])sk-([A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])/g;
+  /(?<![A-Za-z0-9])sk-([A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])/g;
 
 const CONNECTION_STRING_PATTERN =
   /\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s/:@]{0,64}:([^\s@"'<>]{4,200})@[^\s/@"'<>]+/gi;

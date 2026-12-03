@@ -5,6 +5,9 @@
   "description": "Self-hosted long-term AI memory server via MCP",
   "type": "module",
   "license": "MIT",
+  "bin": {
+    "ownbrain": "./dist/cli/index.js"
+  },
   "engines": {
     "node": ">=22.16.0 <23.0.0 || >=24.0.0"
   },

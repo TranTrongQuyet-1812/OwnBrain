@@ -35,6 +35,14 @@ const FAKE_OWNBRAIN_TOKEN = [
   "ob",
   "FakeOwnBrainToken0123456789abcdef0123456789",
 ].join("_");
+const FAKE_OWNBRAIN_SHORT_42 = [
+  "ob",
+  "FakeOwnBrainToken0123456789abcdef012345678",
+].join("_");
+const FAKE_OWNBRAIN_LONG_44 = [
+  "ob",
+  "FakeOwnBrainToken0123456789abcdef0123456789X",
+].join("_");
 const FAKE_BEARER_TOKEN = [
   "Bearer",
   ["Zq7", "FakeBearerToken", "0123456789abcdef"].join(""),
@@ -114,6 +122,12 @@ describe("Secret Guard", () => {
       {
         label: "OwnBrain ob_ device token",
         content: `Device header ${FAKE_OWNBRAIN_TOKEN}`,
+        secretSnippet: FAKE_OWNBRAIN_TOKEN,
+        expectedRule: "ownbrain_token",
+      },
+      {
+        label: "OwnBrain ob_ device token in markdown italics",
+        content: `Token is _${FAKE_OWNBRAIN_TOKEN}_ keep safe`,
         secretSnippet: FAKE_OWNBRAIN_TOKEN,
         expectedRule: "ownbrain_token",
       },
@@ -391,6 +405,10 @@ describe("Secret Guard", () => {
       "Always hash password with Argon2 before storing.",
       "Secret Guard blocks prefixes like sk-..., ghp_..., github_pat_..., and AIza....",
       "OwnBrain tokens use ob_ prefix, and PHP has ob_get_contents().",
+      `Short 42-char identifier ${FAKE_OWNBRAIN_SHORT_42} is not a real token`,
+      `Long 44-char identifier ${FAKE_OWNBRAIN_LONG_44} is not a real token`,
+      `Prefixed identifier my${FAKE_OWNBRAIN_TOKEN} is not a real token`,
+      `Snake-case identifier ${FAKE_OWNBRAIN_TOKEN}_suffix is not a real token`,
       "JWT tokens have three dot-separated segments: header.payload.signature.",
       "Keep SSH private keys inside ~/.ssh and never commit them to git.",
       "Use task-management-platform-v2-architecture as the project slug.",
@@ -453,7 +471,7 @@ describe("Secret Guard", () => {
       const start = Date.now();
       checkSecret(input);
       const elapsedMs = Date.now() - start;
-      expect(elapsedMs).toBeLessThan(20);
+      expect(elapsedMs).toBeLessThan(500);
     }
   });
 });

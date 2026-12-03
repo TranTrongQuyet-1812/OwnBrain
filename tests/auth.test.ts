@@ -302,6 +302,37 @@ describe("device token creation and authentication", () => {
     await expect(
       authenticateToken(adapter, rawNoExpiry, { now }),
     ).rejects.toMatchObject({ code: "INVALID_TOKEN" });
+
+    // Direct DB tampering: token with empty allowed_scenes must fail at authentication
+    const rawEmptyScenes = generateRawToken();
+    await adapter.createToken({
+      id: "tok_tampered_empty_scenes",
+      name: "tampered-empty",
+      token_hash: await hashToken(rawEmptyScenes),
+      allowed_scenes: [],
+      permissions: "read",
+      expires_at: "2026-12-10T00:00:00.000Z",
+      revoked_at: null,
+      last_used_at: null,
+      created_at: now.toISOString(),
+    });
+    await expect(
+      authenticateToken(adapter, rawEmptyScenes, { now }),
+    ).rejects.toMatchObject({ code: "INVALID_TOKEN_SCOPE" });
+
+    // Token name containing a secret must be rejected by Secret Guard
+    const leakedSecret = ["sk", "fake0123456789abcdef0123456789"].join("-");
+    await expect(
+      createDeviceToken(
+        adapter,
+        {
+          name: `my-key-${leakedSecret}`,
+          allowed_scenes: ["*"],
+          permissions: "admin",
+        },
+        { now },
+      ),
+    ).rejects.toMatchObject({ code: "SECRET_DETECTED" });
   });
 });
 
