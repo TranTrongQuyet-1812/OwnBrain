@@ -42,6 +42,7 @@ export interface Memory {
   client: string | null;
   content_normalized: string;
   content_hash: string;
+  superseded_by: string | null;
   created_at: string;
   updated_at: string;
 }

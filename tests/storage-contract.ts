@@ -22,6 +22,7 @@ function makeMemory(
     client: rest.client ?? null,
     content_normalized: rest.content_normalized ?? normalizeForSearch(content),
     content_hash: rest.content_hash ?? `hash_${id}`,
+    superseded_by: rest.superseded_by ?? null,
     created_at: now,
     updated_at: rest.updated_at ?? now,
   };
@@ -858,6 +859,78 @@ export function runStorageAdapterContractTests(
       expect(await adapter.deleteWebSessionByHash(s3.session_hash)).toBe(true);
       expect(await adapter.deleteWebSessionByHash(s3.session_hash)).toBe(false);
       expect(await adapter.getWebSessionByHash(s3.session_hash)).toBeNull();
+    });
+
+    it("supports superseded_by filtering, unmarking, and automatic clearing when deleting the replacement", async () => {
+      const oldRec = await adapter.createMemory(
+        makeMemory({
+          id: "sup_old",
+          content: "Dùng MySQL cho dịch vụ báo cáo",
+          scene: "SupScene",
+          content_hash: "sup_hash_old",
+        }),
+      );
+      const newRec = await adapter.createMemory(
+        makeMemory({
+          id: "sup_new",
+          content: "Đổi sang SQLite thay MySQL cho dịch vụ báo cáo",
+          scene: "SupScene",
+          content_hash: "sup_hash_new",
+        }),
+      );
+
+      expect(oldRec.superseded_by).toBeNull();
+      const marked = await adapter.updateMemory(oldRec.id, {
+        superseded_by: newRec.id,
+        updated_at: "2026-12-04T11:00:00.000Z",
+      });
+      expect(marked?.superseded_by).toBe(newRec.id);
+
+      // Hidden by default in both searchMemories and listMemories
+      const defaultHits = await adapter.searchMemories({
+        query: normalizeForSearch("MySQL báo cáo"),
+        allowedScenes: ["SupScene"],
+        limit: 10,
+      });
+      expect(defaultHits.map((h) => h.memory.id)).toEqual([newRec.id]);
+
+      const defaultList = await adapter.listMemories({
+        allowedScenes: ["SupScene"],
+        limit: 10,
+        offset: 0,
+      });
+      expect(defaultList.total).toBe(1);
+      expect(defaultList.items.map((m) => m.id)).toEqual([newRec.id]);
+
+      // Visible when includeSuperseded: true
+      const allHits = await adapter.searchMemories({
+        query: normalizeForSearch("MySQL báo cáo"),
+        allowedScenes: ["SupScene"],
+        includeSuperseded: true,
+        limit: 10,
+      });
+      expect(allHits.map((h) => h.memory.id)).toContain(oldRec.id);
+      expect(allHits.map((h) => h.memory.id)).toContain(newRec.id);
+
+      const allList = await adapter.listMemories({
+        allowedScenes: ["SupScene"],
+        includeSuperseded: true,
+        limit: 10,
+        offset: 0,
+      });
+      expect(allList.total).toBe(2);
+
+      // Deleting the replacement automatically clears superseded_by on oldRec
+      expect(await adapter.deleteMemory(newRec.id)).toBe(true);
+      const restored = await adapter.getMemoryById(oldRec.id);
+      expect(restored?.superseded_by).toBeNull();
+      const afterDeleteList = await adapter.listMemories({
+        allowedScenes: ["SupScene"],
+        limit: 10,
+        offset: 0,
+      });
+      expect(afterDeleteList.total).toBe(1);
+      expect(afterDeleteList.items.map((m) => m.id)).toEqual([oldRec.id]);
     });
   });
 }

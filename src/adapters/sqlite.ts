@@ -35,7 +35,7 @@ import {
 import { SCHEMA_STATEMENTS } from "./sql-schema.js";
 
 const MEMORY_COLUMNS =
-  "m.id, m.content, m.type, m.scene, m.priority, m.device, m.client, m.content_normalized, m.content_hash, m.created_at, m.updated_at";
+  "m.id, m.content, m.type, m.scene, m.priority, m.device, m.client, m.content_normalized, m.content_hash, m.superseded_by, m.created_at, m.updated_at";
 
 const TOKEN_COLUMNS =
   "id, name, token_hash, allowed_scenes, permissions, expires_at, revoked_at, last_used_at, created_at";
@@ -167,8 +167,20 @@ export class SQLiteAdapter implements StorageAdapter {
       await execWithBusyRetry(this.db, "PRAGMA journal_mode = WAL;");
     }
 
-    for (const statement of SCHEMA_STATEMENTS) {
-      await execWithBusyRetry(this.db, statement);
+    for (let i = 0; i < SCHEMA_STATEMENTS.length; i++) {
+      await execWithBusyRetry(this.db, SCHEMA_STATEMENTS[i]!);
+      if (i === 0) {
+        // Auto-upgrade pre-P2-07 SQLite databases in-place without data loss before indexing superseded_by.
+        const cols = this.db
+          .prepare("PRAGMA table_info(memories)")
+          .all() as SqlRow[];
+        if (!cols.some((col) => String(col.name) === "superseded_by")) {
+          await execWithBusyRetry(
+            this.db,
+            "ALTER TABLE memories ADD COLUMN superseded_by TEXT DEFAULT NULL;",
+          );
+        }
+      }
     }
 
     if (this.dbPath !== ":memory:") {
@@ -186,12 +198,13 @@ export class SQLiteAdapter implements StorageAdapter {
 
   async createMemory(record: CreateMemoryRecord): Promise<Memory> {
     const db = this.requireDb();
+    const supersededBy = record.superseded_by ?? null;
     try {
       db.prepare(
         `INSERT INTO memories (
           id, content, type, scene, priority, device, client,
-          content_normalized, content_hash, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          content_normalized, content_hash, superseded_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         record.id,
         record.content,
@@ -202,6 +215,7 @@ export class SQLiteAdapter implements StorageAdapter {
         record.client,
         record.content_normalized,
         record.content_hash,
+        supersededBy,
         record.created_at,
         record.updated_at,
       );
@@ -211,7 +225,7 @@ export class SQLiteAdapter implements StorageAdapter {
       }
       throw err;
     }
-    return { ...record };
+    return { ...record, superseded_by: supersededBy };
   }
 
   async createMemoriesBatch(
@@ -224,8 +238,8 @@ export class SQLiteAdapter implements StorageAdapter {
     const stmt = db.prepare(
       `INSERT OR IGNORE INTO memories (
         id, content, type, scene, priority, device, client,
-        content_normalized, content_hash, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        content_normalized, content_hash, superseded_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
 
     let imported = 0;
@@ -243,6 +257,7 @@ export class SQLiteAdapter implements StorageAdapter {
           record.client,
           record.content_normalized,
           record.content_hash,
+          record.superseded_by ?? null,
           record.created_at,
           record.updated_at,
         );
@@ -295,6 +310,7 @@ export class SQLiteAdapter implements StorageAdapter {
       scene: query.scene,
       type: query.type,
       device: query.device,
+      includeSuperseded: query.includeSuperseded,
     });
     if (filter.impossible) {
       return [];
@@ -423,6 +439,7 @@ export class SQLiteAdapter implements StorageAdapter {
       type: query.type,
       device: query.device,
       normalizedContains: query.normalizedContains,
+      includeSuperseded: query.includeSuperseded,
     });
     if (filter.impossible) {
       return { items: [], total: 0 };
@@ -486,6 +503,10 @@ export class SQLiteAdapter implements StorageAdapter {
       assignments.push("priority = ?");
       params.push(patch.priority);
     }
+    if (patch.superseded_by !== undefined) {
+      assignments.push("superseded_by = ?");
+      params.push(patch.superseded_by);
+    }
 
     assignments.push("updated_at = ?");
     params.push(patch.updated_at, id);
@@ -508,8 +529,23 @@ export class SQLiteAdapter implements StorageAdapter {
 
   async deleteMemory(id: string): Promise<boolean> {
     const db = this.requireDb();
-    const info = db.prepare("DELETE FROM memories WHERE id = ?").run(id);
-    return Number(info.changes) > 0;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      // Clear any superseded_by links pointing to the deleted replacement so old memories do not stay orphaned.
+      db.prepare(
+        "UPDATE memories SET superseded_by = NULL WHERE superseded_by = ?",
+      ).run(id);
+      const info = db.prepare("DELETE FROM memories WHERE id = ?").run(id);
+      db.exec("COMMIT");
+      return Number(info.changes) > 0;
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure.
+      }
+      throw err;
+    }
   }
 
   async clearMemories(): Promise<number> {

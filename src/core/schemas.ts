@@ -82,6 +82,11 @@ export const rememberInputSchema = z.strictObject({
     .describe(
       "Optional MCP client label (1-100 characters, no control characters).",
     ),
+  supersedes: idSchema
+    .optional()
+    .describe(
+      "Optional ID of an existing memory in an allowed scene that this new memory replaces/supersedes.",
+    ),
 });
 
 export const recallInputSchema = z.strictObject({
@@ -115,6 +120,10 @@ export const recallInputSchema = z.strictObject({
     .describe(
       "Optional device label filter (1-100 characters, no control characters).",
     ),
+  include_superseded: z
+    .boolean()
+    .default(false)
+    .describe("Include memories marked as superseded (default: false)."),
 });
 
 export const listMemoriesInputSchema = z.strictObject({
@@ -133,6 +142,10 @@ export const listMemoriesInputSchema = z.strictObject({
     .describe(
       "Optional device label filter (1-100 characters, no control characters).",
     ),
+  include_superseded: z
+    .boolean()
+    .default(false)
+    .describe("Include memories marked as superseded (default: false)."),
   limit: z
     .number()
     .int()
@@ -171,14 +184,28 @@ export const updateMemoryInputSchema = z
     priority: prioritySchema
       .optional()
       .describe("Replacement priority integer from 1 to 100."),
+    superseded_by: idSchema
+      .nullable()
+      .optional()
+      .describe(
+        "Mark this memory as superseded by another memory ID in an allowed scene, or pass null to clear the superseded mark.",
+      ),
   })
   .refine(
     (data) =>
       data.content !== undefined ||
       data.type !== undefined ||
       data.scene !== undefined ||
-      data.priority !== undefined,
+      data.priority !== undefined ||
+      data.superseded_by !== undefined,
     { message: "At least one field to update must be provided" },
+  )
+  .refine(
+    (data) => data.superseded_by == null || data.superseded_by !== data.id,
+    {
+      message: "A memory cannot supersede itself",
+      path: ["superseded_by"],
+    },
   );
 
 export const forgetMemoryInputSchema = z
@@ -217,6 +244,10 @@ export const getPersonaInputSchema = z.strictObject({
     .describe(
       'Optional scene filter (1-100 characters, no control characters, cannot be "*"). Omit to return deduplicated persona entries across all allowed scenes.',
     ),
+  include_superseded: z
+    .boolean()
+    .default(false)
+    .describe("Include persona entries marked as superseded (default: false)."),
 });
 
 export const memoryStatusInputSchema = z.strictObject({});
@@ -233,8 +264,11 @@ export const exportMemoryInputSchema = z.strictObject({
     ),
 });
 
-// Strip derived export metadata (such as id or content_hash) so exported JSON can be re-imported directly.
+// Preserve optional id & superseded_by links on import while staying backward-compatible with legacy exports.
 export const importMemoryItemSchema = z.object({
+  id: idSchema
+    .optional()
+    .describe("Optional source memory ID used to remap superseded_by links during import."),
   content: contentSchema.describe(
     "Memory content to import (1-10,000 characters, trimmed NFC; secrets are blocked).",
   ),
@@ -260,6 +294,12 @@ export const importMemoryItemSchema = z.object({
     .optional()
     .describe(
       "Optional MCP client label (1-100 characters, no control characters, or null).",
+    ),
+  superseded_by: idSchema
+    .nullable()
+    .optional()
+    .describe(
+      "Optional ID of the replacement memory that superseded this item (or null).",
     ),
   created_at: isoDateTimeSchema
     .optional()

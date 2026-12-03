@@ -18,6 +18,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     client TEXT,
     content_normalized TEXT NOT NULL,
     content_hash TEXT NOT NULL,
+    superseded_by TEXT DEFAULT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(scene, content_hash)
@@ -30,6 +31,8 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     ON memories(type)`,
   `CREATE INDEX IF NOT EXISTS idx_memories_device
     ON memories(device)`,
+  `CREATE INDEX IF NOT EXISTS idx_memories_superseded_by
+    ON memories(superseded_by)`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
     content_normalized,
     content='memories',

@@ -76,6 +76,7 @@ describe("core domain constants, errors, and types", () => {
       client: "claude-code",
       content_normalized: "use node:sqlite on node 22.16+",
       content_hash: "abc123",
+      superseded_by: null,
       created_at: "2026-12-03T13:00:00.000Z",
       updated_at: "2026-12-03T13:00:00.000Z",
     };
@@ -208,6 +209,7 @@ describe("core Zod input schemas", () => {
       limit: 5,
       scene: "Trường".normalize("NFC"),
       current_scene: "Trường".normalize("NFC"),
+      include_superseded: false,
     });
 
     expect(recallInputSchema.safeParse({ query: "" }).success).toBe(false);
@@ -223,6 +225,7 @@ describe("core Zod input schemas", () => {
     expect(listMemoriesInputSchema.parse({})).toEqual({
       limit: 20,
       offset: 0,
+      include_superseded: false,
     });
     expect(listMemoriesInputSchema.safeParse({ offset: -1 }).success).toBe(
       false,
@@ -262,9 +265,12 @@ describe("core Zod input schemas", () => {
   });
 
   it("validates getPersonaInputSchema and memoryStatusInputSchema", () => {
-    expect(getPersonaInputSchema.parse({})).toEqual({});
+    expect(getPersonaInputSchema.parse({})).toEqual({
+      include_superseded: false,
+    });
     expect(getPersonaInputSchema.parse({ scene: "Work" })).toEqual({
       scene: "Work",
+      include_superseded: false,
     });
     expect(memoryStatusInputSchema.parse({})).toEqual({});
   });
@@ -307,6 +313,7 @@ describe("core Zod input schemas", () => {
       ],
     });
     expect(imported.memories[0]).toEqual({
+      id: "exported_old_id",
       content: "Imported fact",
       type: "fact",
       scene: "OwnBrain",

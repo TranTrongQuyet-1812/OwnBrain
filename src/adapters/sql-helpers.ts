@@ -25,6 +25,7 @@ export interface MemoryFilterOptions {
   type?: MemoryType;
   device?: string;
   normalizedContains?: string;
+  includeSuperseded?: boolean;
 }
 
 const FTS_TOKEN_PATTERN = /[\p{L}\p{N}]+/gu;
@@ -93,7 +94,14 @@ export function buildMemoryFilterClause(
   options: MemoryFilterOptions,
   tableAlias = "m",
 ): SqlWhereClause {
-  const { allowedScenes, scene, type, device, normalizedContains } = options;
+  const {
+    allowedScenes,
+    scene,
+    type,
+    device,
+    normalizedContains,
+    includeSuperseded = false,
+  } = options;
 
   // Fail closed on empty scene scope.
   if (allowedScenes.length === 0) {
@@ -142,6 +150,10 @@ export function buildMemoryFilterClause(
     params.push(normalizedContains.toLowerCase());
   }
 
+  if (!includeSuperseded) {
+    conditions.push(`${tableAlias}.superseded_by IS NULL`);
+  }
+
   return {
     impossible: false,
     sql: conditions.join(" AND "),
@@ -182,6 +194,7 @@ export function mapMemoryRow(row: SqlRow): Memory {
     client: row.client == null ? null : String(row.client),
     content_normalized: String(row.content_normalized),
     content_hash: String(row.content_hash),
+    superseded_by: row.superseded_by == null ? null : String(row.superseded_by),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
   };

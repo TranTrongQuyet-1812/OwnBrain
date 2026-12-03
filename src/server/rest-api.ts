@@ -134,6 +134,22 @@ function parseOptionalIntQuery(
   return Number.isSafeInteger(parsed) ? parsed : "invalid";
 }
 
+function parseOptionalBoolQuery(
+  raw: string | undefined,
+): boolean | undefined | "invalid" {
+  if (raw === undefined || raw.trim().length === 0) {
+    return undefined;
+  }
+  const lower = raw.trim().toLowerCase();
+  if (lower === "true" || lower === "1") {
+    return true;
+  }
+  if (lower === "false" || lower === "0") {
+    return false;
+  }
+  return "invalid";
+}
+
 /**
  * Registers Web UI REST endpoints (`/api/*`) on the shared Hono app.
  * Reuses `src/core/` tools & permission checks directly without duplicating auth rules.
@@ -555,10 +571,24 @@ export function registerRestApiRoutes(app: Hono, deps: RestApiDeps): void {
   app.get(
     "/api/persona",
     withRestHandler(async (c, principal) => {
+      const includeSuperseded = parseOptionalBoolQuery(
+        c.req.query("include_superseded"),
+      );
+      if (includeSuperseded === "invalid") {
+        return jsonResponse(400, {
+          error: "include_superseded must be true or false",
+          code: "VALIDATION_ERROR",
+        });
+      }
+      const input: Record<string, unknown> = {};
       const scene = c.req.query("scene");
+      if (scene) input.scene = scene;
+      if (includeSuperseded !== undefined) {
+        input.include_superseded = includeSuperseded;
+      }
       const res = await getPersonaTool(
         { adapter: deps.adapter, auth: principal.auth, now: deps.now },
-        scene ? { scene } : {},
+        input,
       );
       return jsonResponse(200, res);
     }),
@@ -570,9 +600,18 @@ export function registerRestApiRoutes(app: Hono, deps: RestApiDeps): void {
     withRestHandler(async (c, principal) => {
       const limit = parseOptionalIntQuery(c.req.query("limit"));
       const offset = parseOptionalIntQuery(c.req.query("offset"));
+      const includeSuperseded = parseOptionalBoolQuery(
+        c.req.query("include_superseded"),
+      );
       if (limit === "invalid" || offset === "invalid") {
         return jsonResponse(400, {
           error: "limit and offset must be integers",
+          code: "VALIDATION_ERROR",
+        });
+      }
+      if (includeSuperseded === "invalid") {
+        return jsonResponse(400, {
+          error: "include_superseded must be true or false",
           code: "VALIDATION_ERROR",
         });
       }
@@ -583,6 +622,9 @@ export function registerRestApiRoutes(app: Hono, deps: RestApiDeps): void {
       if (scene) input.scene = scene;
       if (type) input.type = type;
       if (device) input.device = device;
+      if (includeSuperseded !== undefined) {
+        input.include_superseded = includeSuperseded;
+      }
       if (limit !== undefined) input.limit = limit;
       if (offset !== undefined) input.offset = offset;
 
@@ -599,9 +641,18 @@ export function registerRestApiRoutes(app: Hono, deps: RestApiDeps): void {
     "/api/memories/search",
     withRestHandler(async (c, principal) => {
       const limit = parseOptionalIntQuery(c.req.query("limit"));
+      const includeSuperseded = parseOptionalBoolQuery(
+        c.req.query("include_superseded"),
+      );
       if (limit === "invalid") {
         return jsonResponse(400, {
           error: "limit must be an integer",
+          code: "VALIDATION_ERROR",
+        });
+      }
+      if (includeSuperseded === "invalid") {
+        return jsonResponse(400, {
+          error: "include_superseded must be true or false",
           code: "VALIDATION_ERROR",
         });
       }
@@ -616,6 +667,9 @@ export function registerRestApiRoutes(app: Hono, deps: RestApiDeps): void {
       if (currentScene) input.current_scene = currentScene;
       if (type) input.type = type;
       if (device) input.device = device;
+      if (includeSuperseded !== undefined) {
+        input.include_superseded = includeSuperseded;
+      }
       if (limit !== undefined) input.limit = limit;
 
       const res = await recallTool(

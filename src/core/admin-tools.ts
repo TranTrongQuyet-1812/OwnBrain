@@ -66,7 +66,7 @@ export interface ClearMemoryResult {
 async function collectAllScopedMemories(
   ctx: ToolExecutionContext,
   allowedScenes: readonly string[],
-  filters: { scene?: string; type?: Memory["type"] },
+  filters: { scene?: string; type?: Memory["type"]; includeSuperseded?: boolean },
 ): Promise<Memory[]> {
   const all: Memory[] = [];
   let offset = 0;
@@ -76,6 +76,7 @@ async function collectAllScopedMemories(
       allowedScenes,
       scene: filters.scene,
       type: filters.type,
+      includeSuperseded: filters.includeSuperseded,
       limit: EXPORT_PAGE_SIZE,
       offset,
     });
@@ -137,6 +138,7 @@ function formatMemoriesAsMarkdown(
         `priority ${item.priority}`,
         item.created_at,
         item.device ? `device: ${item.device}` : null,
+        item.superseded_by ? `superseded_by: ${item.superseded_by}` : null,
       ]
         .filter((part): part is string => part !== null)
         .join(", ");
@@ -195,6 +197,7 @@ export async function getPersonaTool(
   const rawRecords = await collectAllScopedMemories(ctx, allowedScenes, {
     scene: input.scene,
     type: "persona",
+    includeSuperseded: input.include_superseded,
   });
 
   // Sort by priority DESC, created_at DESC, id ASC so deduplication across
@@ -253,6 +256,7 @@ export async function exportMemoryTool(
 
   const rawRecords = await collectAllScopedMemories(ctx, allowedScenes, {
     scene: input.scene,
+    includeSuperseded: true,
   });
   const memories = rawRecords.map(toMemoryView);
   const exportedAt = (ctx.now ?? (() => new Date()))().toISOString();
@@ -289,7 +293,11 @@ export async function importMemoryTool(
   let blocked = 0;
   const blockedItems: ImportBlockedItem[] = [];
   const seenKeys = new Set<string>();
-  const candidates: CreateMemoryRecord[] = [];
+  const sourceIdMap = new Map<string, string>();
+  const pendingCandidates: Array<{
+    record: CreateMemoryRecord;
+    rawSupersededBy: string | null;
+  }> = [];
 
   for (let index = 0; index < input.memories.length; index++) {
     const item = input.memories[index]!;
@@ -311,22 +319,45 @@ export async function importMemoryTool(
     }
     seenKeys.add(dedupKey);
 
+    const newId = createMemoryId();
+    if (item.id) {
+      sourceIdMap.set(item.id, newId);
+    }
+
     const createdAt = item.created_at ?? nowIso;
     const updatedAt = item.updated_at ?? createdAt;
-    candidates.push({
-      id: createMemoryId(),
-      content: item.content,
-      type: item.type,
-      scene: item.scene,
-      priority: item.priority,
-      device: item.device ?? null,
-      client: item.client ?? null,
-      content_normalized: normalizeForSearch(item.content),
-      content_hash: contentHash,
-      created_at: createdAt,
-      updated_at: updatedAt,
+    pendingCandidates.push({
+      record: {
+        id: newId,
+        content: item.content,
+        type: item.type,
+        scene: item.scene,
+        priority: item.priority,
+        device: item.device ?? null,
+        client: item.client ?? null,
+        content_normalized: normalizeForSearch(item.content),
+        content_hash: contentHash,
+        superseded_by: null,
+        created_at: createdAt,
+        updated_at: updatedAt,
+      },
+      rawSupersededBy: item.superseded_by ?? null,
     });
   }
+
+  // Remap exported `superseded_by` references onto newly assigned IDs in-memory (0 extra DB queries).
+  const candidates: CreateMemoryRecord[] = pendingCandidates.map(
+    ({ record, rawSupersededBy }) => {
+      const remapped =
+        rawSupersededBy !== null
+          ? (sourceIdMap.get(rawSupersededBy) ?? rawSupersededBy)
+          : null;
+      return {
+        ...record,
+        superseded_by: remapped === record.id ? null : remapped,
+      };
+    },
+  );
 
   const batchResult = await ctx.adapter.createMemoriesBatch(candidates);
 

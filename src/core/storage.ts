@@ -23,12 +23,15 @@ export class DuplicateMemoryError extends Error {
   }
 }
 
-export type CreateMemoryRecord = Memory;
+export type CreateMemoryRecord = Omit<Memory, "superseded_by"> & {
+  superseded_by?: string | null;
+};
 
 export interface UpdateMemoryMetadata {
   type?: MemoryType;
   scene?: string;
   priority?: number;
+  superseded_by?: string | null;
   /** Canonical ISO-8601 UTC timestamp (`toISOString()`). */
   updated_at: string;
 }
@@ -79,6 +82,8 @@ export interface SearchMemoriesQuery {
   currentScene?: string;
   type?: MemoryType;
   device?: string;
+  /** When false/omitted, memories with `superseded_by IS NOT NULL` are hidden before LIMIT. */
+  includeSuperseded?: boolean;
   limit: number;
 }
 
@@ -107,6 +112,8 @@ export interface ListMemoriesQuery {
    * preview in `forget_memory`).
    */
   normalizedContains?: string;
+  /** When false/omitted, memories with `superseded_by IS NOT NULL` are hidden before LIMIT/OFFSET and total count. */
+  includeSuperseded?: boolean;
   limit: number;
   offset: number;
 }
