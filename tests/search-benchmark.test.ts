@@ -259,4 +259,60 @@ describe("Tier-1 keyword search benchmark (P1-12 synthetic dataset)", () => {
       `Missed high-cardinality queries: ${highCardSummary.byGroup[0]?.missedIds.join(", ")}`,
     ).toBe(1);
   });
+
+  it("ranks higher matched-token-count hits ahead of partial 2/3 matches in a large current_scene while keeping scene priority on ties", async () => {
+    const db = new SQLiteAdapter(":memory:");
+    await db.init();
+    try {
+      const auth = createLocalStdioAuthContext();
+      // 10 partial 2/3 matches ("redis cache") inside a large current_scene ("BigScene")
+      for (let i = 1; i <= 10; i++) {
+        await rememberTool(
+          { adapter: db, auth, now: fixedNow },
+          {
+            content: `BigScene ghi chú số ${i} dùng redis cache cho phiên đăng nhập`,
+            type: "fact",
+            scene: "BigScene",
+            priority: 95,
+          },
+        );
+      }
+      // 1 exact 3/3 match ("redis cache sentinel") in another scene ("Infra")
+      const exactOther = await rememberTool(
+        { adapter: db, auth, now: fixedNow },
+        {
+          content: "Triển khai cụm redis cache sentinel tự động chuyển dự phòng",
+          type: "decision",
+          scene: "Infra",
+          priority: 80,
+        },
+      );
+      // 1 exact 3/3 match in General to verify tie-breaking (General > Infra when matched count ties)
+      const exactGeneral = await rememberTool(
+        { adapter: db, auth, now: fixedNow },
+        {
+          content: "Quy ước chung giám sát redis cache sentinel toàn hệ thống",
+          type: "decision",
+          scene: "General",
+          priority: 80,
+        },
+      );
+
+      const res = await recallTool(
+        { adapter: db, auth, now: fixedNow },
+        {
+          query: "redis cache sentinel",
+          current_scene: "BigScene",
+          limit: 5,
+        },
+      );
+
+      // Both 3/3 matches MUST outrank all 10 partial 2/3 matches in BigScene,
+      // and on the 3/3 tie General MUST outrank Infra!
+      expect(res.items[0]?.id).toBe(exactGeneral.id);
+      expect(res.items[1]?.id).toBe(exactOther.id);
+    } finally {
+      await db.close();
+    }
+  });
 });

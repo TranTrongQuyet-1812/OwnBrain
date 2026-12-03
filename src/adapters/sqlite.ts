@@ -310,27 +310,22 @@ export class SQLiteAdapter implements StorageAdapter {
         }
 
         if (rows.length > 0) {
-          const strongThreshold = isMultiToken
-            ? Math.max(2, Math.ceil(queryTokens.length * 0.4))
-            : 1;
-
           const ranked = rows.map((row) => {
             const memory = mapMemoryRow(row);
             const matchedCount = isMultiToken
               ? countMatchedSearchTokens(memory.content_normalized, queryTokens)
               : 1;
-            const matchQuality = matchedCount >= strongThreshold ? 0 : 1;
             return {
               memory,
               score: Number(row.score),
               sceneTier: Number(row.scene_tier),
-              matchQuality,
+              matchedCount,
             };
           });
 
           ranked.sort((a, b) => {
-            if (a.matchQuality !== b.matchQuality) {
-              return a.matchQuality - b.matchQuality;
+            if (b.matchedCount !== a.matchedCount) {
+              return b.matchedCount - a.matchedCount;
             }
             if (a.sceneTier !== b.sceneTier) {
               return a.sceneTier - b.sceneTier;

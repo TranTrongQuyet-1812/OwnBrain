@@ -55,13 +55,12 @@ export type UpdateMemoryRecord =
  *   - empty array `[]`: fail-closed, must return zero rows;
  *   - otherwise: only rows whose `scene` is in `allowedScenes`.
  * - Ranking order (enforced across both SQLite and D1 adapters):
- *   1. Match quality tier for multi-token queries (`>= 2` query tokens):
- *      strong matches (matching `>= max(2, ceil(40% of query tokens))`) outrank
- *      weak single-token matches even if a weak match is in `currentScene`.
+ *   1. Matched distinct query token count descending for multi-token queries (`>= 2` query tokens):
+ *      records matching more query tokens outrank partial matches even if a partial match is in `currentScene`.
  *      Candidate retrieval MUST consider both scene-prioritized rows and globally
  *      top-BM25 rows so high-cardinality matches in other scenes never drop a
  *      strong match in `currentScene` or `"General"`.
- *   2. Within the same match quality tier, rank by 3-tier scene order:
+ *   2. Within the same matched token count, rank by 3-tier scene order:
  *      - `currentScene` (when provided)
  *      - `"General"` (`DEFAULT_SCENE`), if permitted by `allowedScenes` and `scene`
  *      - All other matching scenes
