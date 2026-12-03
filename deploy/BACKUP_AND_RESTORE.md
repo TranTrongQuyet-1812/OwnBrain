@@ -91,20 +91,20 @@ docker compose run --rm --entrypoint sh ownbrain -c 'mkdir -p /data/backups && c
 
 # 3. Copy your off-site backup from the host into the container volume
 docker compose cp ./backups-host/ownbrain-backup-YYYYMMDD-HHMMSS.db ownbrain:/data/backups/
+
+# 4. Fix ownership on the copied backup file if it is owned by root (or a non-1000 UID).
+#    Because docker-compose.yml sets `cap_drop: ALL`, changing ownership requires CHOWN, DAC_OVERRIDE, and FOWNER:
+docker compose run --rm --user 0 --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --entrypoint sh ownbrain -c '
+  chown 1000:1000 /data/backups/ownbrain-backup-YYYYMMDD-HHMMSS.db &&
+  chmod 600 /data/backups/ownbrain-backup-YYYYMMDD-HHMMSS.db &&
+  ls -la /data/backups/ownbrain-backup-YYYYMMDD-HHMMSS.db
+'
 ```
 
 > **FILE OWNERSHIP NOTE / LƯU Ý CHỦ SỞ HỮU FILE (`uid 1000`):**
-> The `ownbrain` container runs as non-root `node` (**`uid 1000`**, `gid 1000`), so `/data/brain.db` must be owned by `1000:1000` with mode `0600`.
-> - Tested with a Linux host user at `uid 1000` (rootless Podman): `compose cp` keeps the file readable by `uid 1000`.
-> - **Not yet tested on a host running Docker as `root`:** `docker compose cp` may write files owned by `root:root` (`0:0`), causing permission errors (`EACCES`). Always test on your target host, check `ls -la /data`, and fix ownership if needed:
->   ```bash
->   docker compose run --rm --user 0 --entrypoint sh ownbrain -c '
->     chown 1000:1000 /data/backups/ownbrain-backup-YYYYMMDD-HHMMSS.db /data/brain.db &&
->     chmod 600 /data/brain.db
->   '
->   ```
+> The `ownbrain` container runs as non-root `node` (**`uid 1000`**, `gid 1000`). If `docker compose cp` leaves the backup file owned by `root:root` (`0:0`) with mode `0600`, step 4 above transfers ownership of the copied backup file to `1000:1000` so `node` can read it in step B.2. Always verify `ls -la /data/backups/...` shows `node node` (`1000 1000`).
 
-#### B. Applying the snapshot & verifying tokens
+#### B. Applying the snapshot, re-revoking tokens, and starting
 
 ```bash
 # 1. Stop the container (skip if not running yet)
@@ -118,12 +118,12 @@ docker compose run --rm --entrypoint sh ownbrain -c '
   ls -la /data/brain.db
 '
 
-# 3. Start the container again
-docker compose up -d ownbrain
+# 3. Inspect tokens and re-revoke any token revoked after this backup BEFORE starting the server
+docker compose run --rm ownbrain node dist/cli/index.js token list --db /data/brain.db
+# docker compose run --rm ownbrain node dist/cli/index.js token revoke <id> --db /data/brain.db
 
-# 4. Inspect tokens and immediately re-revoke any token revoked after this backup
-docker compose exec -T ownbrain node dist/cli/index.js token list --db /data/brain.db </dev/null
-# docker compose exec -T ownbrain node dist/cli/index.js token revoke <id> --db /data/brain.db </dev/null
+# 4. Start the container only after revoked tokens are cleaned up
+docker compose up -d ownbrain
 ```
 
 ### Alternative portable restore (JSON)

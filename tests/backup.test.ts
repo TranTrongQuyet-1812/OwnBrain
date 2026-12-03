@@ -205,11 +205,24 @@ describe("P2-03 WAL-safe SQLite backup, rotation, and restore", () => {
       expect(doc).toMatch(/khôi phục|restore/i);
       expect(doc).toMatch(/-wal|-shm/i);
       // Must document off-site copy via docker compose cp (and mkdir -p /data/backups),
-      // uid 1000 ownership warning, and re-revoking tokens after restore
+      // uid 1000 ownership fix with required caps (cap_drop: ALL), targeting only the backup file,
+      // and re-revoking tokens via `compose run --rm` BEFORE `compose up -d`.
       expect(doc).toMatch(/docker compose cp/i);
       expect(doc).toMatch(/mkdir -p \/data\/backups/i);
       expect(doc).toMatch(/uid\s*1000|1000:1000/i);
-      expect(doc).toMatch(/token revoke|thu hồi lại/i);
+      expect(doc).toContain("--cap-add CHOWN");
+      expect(doc).toContain("--cap-add DAC_OVERRIDE");
+      expect(doc).toContain("--cap-add FOWNER");
+      expect(doc).not.toMatch(/chown\s+1000:1000[^\n]*\/data\/brain\.db/);
+      const dockerRestoreSection = doc.slice(
+        doc.indexOf("### Docker Compose restore"),
+      );
+      const runRevokeIdx = dockerRestoreSection.search(
+        /docker compose run --rm[^\n]*token revoke/i,
+      );
+      const upIdx = dockerRestoreSection.indexOf("docker compose up -d ownbrain");
+      expect(runRevokeIdx).toBeGreaterThan(-1);
+      expect(upIdx).toBeGreaterThan(runRevokeIdx);
 
       // Existing 0755 output directory MUST keep its 0755 mode (never chmod'd to 0700),
       // while the backup file itself is atomically created as 0600
