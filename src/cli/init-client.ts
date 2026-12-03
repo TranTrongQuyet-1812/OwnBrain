@@ -1,8 +1,24 @@
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { formatMessage, type Messages } from "../i18n/index.js";
+import {
+  getSkillMarkdown,
+  mergeRuleBlock,
+  renderNewRuleFile,
+} from "../ai-guides/templates.js";
+import {
+  formatMessage,
+  type Messages,
+  type Language,
+} from "../i18n/index.js";
 import type { CliIo } from "./token.js";
 
 export type SupportedClient = "antigravity" | "claude-code" | "cursor";
@@ -12,8 +28,10 @@ export type TransportMode = "stdio" | "http";
 export interface InitClientCommandDeps {
   io: CliIo;
   messages: Messages;
+  lang: Language;
   env: Record<string, string | undefined>;
   defaultDbPath?: string;
+  homeDir?: string;
   nodeExecPath?: string;
   cliEntryPath?: string;
 }
@@ -58,6 +76,84 @@ function targetRelativePath(client: SupportedClient): string {
     case "antigravity":
       return join(".agents", "mcp_config.json");
   }
+}
+
+/**
+ * Official rule and skill paths verified against Claude Code, Antigravity, and Cursor docs:
+ * - Claude Code: project `CLAUDE.md` + `.claude/skills/ownbrain/SKILL.md`;
+ *   global `~/.claude/CLAUDE.md` + `~/.claude/skills/ownbrain/SKILL.md`.
+ * - Antigravity: project `GEMINI.md` + `.agents/skills/ownbrain/SKILL.md`;
+ *   global `~/.gemini/GEMINI.md` + `~/.gemini/config/skills/ownbrain/SKILL.md`.
+ * - Cursor: project `.cursor/rules/ownbrain.mdc` + `.cursor/skills/ownbrain/SKILL.md`;
+ *   global `~/.cursor/rules/ownbrain.mdc` (plus Settings -> Rules notice) + `~/.cursor/skills/ownbrain/SKILL.md`.
+ */
+function resolveGuidePaths(
+  client: SupportedClient,
+  baseDir: string,
+  isGlobal: boolean,
+): { rulePath: string; skillPath: string; cursorMdc: boolean } {
+  if (isGlobal) {
+    switch (client) {
+      case "claude-code":
+        return {
+          rulePath: join(baseDir, ".claude", "CLAUDE.md"),
+          skillPath: join(baseDir, ".claude", "skills", "ownbrain", "SKILL.md"),
+          cursorMdc: false,
+        };
+      case "antigravity":
+        return {
+          rulePath: join(baseDir, ".gemini", "GEMINI.md"),
+          skillPath: join(
+            baseDir,
+            ".gemini",
+            "config",
+            "skills",
+            "ownbrain",
+            "SKILL.md",
+          ),
+          cursorMdc: false,
+        };
+      case "cursor":
+        return {
+          rulePath: join(baseDir, ".cursor", "rules", "ownbrain.mdc"),
+          skillPath: join(baseDir, ".cursor", "skills", "ownbrain", "SKILL.md"),
+          cursorMdc: true,
+        };
+    }
+  }
+
+  switch (client) {
+    case "claude-code":
+      return {
+        rulePath: join(baseDir, "CLAUDE.md"),
+        skillPath: join(baseDir, ".claude", "skills", "ownbrain", "SKILL.md"),
+        cursorMdc: false,
+      };
+    case "antigravity":
+      return {
+        rulePath: join(baseDir, "GEMINI.md"),
+        skillPath: join(baseDir, ".agents", "skills", "ownbrain", "SKILL.md"),
+        cursorMdc: false,
+      };
+    case "cursor":
+      return {
+        rulePath: join(baseDir, ".cursor", "rules", "ownbrain.mdc"),
+        skillPath: join(baseDir, ".cursor", "skills", "ownbrain", "SKILL.md"),
+        cursorMdc: true,
+      };
+  }
+}
+
+function resolveUniqueBackupPath(filePath: string): string {
+  const defaultBackup = `${filePath}.bak`;
+  if (!existsSync(defaultBackup)) {
+    return defaultBackup;
+  }
+  let suffix = 1;
+  while (existsSync(`${defaultBackup}.${suffix}`)) {
+    suffix++;
+  }
+  return `${defaultBackup}.${suffix}`;
 }
 
 function buildOwnBrainServerEntry(
@@ -127,6 +223,114 @@ function extractMissingOptionArg(message: string): string | null {
   return match?.[1] ?? null;
 }
 
+function installRulesAndSkills(
+  clients: readonly SupportedClient[],
+  options: {
+    baseDir: string;
+    isGlobal: boolean;
+    lang: Language;
+    io: CliIo;
+    messages: Messages;
+  },
+): number {
+  const { baseDir, isGlobal, lang, io, messages } = options;
+
+  // Pre-validate all existing rule files first so a corrupted marker aborts cleanly without partial writes.
+  const planned = clients.map((client) => {
+    const paths = resolveGuidePaths(client, baseDir, isGlobal);
+    if (existsSync(paths.rulePath)) {
+      const existing = readFileSync(paths.rulePath, "utf8");
+      const merged = mergeRuleBlock(existing, lang);
+      return { client, paths, existing, merged };
+    }
+    return { client, paths, existing: null, merged: null };
+  });
+
+  for (const item of planned) {
+    if (item.merged && !item.merged.ok) {
+      io.stderr(
+        `${formatMessage(messages.initClientRuleCorrupted, {
+          path: item.paths.rulePath,
+          reason: item.merged.reason,
+        })}\n`,
+      );
+      return 1;
+    }
+  }
+
+  const skillContent = getSkillMarkdown(lang);
+
+  for (const item of planned) {
+    const { client, paths, existing, merged } = item;
+
+    // 1. Install or safely update rule file (backup before modifying existing files)
+    mkdirSync(dirname(paths.rulePath), { recursive: true });
+    if (existing !== null && merged && merged.ok) {
+      const backupPath = resolveUniqueBackupPath(paths.rulePath);
+      writeFileSync(backupPath, existing, "utf8");
+      writeFileSync(paths.rulePath, merged.content, "utf8");
+      io.stdout(
+        `${formatMessage(messages.initClientRuleUpdated, {
+          client,
+          path: paths.rulePath,
+          backupPath,
+        })}\n`,
+      );
+    } else {
+      const freshRule = renderNewRuleFile(lang, { cursorMdc: paths.cursorMdc });
+      writeFileSync(paths.rulePath, freshRule, { encoding: "utf8", flag: "wx" });
+      io.stdout(
+        `${formatMessage(messages.initClientRuleCreated, {
+          client,
+          path: paths.rulePath,
+        })}\n`,
+      );
+    }
+
+    if (isGlobal && client === "cursor") {
+      io.stdout(
+        `${formatMessage(messages.initClientCursorGlobalNote, {
+          path: paths.rulePath,
+        })}\n`,
+      );
+    }
+
+    // 2. Install SKILL.md without ever overwriting a differing user-customized skill
+    mkdirSync(dirname(paths.skillPath), { recursive: true });
+    if (existsSync(paths.skillPath)) {
+      const existingSkill = readFileSync(paths.skillPath, "utf8");
+      if (existingSkill === skillContent) {
+        io.stdout(
+          `${formatMessage(messages.initClientSkillUpToDate, {
+            client,
+            path: paths.skillPath,
+          })}\n`,
+        );
+      } else {
+        io.stdout(
+          `${formatMessage(messages.initClientSkillConflict, {
+            client,
+            path: paths.skillPath,
+          })}\n`,
+        );
+      }
+    } else {
+      writeFileSync(paths.skillPath, skillContent, {
+        encoding: "utf8",
+        flag: "wx",
+      });
+      io.stdout(
+        `${formatMessage(messages.initClientSkillCreated, {
+          client,
+          path: paths.skillPath,
+        })}\n`,
+      );
+    }
+  }
+
+  return 0;
+}
+
 export async function runInitClientCommand(
   args: string[],
   deps: InitClientCommandDeps,
@@ -138,6 +342,8 @@ export async function runInitClientCommand(
     dir?: string;
     db?: string;
     lang?: string;
+    "install-rules"?: boolean;
+    global?: boolean;
     help?: boolean;
   };
   let positionals: string[];
@@ -152,6 +358,8 @@ export async function runInitClientCommand(
         dir: { type: "string" },
         db: { type: "string" },
         lang: { type: "string" },
+        "install-rules": { type: "boolean" },
+        global: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
       allowPositionals: true,
@@ -192,6 +400,11 @@ export async function runInitClientCommand(
     return 1;
   }
 
+  if (values.global && !values["install-rules"]) {
+    deps.io.stderr(`${deps.messages.globalRequiresInstallRules}\n`);
+    return 1;
+  }
+
   const rawClient = (values.client ?? "all").trim().toLowerCase();
   let clients: SupportedClient[];
   if (rawClient === "all") {
@@ -224,6 +437,24 @@ export async function runInitClientCommand(
   const dbPath = rawDbPath ? resolve(rawDbPath) : undefined;
   const nodeExecPath = deps.nodeExecPath ?? process.execPath;
   const cliEntryPath = deps.cliEntryPath ?? resolveCliEntryPath();
+
+  // If --install-rules is requested, validate/install rules & skills FIRST so a corrupted
+  // marker file aborts cleanly before mutating any files.
+  if (values["install-rules"]) {
+    const guideBaseDir = values.global
+      ? resolve(deps.homeDir ?? homedir())
+      : targetDir;
+    const rulesCode = installRulesAndSkills(clients, {
+      baseDir: guideBaseDir,
+      isGlobal: Boolean(values.global),
+      lang: deps.lang,
+      io: deps.io,
+      messages: deps.messages,
+    });
+    if (rulesCode !== 0) {
+      return rulesCode;
+    }
+  }
 
   for (const client of clients) {
     const renderedConfig = buildConfigJson(client, mode, {

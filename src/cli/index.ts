@@ -15,6 +15,7 @@ export interface RunCliOptions {
   env?: Record<string, string | undefined>;
   now?: () => Date;
   systemLocale?: string;
+  homeDir?: string;
   runtimeCheck?: RuntimeCheckOptions;
   stdioStreams?: StdioStreams;
   signal?: AbortSignal;
@@ -147,8 +148,10 @@ export async function runCli(
     return runInitClientCommand(leading.rest.slice(1), {
       io,
       messages,
+      lang,
       env,
       defaultDbPath: leading.db,
+      homeDir: options?.homeDir,
     });
   }
 

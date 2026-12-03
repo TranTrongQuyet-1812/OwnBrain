@@ -98,17 +98,31 @@ export const en = {
   backupPlaintextWarning:
     "SECURITY NOTICE: Backup files contain plaintext memories. Store them securely (0600 permissions, encrypted off-site storage) and never commit them to git.",
   initClientUsage: [
-    "Usage: ownbrain init-client --client <antigravity|claude-code|cursor|all> [--mode <stdio|http>] [--url <url>] [--dir <dir>] [--db <path>] [--lang <en|vi>]",
+    "Usage: ownbrain init-client --client <antigravity|claude-code|cursor|all> [--mode <stdio|http>] [--url <url>] [--dir <dir>] [--db <path>] [--install-rules] [--global] [--lang <en|vi>]",
     "",
     "Generates MCP client configuration without ever overwriting existing user files.",
+    "Pass --install-rules to also install OwnBrain rule block & SKILL.md (add --global for user-level install).",
   ].join("\n"),
   invalidClientTarget:
     "Invalid --client value: {client}. Must be one of: antigravity, claude-code, cursor, all.",
   invalidTransportMode:
     "Invalid --mode value: {mode}. Must be one of: stdio, http.",
+  globalRequiresInstallRules:
+    "The --global option requires --install-rules.",
   initClientCreated: "Created {client} config: {path}",
   initClientSkippedExisting:
     "Preserved existing {client} config ({path}). Wrote merge snippet to: {examplePath}",
+  initClientRuleCreated: "Created {client} rule file: {path}",
+  initClientRuleUpdated:
+    "Updated OwnBrain block in {client} rule file: {path} (backup: {backupPath})",
+  initClientRuleCorrupted:
+    "Aborted: corrupted OwnBrain marker block in {path} ({reason}). Fix <!-- ownbrain:start --> / <!-- ownbrain:end --> manually before retrying.",
+  initClientSkillCreated: "Installed {client} skill: {path}",
+  initClientSkillUpToDate: "{client} skill is already up to date: {path}",
+  initClientSkillConflict:
+    "Preserved existing {client} skill ({path}) because its content differs. Review or update it manually.",
+  initClientCursorGlobalNote:
+    "Note for Cursor global rules: Cursor manages User Rules in Settings -> Rules (Customize > Rules). A ready-to-paste copy was saved at: {path}",
   initClientHttpHint:
     "Next step: replace <YOUR_OWNBRAIN_TOKEN> with a token from `ownbrain token create`. WARNING: once a real token is placed in `.mcp.json` (or any client config), do NOT commit that file to git.",
   migrateTencentUsage: [

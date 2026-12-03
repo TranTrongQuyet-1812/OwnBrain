@@ -29,6 +29,7 @@ import {
   updateMemoryTool,
   type ToolExecutionContext,
 } from "../core/index.js";
+import { OWNBRAIN_MCP_INSTRUCTIONS } from "../ai-guides/templates.js";
 import { logUnexpectedError, type UnexpectedErrorSink } from "./error-log.js";
 
 export const OWNBRAIN_SERVER_NAME = "ownbrain";
@@ -129,7 +130,10 @@ export function createOwnBrainMcpServer(
   const onUnexpectedError = options?.onUnexpectedError;
   const server = new McpServer(
     { name: OWNBRAIN_SERVER_NAME, version: OWNBRAIN_SERVER_VERSION },
-    { maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS },
+    {
+      maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS,
+      instructions: OWNBRAIN_MCP_INSTRUCTIONS,
+    },
   );
 
   server.registerTool(
