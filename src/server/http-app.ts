@@ -85,17 +85,23 @@ function unauthorizedResponse(): Response {
   });
 }
 
-function withCorsHeaders(response: Response, allowedOrigin: string | null): Response {
-  if (!allowedOrigin) {
-    return response;
-  }
+function withResponseHeaders(
+  response: Response,
+  allowedOrigin: string | null,
+): Response {
   const headers = new Headers(response.headers);
-  headers.set("Access-Control-Allow-Origin", allowedOrigin);
-  const existingVary = headers.get("Vary");
-  if (!existingVary) {
-    headers.set("Vary", "Origin");
-  } else if (!existingVary.toLowerCase().includes("origin")) {
-    headers.set("Vary", `${existingVary}, Origin`);
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("Cache-Control", "no-store");
+  headers.set("X-Frame-Options", "DENY");
+
+  if (allowedOrigin) {
+    headers.set("Access-Control-Allow-Origin", allowedOrigin);
+    const existingVary = headers.get("Vary");
+    if (!existingVary) {
+      headers.set("Vary", "Origin");
+    } else if (!existingVary.toLowerCase().includes("origin")) {
+      headers.set("Vary", `${existingVary}, Origin`);
+    }
   }
   return new Response(response.body, {
     status: response.status,
@@ -173,11 +179,24 @@ export function createHttpApp(options: HttpAppOptions): Hono {
   // Global error handler: never expose stack traces or sensitive values; log only name + code.
   app.onError((err) => {
     logUnexpectedError(err, onUnexpectedError);
-    return new Response(JSON.stringify({ error: "Internal server error" }), {
-      status: 500,
-      headers: { "Content-Type": "application/json" },
-    });
+    return withResponseHeaders(
+      new Response(JSON.stringify({ error: "Internal server error" }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      }),
+      null,
+    );
   });
+
+  app.notFound(() =>
+    withResponseHeaders(
+      new Response(JSON.stringify({ error: "Not found" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      }),
+      null,
+    ),
+  );
 
   app.all("/mcp", async (c) => {
     // 1. Origin policy: absent Origin is allowed; present Origin must be explicitly whitelisted.
@@ -186,10 +205,13 @@ export function createHttpApp(options: HttpAppOptions): Hono {
     if (rawOrigin !== undefined) {
       const normalized = normalizeOrigin(rawOrigin);
       if (!normalized || !allowedOriginSet.has(normalized)) {
-        return new Response(JSON.stringify({ error: "Origin not allowed" }), {
-          status: 403,
-          headers: { "Content-Type": "application/json" },
-        });
+        return withResponseHeaders(
+          new Response(JSON.stringify({ error: "Origin not allowed" }), {
+            status: 403,
+            headers: { "Content-Type": "application/json" },
+          }),
+          null,
+        );
       }
       matchedOrigin = normalized;
     }
@@ -200,7 +222,10 @@ export function createHttpApp(options: HttpAppOptions): Hono {
         "Access-Control-Allow-Headers":
           "Authorization, Content-Type, Accept, MCP-Protocol-Version",
       });
-      return withCorsHeaders(new Response(null, { status: 204, headers }), matchedOrigin);
+      return withResponseHeaders(
+        new Response(null, { status: 204, headers }),
+        matchedOrigin,
+      );
     }
 
     if (c.req.method !== "POST") {
@@ -211,7 +236,7 @@ export function createHttpApp(options: HttpAppOptions): Hono {
           Allow: "POST, OPTIONS",
         },
       });
-      return withCorsHeaders(res, matchedOrigin);
+      return withResponseHeaders(res, matchedOrigin);
     }
 
     // 2. Authenticate Bearer token on EVERY request first (never cache AuthContext across requests).
@@ -234,10 +259,10 @@ export function createHttpApp(options: HttpAppOptions): Hono {
             },
           },
         );
-        return withCorsHeaders(res, matchedOrigin);
+        return withResponseHeaders(res, matchedOrigin);
       }
       await rateLimiter.recordFailure(clientKey, nowMs);
-      return withCorsHeaders(unauthorizedResponse(), matchedOrigin);
+      return withResponseHeaders(unauthorizedResponse(), matchedOrigin);
     };
 
     if (hasTokenInUrl(c.req.url)) {
@@ -268,7 +293,7 @@ export function createHttpApp(options: HttpAppOptions): Hono {
         status: 413,
         headers: { "Content-Type": "application/json" },
       });
-      return withCorsHeaders(res, matchedOrigin);
+      return withResponseHeaders(res, matchedOrigin);
     }
 
     let parsedBody: unknown;
@@ -286,7 +311,7 @@ export function createHttpApp(options: HttpAppOptions): Hono {
           headers: { "Content-Type": "application/json" },
         },
       );
-      return withCorsHeaders(res, matchedOrigin);
+      return withResponseHeaders(res, matchedOrigin);
     }
 
     // 5. Stateless per-request MCP server & transport (never caches AuthContext across requests).
@@ -305,7 +330,7 @@ export function createHttpApp(options: HttpAppOptions): Hono {
       const mcpResponse = await transport.handleRequest(c.req.raw, {
         parsedBody,
       });
-      return withCorsHeaders(mcpResponse, matchedOrigin);
+      return withResponseHeaders(mcpResponse, matchedOrigin);
     } finally {
       await mcpServer.close().catch(() => {});
     }

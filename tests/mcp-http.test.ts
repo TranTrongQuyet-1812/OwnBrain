@@ -164,6 +164,9 @@ describe("MCP Streamable HTTP app (auth, scope, origin, rate-limit, size limit, 
       });
       expect(res.status, testCase.label).toBe(401);
       expect(res.headers.get("www-authenticate"), testCase.label).toBe("Bearer");
+      expect(res.headers.get("x-content-type-options"), testCase.label).toBe("nosniff");
+      expect(res.headers.get("cache-control"), testCase.label).toBe("no-store");
+      expect(res.headers.get("x-frame-options"), testCase.label).toBe("DENY");
       const text = await res.text();
       expect(JSON.parse(text), testCase.label).toEqual({
         error: "Unauthorized",
@@ -201,6 +204,9 @@ describe("MCP Streamable HTTP app (auth, scope, origin, rate-limit, size limit, 
     });
     expect(noOrigin.status).toBe(200);
     expect(noOrigin.headers.get("access-control-allow-origin")).toBeNull();
+    expect(noOrigin.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(noOrigin.headers.get("cache-control")).toBe("no-store");
+    expect(noOrigin.headers.get("x-frame-options")).toBe("DENY");
 
     // Disallowed Origin -> 403
     const evilOrigin = await app.request("http://localhost/mcp", {
