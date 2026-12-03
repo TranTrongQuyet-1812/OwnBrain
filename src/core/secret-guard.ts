@@ -1,4 +1,5 @@
 export type SecretRuleId =
+  | "ownbrain_token"
   | "openai_style_key"
   | "github_classic_token"
   | "github_fine_grained_pat"
@@ -46,6 +47,7 @@ const INVISIBLE_CHAR_PATTERN = /[\u200B-\u200D\u2060\uFEFF\u00AD]/g;
 
 interface DirectSecretRule {
   id:
+    | "ownbrain_token"
     | "private_key_block"
     | "github_fine_grained_pat"
     | "github_classic_token"
@@ -58,6 +60,11 @@ interface DirectSecretRule {
 }
 
 const DIRECT_SECRET_RULES: readonly DirectSecretRule[] = [
+  {
+    id: "ownbrain_token",
+    pattern: /(?<![A-Za-z0-9_-])ob_[A-Za-z0-9_-]{32,}(?![A-Za-z0-9_-])/,
+    reason: "Blocked: content appears to contain an OwnBrain device token",
+  },
   {
     id: "private_key_block",
     pattern: /-----BEGIN (?:[A-Z0-9-]{1,20} ){0,3}PRIVATE KEY(?: BLOCK)?-----/i,

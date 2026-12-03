@@ -31,6 +31,10 @@ const FAKE_STRIPE_KEY = ["sk", "live", "FakeStripeKey0123456789ab"].join("_");
 const FAKE_SLACK_TOKEN = ["xoxb", "000000000000", "FakeSlackToken9988"].join(
   "-",
 );
+const FAKE_OWNBRAIN_TOKEN = [
+  "ob",
+  "FakeOwnBrainToken0123456789abcdef0123456789",
+].join("_");
 const FAKE_BEARER_TOKEN = [
   "Bearer",
   ["Zq7", "FakeBearerToken", "0123456789abcdef"].join(""),
@@ -106,6 +110,12 @@ describe("Secret Guard", () => {
         content: `Bot token ${FAKE_SLACK_TOKEN}`,
         secretSnippet: FAKE_SLACK_TOKEN,
         expectedRule: "slack_token",
+      },
+      {
+        label: "OwnBrain ob_ device token",
+        content: `Device header ${FAKE_OWNBRAIN_TOKEN}`,
+        secretSnippet: FAKE_OWNBRAIN_TOKEN,
+        expectedRule: "ownbrain_token",
       },
       {
         label: "Authorization Bearer random token",
@@ -380,6 +390,7 @@ describe("Secret Guard", () => {
       "Always hash user passwords with Argon2 before storing them.",
       "Always hash password with Argon2 before storing.",
       "Secret Guard blocks prefixes like sk-..., ghp_..., github_pat_..., and AIza....",
+      "OwnBrain tokens use ob_ prefix, and PHP has ob_get_contents().",
       "JWT tokens have three dot-separated segments: header.payload.signature.",
       "Keep SSH private keys inside ~/.ssh and never commit them to git.",
       "Use task-management-platform-v2-architecture as the project slug.",
