@@ -1,6 +1,8 @@
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -188,15 +190,38 @@ describe("P2-03 WAL-safe SQLite backup, rotation, and restore", () => {
       expect(badCode).toBe(1);
       expect(badStderr).toContain("--keep");
 
-      // Shell helper and restore documentation must exist and include plaintext warning + restore steps
+      // Shell helper, .gitattributes LF rule, and restore documentation must exist
       const scriptPath = join(process.cwd(), "scripts", "backup.sh");
       const docPath = join(process.cwd(), "deploy", "BACKUP_AND_RESTORE.md");
+      const gitattributesPath = join(process.cwd(), ".gitattributes");
       expect(existsSync(scriptPath)).toBe(true);
       expect(existsSync(docPath)).toBe(true);
+      expect(existsSync(gitattributesPath)).toBe(true);
+      expect(readFileSync(gitattributesPath, "utf8")).toContain("*.sh text eol=lf");
+      expect(readFileSync(scriptPath, "utf8")).not.toContain("\r\n");
+
       const doc = readFileSync(docPath, "utf8");
       expect(doc).toMatch(/dạng thô|plaintext/i);
       expect(doc).toMatch(/khôi phục|restore/i);
       expect(doc).toMatch(/-wal|-shm/i);
+
+      // Existing 0755 output directory MUST keep its 0755 mode (never chmod'd to 0700),
+      // while the backup file itself is atomically created as 0600
+      const existingPublicDir = join(tempDir, "existing-0755");
+      mkdirSync(existingPublicDir, { mode: 0o755 });
+      if (process.platform !== "win32") {
+        chmodSync(existingPublicDir, 0o755);
+      }
+      const resInExisting = await createBackup({
+        dbPath,
+        outDir: existingPublicDir,
+        keep: 2,
+      });
+      expect(existsSync(resInExisting.backupPath)).toBe(true);
+      if (process.platform !== "win32") {
+        expect(statSync(existingPublicDir).mode & 0o777).toBe(0o755);
+        expect(statSync(resInExisting.backupPath).mode & 0o777).toBe(0o600);
+      }
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

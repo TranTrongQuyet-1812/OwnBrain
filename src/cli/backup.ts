@@ -2,7 +2,10 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
+  renameSync,
+  rmSync,
   unlinkSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -76,23 +79,39 @@ export async function createBackup(
     throw new Error(`Database file not found: ${options.dbPath}`);
   }
 
+  const dirExisted = existsSync(options.outDir);
   mkdirSync(options.outDir, { recursive: true, mode: 0o700 });
-  if (process.platform !== "win32") {
+  if (!dirExisted && process.platform !== "win32") {
+    // Only restrict permissions on directories created by this command;
+    // never chmod pre-existing directories (e.g. 0755 folders or /tmp).
     chmodSync(options.outDir, 0o700);
   }
 
   const backupPath = chooseBackupPath(options.outDir, options.now ?? new Date());
-  const db = new DatabaseSync(options.dbPath);
+  // Stage the snapshot inside a private 0700 temp directory on the same filesystem,
+  // tighten it to 0600, and atomically rename into place so no other local user can
+  // read the backup file at any point — even when `outDir` is `/tmp` or `0755`.
+  const stageDir = mkdtempSync(join(options.outDir, ".ownbrain-bak-"));
+  const stagedPath = join(stageDir, "snapshot.db");
   try {
-    db.exec("PRAGMA busy_timeout = 5000;");
-    // VACUUM INTO creates a consistent standalone snapshot safely even while WAL writers are active.
-    db.prepare("VACUUM INTO ?").run(backupPath);
-  } finally {
-    db.close();
-  }
+    if (process.platform !== "win32") {
+      chmodSync(stageDir, 0o700);
+    }
+    const db = new DatabaseSync(options.dbPath);
+    try {
+      db.exec("PRAGMA busy_timeout = 5000;");
+      // VACUUM INTO creates a consistent standalone snapshot safely even while WAL writers are active.
+      db.prepare("VACUUM INTO ?").run(stagedPath);
+    } finally {
+      db.close();
+    }
 
-  if (process.platform !== "win32") {
-    chmodSync(backupPath, 0o600);
+    if (process.platform !== "win32") {
+      chmodSync(stagedPath, 0o600);
+    }
+    renameSync(stagedPath, backupPath);
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
   }
 
   // Rotate oldest OwnBrain backup files only; never delete unrelated files.
