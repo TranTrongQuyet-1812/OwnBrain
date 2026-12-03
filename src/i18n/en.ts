@@ -7,6 +7,7 @@ export const en = {
     "  stdio          Start MCP server over stdio (local admin mode)",
     "  backup         Create a WAL-safe SQLite backup and rotate old snapshots",
     "  init-client    Generate MCP config for Antigravity, Claude Code, or Cursor",
+    "  migrate-tencent Migrate legacy Tencent Memory vectors.db into OwnBrain",
     "  token create   Create a new device token",
     "  token list     List device tokens (never displays token values or hashes)",
     "  token revoke   Revoke a device token by ID",
@@ -107,6 +108,26 @@ export const en = {
     "Preserved existing {client} config ({path}). Wrote merge snippet to: {examplePath}",
   initClientHttpHint:
     "Next step: replace <YOUR_OWNBRAIN_TOKEN> with a token from `ownbrain token create`. WARNING: once a real token is placed in `.mcp.json` (or any client config), do NOT commit that file to git.",
+  migrateTencentUsage: [
+    "Usage: ownbrain migrate-tencent <vectors.db-path> [--dry-run] [--db <target-db>] [--lang <en|vi>]",
+    "",
+    "Reads legacy Tencent Memory `l1_records` strictly read-only, maps fields, deduplicates, checks Secret Guard, and imports into OwnBrain SQLite.",
+  ].join("\n"),
+  migrateTencentMissingSource:
+    "Missing source database path. Usage: ownbrain migrate-tencent <vectors.db-path> [--dry-run]",
+  migrateTencentSourceNotFound: "Source database file not found: {path}",
+  migrateTencentInvalidSource: "Invalid Tencent Memory database: {detail}",
+  migrateTencentDryRunHeader: "Tencent Memory migration (DRY RUN — no data written):",
+  migrateTencentCompleteHeader: "Tencent Memory migration complete:",
+  migrateTencentPaths: "Source: {source}\nTarget: {target}",
+  migrateTencentSummaryDryRun:
+    "Summary: Total source: {total} = Would import: {imported} + Duplicates: {duplicates} + Blocked: {blocked}",
+  migrateTencentSummaryApplied:
+    "Summary: Total source: {total} = Imported: {imported} + Duplicates: {duplicates} + Blocked: {blocked}",
+  migrateTencentScenesHeader: "Scenes (preserved from legacy database):",
+  migrateTencentMappedTypes: "Mapped legacy types: {mappings}",
+  migrateTencentBlockedHeader:
+    "Blocked record IDs (never imported; content omitted for safety):",
 } as const;
 
 export type MessageKey = keyof typeof en;

@@ -220,7 +220,8 @@ export async function runInitClientCommand(
 
   const targetDir = resolve(values.dir?.trim() || process.cwd());
   const url = values.url?.trim() || DEFAULT_HTTP_URL;
-  const dbPath = values.db?.trim() || deps.defaultDbPath?.trim();
+  const rawDbPath = values.db?.trim() || deps.defaultDbPath?.trim();
+  const dbPath = rawDbPath ? resolve(rawDbPath) : undefined;
   const nodeExecPath = deps.nodeExecPath ?? process.execPath;
   const cliEntryPath = deps.cliEntryPath ?? resolveCliEntryPath();
 

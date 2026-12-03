@@ -163,6 +163,17 @@ export async function runCli(
     });
   }
 
+  if (command === "migrate-tencent") {
+    const { runMigrateTencentCommand } = await import("./migrate-tencent.js");
+    return runMigrateTencentCommand(leading.rest.slice(1), {
+      io,
+      messages,
+      env,
+      now,
+      defaultDbPath: leading.db,
+    });
+  }
+
   if (command === "stdio") {
     const { runStdioCommand } = await import("./stdio.js");
     return runStdioCommand(leading.rest.slice(1), {

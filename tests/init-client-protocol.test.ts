@@ -7,7 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -409,7 +409,36 @@ describe("P2-04 Protocol, maintenance Skill, client/device auto-fill, and init-c
       ).toBe(true);
       expect(skipOut).toContain(".ownbrain.example");
 
-      // 4. Invalid --client rejected cleanly
+      // 4. Relative --db path MUST be resolved to an absolute path so clients
+      //    launched from any working directory still open the exact same DB file.
+      const relDbDir = join(tempDir, "rel-db");
+      mkdirSync(relDbDir, { recursive: true });
+      const codeRelDb = await runCli(
+        [
+          "init-client",
+          "--client",
+          "claude-code",
+          "--db",
+          "./relative/x.db",
+          "--dir",
+          relDbDir,
+        ],
+        {
+          io: { stdout: () => {}, stderr: () => {} },
+          env: { OWNBRAIN_LANG: "en" },
+        },
+      );
+      expect(codeRelDb).toBe(0);
+      const relDbCfg = JSON.parse(
+        readFileSync(join(relDbDir, ".mcp.json"), "utf8"),
+      ) as { mcpServers: { ownbrain: { args: string[] } } };
+      const dbFlagIdx = relDbCfg.mcpServers.ownbrain.args.indexOf("--db");
+      expect(dbFlagIdx).toBeGreaterThan(-1);
+      const writtenDbPath = relDbCfg.mcpServers.ownbrain.args[dbFlagIdx + 1]!;
+      expect(isAbsolute(writtenDbPath)).toBe(true);
+      expect(writtenDbPath).toBe(resolve("./relative/x.db"));
+
+      // 5. Invalid --client rejected cleanly
       let badErr = "";
       const badCode = await runCli(
         ["init-client", "--client", "unknown-ide", "--dir", freshDir],
