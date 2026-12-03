@@ -204,6 +204,12 @@ describe("P2-03 WAL-safe SQLite backup, rotation, and restore", () => {
       expect(doc).toMatch(/dạng thô|plaintext/i);
       expect(doc).toMatch(/khôi phục|restore/i);
       expect(doc).toMatch(/-wal|-shm/i);
+      // Must document off-site copy via docker compose cp (and mkdir -p /data/backups),
+      // uid 1000 ownership warning, and re-revoking tokens after restore
+      expect(doc).toMatch(/docker compose cp/i);
+      expect(doc).toMatch(/mkdir -p \/data\/backups/i);
+      expect(doc).toMatch(/uid\s*1000|1000:1000/i);
+      expect(doc).toMatch(/token revoke|thu hồi lại/i);
 
       // Existing 0755 output directory MUST keep its 0755 mode (never chmod'd to 0700),
       // while the backup file itself is atomically created as 0600
