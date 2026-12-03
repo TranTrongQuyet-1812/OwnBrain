@@ -162,27 +162,32 @@ function buildOwnBrainServerEntry(
   mode: TransportMode,
   options: {
     url: string;
+    cfAccess: boolean;
     dbPath?: string;
     nodeExecPath: string;
     cliEntryPath: string;
   },
 ): Record<string, unknown> {
   if (mode === "http") {
+    const headers: Record<string, string> = {
+      Authorization: "Bearer <YOUR_OWNBRAIN_TOKEN>",
+    };
+    if (options.cfAccess) {
+      headers["CF-Access-Client-Id"] = "<YOUR_CF_ACCESS_CLIENT_ID>";
+      headers["CF-Access-Client-Secret"] = "<YOUR_CF_ACCESS_CLIENT_SECRET>";
+    }
+
     if (client === "antigravity") {
       // Antigravity MCP schema uses `serverUrl` for remote Streamable HTTP servers.
       return {
         serverUrl: options.url,
-        headers: {
-          Authorization: "Bearer <YOUR_OWNBRAIN_TOKEN>",
-        },
+        headers,
       };
     }
     return {
       type: "http",
       url: options.url,
-      headers: {
-        Authorization: "Bearer <YOUR_OWNBRAIN_TOKEN>",
-      },
+      headers,
     };
   }
 
@@ -201,6 +206,7 @@ function buildConfigJson(
   mode: TransportMode,
   options: {
     url: string;
+    cfAccess: boolean;
     dbPath?: string;
     nodeExecPath: string;
     cliEntryPath: string;
@@ -407,6 +413,7 @@ export async function runInitClientCommand(
     client?: string;
     mode?: string;
     url?: string;
+    "cf-access"?: boolean;
     dir?: string;
     db?: string;
     lang?: string;
@@ -423,6 +430,7 @@ export async function runInitClientCommand(
         client: { type: "string" },
         mode: { type: "string" },
         url: { type: "string" },
+        "cf-access": { type: "boolean" },
         dir: { type: "string" },
         db: { type: "string" },
         lang: { type: "string" },
@@ -499,6 +507,12 @@ export async function runInitClientCommand(
   }
   const mode: TransportMode = rawMode;
 
+  const cfAccess = Boolean(values["cf-access"]);
+  if (cfAccess && mode !== "http") {
+    deps.io.stderr(`${deps.messages.cfAccessRequiresHttpMode}\n`);
+    return 1;
+  }
+
   const targetDir = resolve(values.dir?.trim() || process.cwd());
   const url = values.url?.trim() || DEFAULT_HTTP_URL;
   const rawDbPath = values.db?.trim() || deps.defaultDbPath?.trim();
@@ -527,6 +541,7 @@ export async function runInitClientCommand(
   for (const client of clients) {
     const renderedConfig = buildConfigJson(client, mode, {
       url,
+      cfAccess,
       dbPath,
       nodeExecPath,
       cliEntryPath,
@@ -558,6 +573,9 @@ export async function runInitClientCommand(
 
   if (mode === "http") {
     deps.io.stdout(`${deps.messages.initClientHttpHint}\n`);
+    if (cfAccess) {
+      deps.io.stdout(`${deps.messages.initClientCfAccessHint}\n`);
+    }
   }
 
   return 0;

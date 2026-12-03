@@ -457,6 +457,87 @@ describe("P2-04 Protocol, maintenance Skill, client/device auto-fill, and init-c
       );
       expect(badCode).toBe(1);
       expect(badErr).toContain("unknown-ide");
+
+      // 6. --cf-access with --mode http generates all 3 Cloudflare Zero Trust Service Token headers
+      const cfDir = join(tempDir, "cf-access");
+      mkdirSync(cfDir, { recursive: true });
+      let cfOut = "";
+      let cfErr = "";
+      const codeCf = await runCli(
+        [
+          "init-client",
+          "--client",
+          "all",
+          "--mode",
+          "http",
+          "--url",
+          "https://brain.example.com/mcp",
+          "--cf-access",
+          "--dir",
+          cfDir,
+        ],
+        {
+          io: {
+            stdout: (c) => {
+              cfOut += c;
+            },
+            stderr: (c) => {
+              cfErr += c;
+            },
+          },
+          env: { OWNBRAIN_LANG: "en" },
+        },
+      );
+      expect(codeCf).toBe(0);
+      expect(cfErr).toBe("");
+      expect(cfOut).toContain("CF-Access-Client-Id");
+
+      const cfClaudeRaw = readFileSync(join(cfDir, ".mcp.json"), "utf8");
+      const cfClaude = JSON.parse(cfClaudeRaw) as {
+        mcpServers: { ownbrain: { headers: Record<string, string> } };
+      };
+      expect(cfClaude.mcpServers.ownbrain.headers).toEqual({
+        Authorization: "Bearer <YOUR_OWNBRAIN_TOKEN>",
+        "CF-Access-Client-Id": "<YOUR_CF_ACCESS_CLIENT_ID>",
+        "CF-Access-Client-Secret": "<YOUR_CF_ACCESS_CLIENT_SECRET>",
+      });
+      expect(checkSecret(cfClaudeRaw).allowed).toBe(true);
+
+      const cfAgyRaw = readFileSync(
+        join(cfDir, ".agents", "mcp_config.json"),
+        "utf8",
+      );
+      const cfAgy = JSON.parse(cfAgyRaw) as {
+        mcpServers: {
+          ownbrain: { serverUrl: string; headers: Record<string, string> };
+        };
+      };
+      expect(cfAgy.mcpServers.ownbrain.serverUrl).toBe(
+        "https://brain.example.com/mcp",
+      );
+      expect(cfAgy.mcpServers.ownbrain.headers).toEqual({
+        Authorization: "Bearer <YOUR_OWNBRAIN_TOKEN>",
+        "CF-Access-Client-Id": "<YOUR_CF_ACCESS_CLIENT_ID>",
+        "CF-Access-Client-Secret": "<YOUR_CF_ACCESS_CLIENT_SECRET>",
+      });
+
+      // 7. --cf-access without --mode http MUST fail cleanly
+      let cfStdioErr = "";
+      const codeCfStdio = await runCli(
+        ["init-client", "--client", "claude-code", "--cf-access", "--dir", cfDir],
+        {
+          io: {
+            stdout: () => {},
+            stderr: (c) => {
+              cfStdioErr += c;
+            },
+          },
+          env: { OWNBRAIN_LANG: "vi" },
+        },
+      );
+      expect(codeCfStdio).toBe(1);
+      expect(cfStdioErr).toContain("--cf-access");
+      expect(cfStdioErr).toContain("http");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

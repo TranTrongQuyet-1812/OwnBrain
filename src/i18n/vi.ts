@@ -101,15 +101,18 @@ export const vi: Messages = {
   backupPlaintextWarning:
     "LƯU Ý BẢO MẬT: File sao lưu chứa ký ức dạng thô (chưa mã hóa). Hãy cất kỹ (quyền 0600, mã hóa nếu lưu ngoài máy) và tuyệt đối không đưa lên git.",
   initClientUsage: [
-    "Cách dùng: ownbrain init-client --client <antigravity|claude-code|cursor|all> [--mode <stdio|http>] [--url <url>] [--dir <thư mục>] [--db <đường dẫn>] [--install-rules] [--global] [--lang <en|vi>]",
+    "Cách dùng: ownbrain init-client --client <antigravity|claude-code|cursor|all> [--mode <stdio|http>] [--url <url>] [--cf-access] [--dir <thư mục>] [--db <đường dẫn>] [--install-rules] [--global] [--lang <en|vi>]",
     "",
     "Sinh file cấu hình MCP cho client AI mà không bao giờ ghi đè file có sẵn của người dùng.",
+    "Thêm --cf-access cùng --mode http để sinh sẵn 3 header cho Cloudflare Zero Trust Service Token.",
     "Thêm --install-rules để cài thêm khối rule OwnBrain và SKILL.md (thêm --global để cài cấp người dùng).",
   ].join("\n"),
   invalidClientTarget:
     "Giá trị --client không hợp lệ: {client}. Chỉ nhận: antigravity, claude-code, cursor, all.",
   invalidTransportMode:
     "Giá trị --mode không hợp lệ: {mode}. Chỉ nhận: stdio, http.",
+  cfAccessRequiresHttpMode:
+    "Tùy chọn --cf-access chỉ dùng cùng --mode http.",
   globalRequiresInstallRules:
     "Tùy chọn --global phải đi kèm --install-rules.",
   initClientCreated: "Đã tạo cấu hình {client}: {path}",
@@ -131,6 +134,8 @@ export const vi: Messages = {
     "Lưu ý cho Cursor cấp người dùng: Cursor quản lý User Rules trong Cursor Settings -> Rules (Customize > Rules). Bản sẵn để dán đã được ghi tại: {path}",
   initClientHttpHint:
     "Bước tiếp theo: thay <YOUR_OWNBRAIN_TOKEN> bằng token tạo từ `ownbrain token create`. CẢNH BÁO: khi đã điền token thật vào `.mcp.json` (hoặc file cấu hình client), tuyệt đối không commit file đó lên git.",
+  initClientCfAccessHint:
+    "Cloudflare Zero Trust: thay thêm <YOUR_CF_ACCESS_CLIENT_ID> và <YOUR_CF_ACCESS_CLIENT_SECRET> (CF-Access-Client-Id / CF-Access-Client-Secret) bằng Service Token tạo trong Cloudflare Zero Trust -> Access -> Service Auth.",
   migrateTencentUsage: [
     "Cách dùng: ownbrain migrate-tencent <đường-dẫn-vectors.db> [--dry-run] [--scene-map <file.json>] [--db <db-đích>] [--lang <en|vi>]",
     "",

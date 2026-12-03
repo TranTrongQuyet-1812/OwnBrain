@@ -98,15 +98,18 @@ export const en = {
   backupPlaintextWarning:
     "SECURITY NOTICE: Backup files contain plaintext memories. Store them securely (0600 permissions, encrypted off-site storage) and never commit them to git.",
   initClientUsage: [
-    "Usage: ownbrain init-client --client <antigravity|claude-code|cursor|all> [--mode <stdio|http>] [--url <url>] [--dir <dir>] [--db <path>] [--install-rules] [--global] [--lang <en|vi>]",
+    "Usage: ownbrain init-client --client <antigravity|claude-code|cursor|all> [--mode <stdio|http>] [--url <url>] [--cf-access] [--dir <dir>] [--db <path>] [--install-rules] [--global] [--lang <en|vi>]",
     "",
     "Generates MCP client configuration without ever overwriting existing user files.",
+    "Pass --cf-access with --mode http to include Cloudflare Zero Trust Service Token headers.",
     "Pass --install-rules to also install OwnBrain rule block & SKILL.md (add --global for user-level install).",
   ].join("\n"),
   invalidClientTarget:
     "Invalid --client value: {client}. Must be one of: antigravity, claude-code, cursor, all.",
   invalidTransportMode:
     "Invalid --mode value: {mode}. Must be one of: stdio, http.",
+  cfAccessRequiresHttpMode:
+    "The --cf-access option requires --mode http.",
   globalRequiresInstallRules:
     "The --global option requires --install-rules.",
   initClientCreated: "Created {client} config: {path}",
@@ -128,6 +131,8 @@ export const en = {
     "Note for Cursor global rules: Cursor manages User Rules in Settings -> Rules (Customize > Rules). A ready-to-paste copy was saved at: {path}",
   initClientHttpHint:
     "Next step: replace <YOUR_OWNBRAIN_TOKEN> with a token from `ownbrain token create`. WARNING: once a real token is placed in `.mcp.json` (or any client config), do NOT commit that file to git.",
+  initClientCfAccessHint:
+    "Cloudflare Zero Trust: also replace <YOUR_CF_ACCESS_CLIENT_ID> and <YOUR_CF_ACCESS_CLIENT_SECRET> (CF-Access-Client-Id / CF-Access-Client-Secret) with a Service Token from Cloudflare Zero Trust -> Access -> Service Auth.",
   migrateTencentUsage: [
     "Usage: ownbrain migrate-tencent <vectors.db-path> [--dry-run] [--scene-map <file.json>] [--db <target-db>] [--lang <en|vi>]",
     "",
