@@ -41,7 +41,7 @@ export const en = {
     "Built-in SQLite FTS5 support is unavailable in this Node.js runtime ({version}). OwnBrain requires Node.js 22.16.0+ (22.x) or 24.0.0+.",
   tokenUsage: [
     "Usage:",
-    "  ownbrain token create --name <name> --scenes <s1,s2> --permissions <read|read_write|admin> [--expires <4h|7d|ISO>] [--db <path>]",
+    "  ownbrain token create --name <name> --scenes <s1,s2> --permissions <read|read_write|admin> [--expires <4h|7d|ISO>] [--sql] [--db <path>]",
     "  ownbrain token list [--db <path>]",
     "  ownbrain token revoke <id> [--db <path>]",
   ].join("\n"),

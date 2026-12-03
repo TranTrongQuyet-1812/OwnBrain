@@ -1,0 +1,282 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { SCHEMA_STATEMENTS } from "../src/adapters/sql-schema.js";
+import { runCli } from "../src/cli/index.js";
+import { checkSecret, hashToken } from "../src/core/index.js";
+import {
+  CloudflareAuthRateLimiter,
+  createWorkerHandler,
+  type CloudflareRateLimitBinding,
+  type WorkerEnv,
+} from "../src/worker.js";
+import { SQLiteAdapter } from "../src/adapters/sqlite.js";
+import { createDeviceToken } from "../src/core/index.js";
+import type { D1DatabaseLike, D1PreparedStatementLike } from "../src/adapters/d1.js";
+
+/**
+ * Minimal in-memory fake of Cloudflare's `RateLimit` binding (`limit({ key })`)
+ * matching Workers `[[ratelimits]]` semantics (10 failures per 60s).
+ */
+function createMockCloudflareRateLimiter(limit: number): {
+  binding: CloudflareRateLimitBinding;
+  calls: string[];
+} {
+  const counts = new Map<string, number>();
+  const calls: string[] = [];
+  return {
+    calls,
+    binding: {
+      async limit({ key }) {
+        calls.push(key);
+        const next = (counts.get(key) ?? 0) + 1;
+        counts.set(key, next);
+        return { success: next <= limit };
+      },
+    },
+  };
+}
+
+/**
+ * Lightweight SQLite-backed shim implementing `D1DatabaseLike` for fast unit tests
+ * of `createWorkerHandler` (real `wrangler dev --local` + `workerd` D1 are tested separately).
+ */
+async function createInMemoryD1Shim(): Promise<{
+  db: D1DatabaseLike;
+  close: () => Promise<void>;
+}> {
+  const { DatabaseSync } = await import("node:sqlite");
+  const sqlite = new DatabaseSync(":memory:");
+
+  const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatementLike => ({
+    bind(...values: unknown[]) {
+      return makeStmt(sql, values);
+    },
+    async first<T>() {
+      const row = sqlite.prepare(sql).get(...(bound as never[])) as T | undefined;
+      return row ?? null;
+    },
+    async all<T>() {
+      const rows = sqlite.prepare(sql).all(...(bound as never[])) as T[];
+      return { results: rows, success: true };
+    },
+    async run() {
+      const info = sqlite.prepare(sql).run(...(bound as never[]));
+      return {
+        results: [],
+        success: true,
+        meta: { changes: Number(info.changes) },
+      };
+    },
+  });
+
+  return {
+    db: {
+      prepare(query: string) {
+        return makeStmt(query);
+      },
+      async batch(statements) {
+        const out = [];
+        for (const s of statements) {
+          out.push(await s.all());
+        }
+        return out as never;
+      },
+    },
+    async close() {
+      sqlite.close();
+    },
+  };
+}
+
+describe("P3-02 Cloudflare Workers entry, wrangler.toml, rate limiting, and safe D1 bootstrap", () => {
+  it("ships clean wrangler.toml (no secrets/personal IDs, OWNBRAIN_PUBLIC=true, ratelimits), matching migration SQL, and deployment guide with 2FA & Vietnamese public warnings", () => {
+    const wranglerPath = join(process.cwd(), "wrangler.toml");
+    const migrationPath = join(process.cwd(), "migrations", "0001_initial.sql");
+    const guidePath = join(process.cwd(), "deploy", "CLOUDFLARE_WORKERS.md");
+
+    expect(existsSync(wranglerPath)).toBe(true);
+    expect(existsSync(migrationPath)).toBe(true);
+    expect(existsSync(guidePath)).toBe(true);
+
+    const wrangler = readFileSync(wranglerPath, "utf8");
+    expect(wrangler).toContain('main = "src/worker.ts"');
+    expect(wrangler).toContain("[[d1_databases]]");
+    expect(wrangler).toContain('binding = "DB"');
+    expect(wrangler).toContain("[[ratelimits]]");
+    expect(wrangler).toContain('name = "AUTH_RATE_LIMITER"');
+    expect(wrangler).toContain('OWNBRAIN_PUBLIC = "true"');
+    // Must use placeholder UUID only — never personal account/database IDs or secrets
+    expect(wrangler).toContain("00000000-0000-0000-0000-000000000000");
+    expect(wrangler).not.toMatch(/account_id\s*=/i);
+    expect(checkSecret(wrangler).allowed).toBe(true);
+
+    const migration = readFileSync(migrationPath, "utf8");
+    for (const stmt of SCHEMA_STATEMENTS) {
+      expect(migration).toContain(stmt.trim().split("\n")[0]!.trim());
+    }
+
+    const guide = readFileSync(guidePath, "utf8");
+    expect(guide).toMatch(/2FA|xác thực hai yếu tố/i);
+    expect(guide).toContain("OWNBRAIN_PUBLIC");
+    expect(guide).toMatch(/công khai|public|lộ token|nhà cung cấp/i);
+    expect(guide).toContain("wrangler dev");
+    expect(guide).toMatch(/token create[\s\S]*--sql/i);
+  });
+
+  it("enforces Cloudflare RateLimit binding on failed auth without locking out valid Bearer tokens", async () => {
+    const { db, close } = await createInMemoryD1Shim();
+    try {
+      const mockRl = createMockCloudflareRateLimiter(2);
+      const warnings: string[] = [];
+      const worker = createWorkerHandler({
+        onPublicWarning: (msg) => warnings.push(msg),
+      });
+
+      const env: WorkerEnv = {
+        DB: db,
+        AUTH_RATE_LIMITER: mockRl.binding,
+        OWNBRAIN_PUBLIC: "true",
+        OWNBRAIN_LANG: "vi",
+        OWNBRAIN_ALLOWED_ORIGINS: "https://app.example.com",
+      };
+
+      // Trigger init via first unauth request -> 401 + public warning emitted once
+      const makeUnauthReq = () =>
+        new Request("https://worker.example.com/mcp", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "CF-Connecting-IP": "203.0.113.10",
+            Authorization: "Bearer ob_wrong_token_value",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        });
+
+      const r1 = await worker.fetch(makeUnauthReq(), env);
+      expect(r1.status).toBe(401);
+      expect(r1.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(warnings.length).toBe(1);
+      expect(warnings[0]).toMatch(/CẢNH BÁO BẢO MẬT/i);
+
+      const r2 = await worker.fetch(makeUnauthReq(), env);
+      expect(r2.status).toBe(401);
+      // 3rd failed attempt exceeds mock limit of 2 -> 429 from Cloudflare binding
+      const r3 = await worker.fetch(makeUnauthReq(), env);
+      expect(r3.status).toBe(429);
+      expect(r3.headers.get("Retry-After")).toBe("60");
+      expect(mockRl.calls).toEqual([
+        "203.0.113.10",
+        "203.0.113.10",
+        "203.0.113.10",
+      ]);
+
+      // Valid token from the SAME IP still passes (never locked out by failed guesses!)
+      const { D1Adapter } = await import("../src/adapters/d1.js");
+      const d1Adapter = new D1Adapter(db);
+      const { token } = await createDeviceToken(d1Adapter, {
+        name: "worker-admin",
+        allowed_scenes: ["*"],
+        permissions: "admin",
+      });
+
+      const validRes = await worker.fetch(
+        new Request("https://worker.example.com/mcp", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            "CF-Connecting-IP": "203.0.113.10",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: {
+              name: "remember",
+              arguments: { content: "Đường dẫn Cloudflare Workers D1", scene: "OwnBrain" },
+            },
+          }),
+        }),
+        env,
+      );
+      expect(validRes.status).toBe(200);
+      const payload = (await validRes.json()) as {
+        result: { content: Array<{ text: string }> };
+      };
+      expect(payload.result.content[0]?.text).toContain('"duplicate":false');
+      // Warning logged only once per isolate
+      expect(warnings.length).toBe(1);
+    } finally {
+      await close();
+    }
+  });
+
+  it("generates a hash-only D1 bootstrap SQL statement via `ownbrain token create --sql` without placing the raw token in SQL", async () => {
+    let stdout = "";
+    let stderr = "";
+    const code = await runCli(
+      [
+        "token",
+        "create",
+        "--name",
+        "cf-first-admin",
+        "--scenes",
+        "*",
+        "--permissions",
+        "admin",
+        "--sql",
+      ],
+      {
+        io: {
+          stdout: (c) => {
+            stdout += c;
+          },
+          stderr: (c) => {
+            stderr += c;
+          },
+        },
+        env: { OWNBRAIN_LANG: "en" },
+        now: () => new Date("2026-12-04T00:00:00.000Z"),
+      },
+    );
+
+    expect(code).toBe(0);
+    // Raw token printed once to stderr (not in SQL stdout!)
+    const tokenMatch = /(ob_[A-Za-z0-9_-]+)/.exec(stderr);
+    expect(tokenMatch).not.toBeNull();
+    const rawToken = tokenMatch![1]!;
+    const expectedHash = await hashToken(rawToken);
+
+    expect(stdout).toContain("INSERT INTO device_tokens");
+    expect(stdout).toContain(expectedHash);
+    expect(stdout).not.toContain(rawToken);
+    expect(checkSecret(stdout).allowed).toBe(true);
+
+    // Execute generated SQL directly against a fresh SQLite DB and verify token authenticates!
+    const adapter = new SQLiteAdapter(":memory:");
+    await adapter.init();
+    try {
+      const db = (adapter as unknown as { db: { exec: (sql: string) => void } }).db;
+      db.exec(stdout);
+      const row = await adapter.getTokenByHash(expectedHash);
+      expect(row?.name).toBe("cf-first-admin");
+      expect(row?.permissions).toBe("admin");
+      expect(row?.allowed_scenes).toEqual(["*"]);
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("wraps CloudflareRateLimitBinding in CloudflareAuthRateLimiter cleanly", async () => {
+    const mock = createMockCloudflareRateLimiter(1);
+    const limiter = new CloudflareAuthRateLimiter(mock.binding, 60);
+    expect(await limiter.check("1.2.3.4", 0)).toEqual({ limited: false });
+    await limiter.recordFailure("1.2.3.4", 0);
+    expect(await limiter.check("1.2.3.4", 0)).toEqual({
+      limited: true,
+      retryAfterSeconds: 60,
+    });
+  });
+});

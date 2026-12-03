@@ -43,7 +43,7 @@ export const vi: Messages = {
     "Môi trường Node.js hiện tại ({version}) không có SQLite FTS5 tích hợp. OwnBrain cần Node.js 22.16.0+ (nhánh 22.x) hoặc 24.0.0+.",
   tokenUsage: [
     "Cách dùng:",
-    "  ownbrain token create --name <tên> --scenes <s1,s2> --permissions <read|read_write|admin> [--expires <4h|7d|ISO>] [--db <đường dẫn>]",
+    "  ownbrain token create --name <tên> --scenes <s1,s2> --permissions <read|read_write|admin> [--expires <4h|7d|ISO>] [--sql] [--db <đường dẫn>]",
     "  ownbrain token list [--db <đường dẫn>]",
     "  ownbrain token revoke <id> [--db <đường dẫn>]",
   ].join("\n"),

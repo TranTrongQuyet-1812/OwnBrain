@@ -1,0 +1,34 @@
+# OwnBrain Cloudflare Workers + D1 configuration template
+#
+# SECURITY WARNING / CẢNH BÁO BẢO MẬT (PUBLIC MODE):
+# Deploying OwnBrain to Cloudflare Workers exposes your MCP endpoint to the public internet.
+# - Anyone with a leaked token can read memories in that token's scope.
+# - Cloudflare (the hosting provider) can technically inspect unencrypted data in D1.
+# - Secret Guard cannot catch every secret — never store passwords, API keys, or sensitive personal data.
+# - Enable 2FA (two-factor authentication) on your Cloudflare account before deploying.
+# - Never commit your real D1 database_id, account_id, or any secret/token to git.
+
+name = "ownbrain"
+main = "src/worker.ts"
+compatibility_date = "2026-10-05"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+OWNBRAIN_PUBLIC = "true"
+OWNBRAIN_LANG = "en"
+# Comma-separated browser origins allowed for CORS (empty = non-browser MCP clients only)
+OWNBRAIN_ALLOWED_ORIGINS = ""
+
+# Replace database_id with the ID returned by `npx wrangler d1 create ownbrain`
+# (keep this placeholder UUID for local `wrangler dev --local` testing).
+[[d1_databases]]
+binding = "DB"
+database_name = "ownbrain"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+# Cloudflare native Rate Limiting binding for failed auth attempts (10 failures / 60s per IP).
+[[ratelimits]]
+name = "AUTH_RATE_LIMITER"
+namespace_id = "1001"
+simple = { limit = 10, period = 60 }

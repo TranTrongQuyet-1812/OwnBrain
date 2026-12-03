@@ -8,7 +8,9 @@ import {
   sanitizeTokenForDisplay,
   SecretDetectedError,
   TOKEN_PERMISSIONS,
+  type CreateDeviceTokenRecord,
   type PublicDeviceToken,
+  type StorageAdapter,
   type TokenPermission,
 } from "../core/index.js";
 import { formatMessage, type Messages } from "../i18n/index.js";
@@ -104,6 +106,20 @@ function formatParseArgsError(err: unknown, messages: Messages): string {
   return formatMessage(messages.invalidArguments, { detail: "unknown error" });
 }
 
+function sqlStringLiteral(value: string | null): string {
+  if (value === null) {
+    return "NULL";
+  }
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+function buildTokenInsertSql(record: CreateDeviceTokenRecord): string {
+  return [
+    "INSERT INTO device_tokens (id, name, token_hash, allowed_scenes, permissions, expires_at, revoked_at, last_used_at, created_at)",
+    `VALUES (${sqlStringLiteral(record.id)}, ${sqlStringLiteral(record.name)}, ${sqlStringLiteral(record.token_hash)}, ${sqlStringLiteral(JSON.stringify(record.allowed_scenes))}, ${sqlStringLiteral(record.permissions)}, ${sqlStringLiteral(record.expires_at)}, ${sqlStringLiteral(record.revoked_at)}, ${sqlStringLiteral(record.last_used_at)}, ${sqlStringLiteral(record.created_at)});`,
+  ].join("\n");
+}
+
 async function runTokenCreate(
   args: string[],
   deps: TokenCommandDeps,
@@ -121,6 +137,7 @@ async function runTokenCreate(
         scenes: { type: "string" },
         permissions: { type: "string" },
         expires: { type: "string" },
+        sql: { type: "boolean" },
         db: { type: "string" },
         lang: { type: "string" },
         help: { type: "boolean", short: "h" },
@@ -186,6 +203,94 @@ async function runTokenCreate(
   } else if (permissions !== "admin") {
     writeLine(io.stderr, messages.nonAdminRequiresExpiry);
     return 1;
+  }
+
+  if (values.sql) {
+    let capturedRecord: CreateDeviceTokenRecord | null = null;
+    const captureAdapter = {
+      createToken: async (record: CreateDeviceTokenRecord) => {
+        capturedRecord = record;
+        return { ...record, allowed_scenes: [...record.allowed_scenes] };
+      },
+    } as unknown as StorageAdapter;
+
+    try {
+      const { token, record } = await createDeviceToken(
+        captureAdapter,
+        {
+          name: values.name,
+          allowed_scenes: allowedScenes,
+          permissions,
+          expires_at: expiresAt,
+        },
+        { now: currentNow },
+      );
+      if (!capturedRecord) {
+        throw new Error("Failed to build token record");
+      }
+      // Write ONLY the hash-only SQL statement to stdout so redirecting `> init-admin.sql`
+      // never writes the raw token to disk; print the one-time raw token to stderr.
+      writeLine(io.stdout, buildTokenInsertSql(capturedRecord));
+      writeLine(io.stderr, messages.tokenCreatedHeader);
+      writeLine(io.stderr, `  ${messages.tokenFieldId}: ${record.id}`);
+      writeLine(io.stderr, `  ${messages.tokenFieldName}: ${record.name}`);
+      writeLine(
+        io.stderr,
+        `  ${messages.tokenFieldPermissions}: ${record.permissions}`,
+      );
+      writeLine(
+        io.stderr,
+        `  ${messages.tokenFieldScenes}: ${record.allowed_scenes.join(", ")}`,
+      );
+      writeLine(
+        io.stderr,
+        `  ${messages.tokenFieldExpires}: ${record.expires_at ?? messages.tokenNoExpiry}`,
+      );
+      writeLine(io.stderr, `  ${messages.tokenFieldToken}: ${token}`);
+      writeLine(io.stderr, "");
+      writeLine(io.stderr, messages.tokenCreatedWarning);
+      return 0;
+    } catch (err) {
+      if (err instanceof SecretDetectedError) {
+        writeLine(io.stderr, messages.tokenNameContainsSecret);
+        return 1;
+      }
+      if (err instanceof AuthError) {
+        if (err.code === "INVALID_EXPIRY") {
+          writeLine(io.stderr, messages.expiryMustBeFuture);
+        } else if (err.code === "INVALID_TOKEN_SCOPE") {
+          writeLine(io.stderr, messages.adminRequiresWildcardScenes);
+        } else {
+          writeLine(
+            io.stderr,
+            formatMessage(messages.validationFailed, { detail: err.message }),
+          );
+        }
+        return 1;
+      }
+      if (err instanceof ZodError) {
+        const firstIssue = err.issues[0];
+        const field = firstIssue?.path[0];
+        if (field === "expires_at") {
+          writeLine(io.stderr, messages.nonAdminRequiresExpiry);
+        } else if (field === "permissions") {
+          writeLine(io.stderr, messages.invalidPermissions);
+        } else if (field === "allowed_scenes" && permissions === "admin") {
+          writeLine(io.stderr, messages.adminRequiresWildcardScenes);
+        } else if (field === "allowed_scenes") {
+          writeLine(io.stderr, messages.emptyScenes);
+        } else {
+          writeLine(
+            io.stderr,
+            formatMessage(messages.validationFailed, {
+              detail: firstIssue?.message ?? "invalid input",
+            }),
+          );
+        }
+        return 1;
+      }
+      throw err;
+    }
   }
 
   const dbPath = resolveDbPath(values.db, defaultDbPath, env);
