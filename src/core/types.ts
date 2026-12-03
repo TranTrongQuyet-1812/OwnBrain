@@ -1,0 +1,67 @@
+export const MEMORY_TYPES = ["fact", "decision", "project", "persona"] as const;
+export type MemoryType = (typeof MEMORY_TYPES)[number];
+
+export const TOKEN_PERMISSIONS = ["read", "read_write", "admin"] as const;
+export type TokenPermission = (typeof TOKEN_PERMISSIONS)[number];
+
+export const EXPORT_FORMATS = ["json", "markdown"] as const;
+export type ExportFormat = (typeof EXPORT_FORMATS)[number];
+
+export const STORAGE_DRIVERS = ["sqlite", "d1"] as const;
+export type StorageDriver = (typeof STORAGE_DRIVERS)[number];
+
+export const MCP_TOOL_NAMES = [
+  "remember",
+  "recall",
+  "list_memories",
+  "update_memory",
+  "forget_memory",
+  "get_persona",
+  "memory_status",
+  "export_memory",
+  "import_memory",
+  "clear_memory",
+] as const;
+export type McpToolName = (typeof MCP_TOOL_NAMES)[number];
+
+export const DEFAULT_SCENE = "General";
+export const DEFAULT_PRIORITY = 85;
+export const WILDCARD_SCENE = "*";
+
+/**
+ * All timestamp fields in Memory and DeviceToken must be stored as canonical
+ * ISO-8601 UTC strings (e.g. `new Date(...).toISOString()`).
+ */
+export interface Memory {
+  id: string;
+  content: string;
+  type: MemoryType;
+  scene: string;
+  priority: number;
+  device: string | null;
+  client: string | null;
+  content_normalized: string;
+  content_hash: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DeviceToken {
+  id: string;
+  name: string;
+  token_hash: string;
+  allowed_scenes: string[];
+  permissions: TokenPermission;
+  expires_at: string | null;
+  revoked_at: string | null;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+export interface AuthContext {
+  tokenId: string | null;
+  name: string;
+  permissions: TokenPermission;
+  allowedScenes: readonly string[];
+  isLocalStdio: boolean;
+}
