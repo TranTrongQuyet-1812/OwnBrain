@@ -561,4 +561,163 @@ describe("P2-06 AI guidance kit (rule block, bilingual SKILL.md, MCP instruction
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("rejects non-UTF-8 / UTF-16 / NUL-byte rule files without corrupting them, avoids redundant .bak files on no-op reruns, and warns not to commit .bak", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "ownbrain-p206-encoding-"));
+    try {
+      // 1. UTF-16LE with BOM (typical Windows PowerShell 5.1 output) -> MUST abort with exit 1 and keep exact bytes untouched
+      const utf16Dir = join(tempDir, "utf16");
+      mkdirSync(utf16Dir, { recursive: true });
+      const utf16Path = join(utf16Dir, "CLAUDE.md");
+      const utf16Bytes = Buffer.concat([
+        Buffer.from([0xff, 0xfe]),
+        Buffer.from("# Quy tắc PowerShell cũ\r\nGiữ nguyên file này.\r\n", "utf16le"),
+      ]);
+      writeFileSync(utf16Path, utf16Bytes);
+
+      let utf16Err = "";
+      const utf16Code = await runCli(
+        [
+          "init-client",
+          "--client",
+          "claude-code",
+          "--install-rules",
+          "--dir",
+          utf16Dir,
+          "--lang",
+          "vi",
+        ],
+        {
+          io: {
+            stdout: () => {},
+            stderr: (c) => {
+              utf16Err += c;
+            },
+          },
+          env: {},
+        },
+      );
+      expect(utf16Code).toBe(1);
+      expect(utf16Err).toMatch(/UTF-8/i);
+      expect(Buffer.compare(readFileSync(utf16Path), utf16Bytes)).toBe(0);
+      expect(existsSync(`${utf16Path}.bak`)).toBe(false);
+
+      // 2. Invalid UTF-8 byte sequence without NUL -> MUST also abort with exit 1 and leave file untouched
+      const badUtf8Dir = join(tempDir, "bad-utf8");
+      mkdirSync(badUtf8Dir, { recursive: true });
+      const badUtf8Path = join(badUtf8Dir, "CLAUDE.md");
+      const badUtf8Bytes = Buffer.from([0x23, 0x20, 0xc3, 0x28, 0x0a]);
+      writeFileSync(badUtf8Path, badUtf8Bytes);
+
+      let badUtf8Err = "";
+      const badUtf8Code = await runCli(
+        [
+          "init-client",
+          "--client",
+          "claude-code",
+          "--install-rules",
+          "--dir",
+          badUtf8Dir,
+          "--lang",
+          "en",
+        ],
+        {
+          io: {
+            stdout: () => {},
+            stderr: (c) => {
+              badUtf8Err += c;
+            },
+          },
+          env: {},
+        },
+      );
+      expect(badUtf8Code).toBe(1);
+      expect(badUtf8Err).toMatch(/UTF-8/i);
+      expect(Buffer.compare(readFileSync(badUtf8Path), badUtf8Bytes)).toBe(0);
+      expect(existsSync(`${badUtf8Path}.bak`)).toBe(false);
+
+      // 3. Valid UTF-8 file: first run creates raw-byte .bak and warns NOT to commit .bak;
+      //    2nd and 3rd identical runs MUST NOT create .bak.1 / .bak.2
+      const rerunDir = join(tempDir, "rerun");
+      mkdirSync(rerunDir, { recursive: true });
+      const rerunPath = join(rerunDir, "CLAUDE.md");
+      const origBytes = Buffer.from("# Existing rules\nKeep me.\n", "utf8");
+      writeFileSync(rerunPath, origBytes);
+
+      let out1 = "";
+      const c1 = await runCli(
+        [
+          "init-client",
+          "--client",
+          "claude-code",
+          "--install-rules",
+          "--dir",
+          rerunDir,
+          "--lang",
+          "en",
+        ],
+        {
+          io: {
+            stdout: (c) => {
+              out1 += c;
+            },
+            stderr: () => {},
+          },
+          env: {},
+        },
+      );
+      expect(c1).toBe(0);
+      expect(existsSync(`${rerunPath}.bak`)).toBe(true);
+      expect(Buffer.compare(readFileSync(`${rerunPath}.bak`), origBytes)).toBe(0);
+      expect(out1).toMatch(/commit.*\.bak|\.bak.*commit|git/i);
+
+      let out2 = "";
+      const c2 = await runCli(
+        [
+          "init-client",
+          "--client",
+          "claude-code",
+          "--install-rules",
+          "--dir",
+          rerunDir,
+          "--lang",
+          "en",
+        ],
+        {
+          io: {
+            stdout: (c) => {
+              out2 += c;
+            },
+            stderr: () => {},
+          },
+          env: {},
+        },
+      );
+      expect(c2).toBe(0);
+      expect(existsSync(`${rerunPath}.bak.1`)).toBe(false);
+      expect(out2).toMatch(/up to date|không đổi|mới nhất/i);
+
+      const c3 = await runCli(
+        [
+          "init-client",
+          "--client",
+          "claude-code",
+          "--install-rules",
+          "--dir",
+          rerunDir,
+          "--lang",
+          "en",
+        ],
+        {
+          io: { stdout: () => {}, stderr: () => {} },
+          env: {},
+        },
+      );
+      expect(c3).toBe(0);
+      expect(existsSync(`${rerunPath}.bak.1`)).toBe(false);
+      expect(existsSync(`${rerunPath}.bak.2`)).toBe(false);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -113,8 +113,11 @@ export const en = {
   initClientSkippedExisting:
     "Preserved existing {client} config ({path}). Wrote merge snippet to: {examplePath}",
   initClientRuleCreated: "Created {client} rule file: {path}",
+  initClientRuleUpToDate: "{client} rule file is already up to date: {path}",
   initClientRuleUpdated:
-    "Updated OwnBrain block in {client} rule file: {path} (backup: {backupPath})",
+    "Updated OwnBrain block in {client} rule file: {path} (backup: {backupPath} — do not commit .bak files to git)",
+  initClientRuleInvalidEncoding:
+    "Aborted: {path} is not valid UTF-8 (or contains NUL/UTF-16 bytes). File was left untouched; convert it to UTF-8 first.",
   initClientRuleCorrupted:
     "Aborted: corrupted OwnBrain marker block in {path} ({reason}). Fix <!-- ownbrain:start --> / <!-- ownbrain:end --> manually before retrying.",
   initClientSkillCreated: "Installed {client} skill: {path}",

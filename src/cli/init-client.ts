@@ -1,4 +1,5 @@
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -223,6 +224,33 @@ function extractMissingOptionArg(message: string): string | null {
   return match?.[1] ?? null;
 }
 
+const STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+});
+
+/**
+ * Strictly validates that an existing rule file is valid UTF-8 without NUL bytes
+ * (protecting UTF-16LE/BE or binary files from silent corruption).
+ */
+function decodeStrictUtf8RuleFile(rawBytes: Buffer): string | null {
+  if (rawBytes.includes(0x00)) {
+    return null;
+  }
+  if (
+    rawBytes.length >= 2 &&
+    ((rawBytes[0] === 0xff && rawBytes[1] === 0xfe) ||
+      (rawBytes[0] === 0xfe && rawBytes[1] === 0xff))
+  ) {
+    return null;
+  }
+  try {
+    return STRICT_UTF8_DECODER.decode(rawBytes);
+  } catch {
+    return null;
+  }
+}
+
 function installRulesAndSkills(
   clients: readonly SupportedClient[],
   options: {
@@ -235,18 +263,49 @@ function installRulesAndSkills(
 ): number {
   const { baseDir, isGlobal, lang, io, messages } = options;
 
-  // Pre-validate all existing rule files first so a corrupted marker aborts cleanly without partial writes.
+  // Pre-validate all existing rule files first (strict UTF-8 + marker integrity)
+  // so an encoding error or corrupted marker aborts cleanly without touching any file.
   const planned = clients.map((client) => {
     const paths = resolveGuidePaths(client, baseDir, isGlobal);
     if (existsSync(paths.rulePath)) {
-      const existing = readFileSync(paths.rulePath, "utf8");
+      const rawBytes = readFileSync(paths.rulePath);
+      const existing = decodeStrictUtf8RuleFile(rawBytes);
+      if (existing === null) {
+        return {
+          client,
+          paths,
+          invalidEncoding: true as const,
+          existing: null,
+          merged: null,
+        };
+      }
       const merged = mergeRuleBlock(existing, lang);
-      return { client, paths, existing, merged };
+      return {
+        client,
+        paths,
+        invalidEncoding: false as const,
+        existing,
+        merged,
+      };
     }
-    return { client, paths, existing: null, merged: null };
+    return {
+      client,
+      paths,
+      invalidEncoding: false as const,
+      existing: null,
+      merged: null,
+    };
   });
 
   for (const item of planned) {
+    if (item.invalidEncoding) {
+      io.stderr(
+        `${formatMessage(messages.initClientRuleInvalidEncoding, {
+          path: item.paths.rulePath,
+        })}\n`,
+      );
+      return 1;
+    }
     if (item.merged && !item.merged.ok) {
       io.stderr(
         `${formatMessage(messages.initClientRuleCorrupted, {
@@ -263,19 +322,28 @@ function installRulesAndSkills(
   for (const item of planned) {
     const { client, paths, existing, merged } = item;
 
-    // 1. Install or safely update rule file (backup before modifying existing files)
+    // 1. Install or safely update rule file (raw-byte backup only when content actually changes)
     mkdirSync(dirname(paths.rulePath), { recursive: true });
     if (existing !== null && merged && merged.ok) {
-      const backupPath = resolveUniqueBackupPath(paths.rulePath);
-      writeFileSync(backupPath, existing, "utf8");
-      writeFileSync(paths.rulePath, merged.content, "utf8");
-      io.stdout(
-        `${formatMessage(messages.initClientRuleUpdated, {
-          client,
-          path: paths.rulePath,
-          backupPath,
-        })}\n`,
-      );
+      if (merged.content === existing) {
+        io.stdout(
+          `${formatMessage(messages.initClientRuleUpToDate, {
+            client,
+            path: paths.rulePath,
+          })}\n`,
+        );
+      } else {
+        const backupPath = resolveUniqueBackupPath(paths.rulePath);
+        copyFileSync(paths.rulePath, backupPath);
+        writeFileSync(paths.rulePath, merged.content, "utf8");
+        io.stdout(
+          `${formatMessage(messages.initClientRuleUpdated, {
+            client,
+            path: paths.rulePath,
+            backupPath,
+          })}\n`,
+        );
+      }
     } else {
       const freshRule = renderNewRuleFile(lang, { cursorMdc: paths.cursorMdc });
       writeFileSync(paths.rulePath, freshRule, { encoding: "utf8", flag: "wx" });

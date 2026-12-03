@@ -116,8 +116,11 @@ export const vi: Messages = {
   initClientSkippedExisting:
     "Giữ nguyên file cấu hình {client} có sẵn ({path}). Đã ghi đoạn mẫu cần gộp tại: {examplePath}",
   initClientRuleCreated: "Đã tạo file rule cho {client}: {path}",
+  initClientRuleUpToDate: "File rule cho {client} đã đúng phiên bản mới nhất (không đổi): {path}",
   initClientRuleUpdated:
-    "Đã cập nhật khối OwnBrain trong file rule {client}: {path} (bản sao lưu: {backupPath})",
+    "Đã cập nhật khối OwnBrain trong file rule {client}: {path} (bản sao lưu: {backupPath} — lưu ý không commit file .bak lên git)",
+  initClientRuleInvalidEncoding:
+    "Đã dừng: {path} không phải tệp UTF-8 hợp lệ (hoặc chứa byte NUL/UTF-16). Giữ nguyên file gốc; hãy chuyển sang UTF-8 trước khi chạy lại.",
   initClientRuleCorrupted:
     "Đã dừng: khối marker OwnBrain trong {path} bị hỏng ({reason}). Hãy kiểm tra cặp <!-- ownbrain:start --> / <!-- ownbrain:end --> trước khi chạy lại.",
   initClientSkillCreated: "Đã cài skill cho {client}: {path}",
