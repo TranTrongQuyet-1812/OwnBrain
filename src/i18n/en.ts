@@ -6,6 +6,7 @@ export const en = {
     "  start          Start MCP Streamable HTTP server (default: 127.0.0.1:3777)",
     "  stdio          Start MCP server over stdio (local admin mode)",
     "  backup         Create a WAL-safe SQLite backup and rotate old snapshots",
+    "  init-client    Generate MCP config for Antigravity, Claude Code, or Cursor",
     "  token create   Create a new device token",
     "  token list     List device tokens (never displays token values or hashes)",
     "  token revoke   Revoke a device token by ID",
@@ -92,6 +93,20 @@ export const en = {
   backupCreated: "Backup created: {path} (kept up to {keep} snapshots, removed {pruned} old).",
   backupPlaintextWarning:
     "SECURITY NOTICE: Backup files contain plaintext memories. Store them securely (0600 permissions, encrypted off-site storage) and never commit them to git.",
+  initClientUsage: [
+    "Usage: ownbrain init-client --client <antigravity|claude-code|cursor|all> [--mode <stdio|http>] [--url <url>] [--dir <dir>] [--db <path>] [--lang <en|vi>]",
+    "",
+    "Generates MCP client configuration without ever overwriting existing user files.",
+  ].join("\n"),
+  invalidClientTarget:
+    "Invalid --client value: {client}. Must be one of: antigravity, claude-code, cursor, all.",
+  invalidTransportMode:
+    "Invalid --mode value: {mode}. Must be one of: stdio, http.",
+  initClientCreated: "Created {client} config: {path}",
+  initClientSkippedExisting:
+    "Preserved existing {client} config ({path}). Wrote merge snippet to: {examplePath}",
+  initClientHttpHint:
+    "Next step: replace <YOUR_OWNBRAIN_TOKEN> with a token from `ownbrain token create` (never commit tokens to git).",
 } as const;
 
 export type MessageKey = keyof typeof en;

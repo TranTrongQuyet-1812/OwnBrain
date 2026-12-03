@@ -8,6 +8,7 @@ export const vi: Messages = {
     "  start          Chạy MCP Streamable HTTP server (mặc định: 127.0.0.1:3777)",
     "  stdio          Chạy MCP server qua stdio (chế độ admin cục bộ)",
     "  backup         Sao lưu SQLite an toàn khi đang chạy WAL và xoay vòng bản cũ",
+    "  init-client    Sinh cấu hình MCP cho Antigravity, Claude Code hoặc Cursor",
     "  token create   Tạo token thiết bị mới",
     "  token list     Liệt kê token thiết bị (không in token hay hash)",
     "  token revoke   Thu hồi token thiết bị theo ID",
@@ -95,4 +96,18 @@ export const vi: Messages = {
   backupCreated: "Đã tạo bản sao lưu: {path} (giữ tối đa {keep} bản, đã dọn {pruned} bản cũ).",
   backupPlaintextWarning:
     "LƯU Ý BẢO MẬT: File sao lưu chứa ký ức dạng thô (chưa mã hóa). Hãy cất kỹ (quyền 0600, mã hóa nếu lưu ngoài máy) và tuyệt đối không đưa lên git.",
+  initClientUsage: [
+    "Cách dùng: ownbrain init-client --client <antigravity|claude-code|cursor|all> [--mode <stdio|http>] [--url <url>] [--dir <thư mục>] [--db <đường dẫn>] [--lang <en|vi>]",
+    "",
+    "Sinh file cấu hình MCP cho client AI mà không bao giờ ghi đè file có sẵn của người dùng.",
+  ].join("\n"),
+  invalidClientTarget:
+    "Giá trị --client không hợp lệ: {client}. Chỉ nhận: antigravity, claude-code, cursor, all.",
+  invalidTransportMode:
+    "Giá trị --mode không hợp lệ: {mode}. Chỉ nhận: stdio, http.",
+  initClientCreated: "Đã tạo cấu hình {client}: {path}",
+  initClientSkippedExisting:
+    "Giữ nguyên file cấu hình {client} có sẵn ({path}). Đã ghi đoạn mẫu cần gộp tại: {examplePath}",
+  initClientHttpHint:
+    "Bước tiếp theo: thay <YOUR_OWNBRAIN_TOKEN> bằng token tạo từ `ownbrain token create` (không đưa token lên git).",
 };

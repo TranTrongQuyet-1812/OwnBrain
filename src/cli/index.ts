@@ -142,6 +142,16 @@ export async function runCli(
     });
   }
 
+  if (command === "init-client") {
+    const { runInitClientCommand } = await import("./init-client.js");
+    return runInitClientCommand(leading.rest.slice(1), {
+      io,
+      messages,
+      env,
+      defaultDbPath: leading.db,
+    });
+  }
+
   if (command === "backup") {
     const { runBackupCommand } = await import("./backup.js");
     return runBackupCommand(leading.rest.slice(1), {

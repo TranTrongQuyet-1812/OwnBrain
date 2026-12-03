@@ -3,6 +3,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { ZodError } from "zod";
 import {
   AuthorizationError,
+  checkSecret,
   clearMemoryInputSchema,
   clearMemoryTool,
   DuplicateMemoryError,
@@ -98,6 +99,20 @@ async function runToolSafely<T>(
   }
 }
 
+function sanitizeAutoLabel(raw: string | undefined): string | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const cleaned = raw.replace(/[\u0000-\u001F\u007F]/g, "").trim().slice(0, 100);
+  if (cleaned.length === 0) {
+    return undefined;
+  }
+  if (!checkSecret(cleaned).allowed) {
+    return undefined;
+  }
+  return cleaned;
+}
+
 /**
  * Registers all 10 OwnBrain MCP tools against the provided execution context
  * (`StorageAdapter` + authenticated `AuthContext`). Reused by both stdio and HTTP.
@@ -125,7 +140,23 @@ export function createOwnBrainMcpServer(
         openWorldHint: false,
       },
     },
-    (args) => runToolSafely(() => rememberTool(ctx, args), onUnexpectedError),
+    (args) =>
+      runToolSafely(() => {
+        const autoClient =
+          args.client === undefined
+            ? sanitizeAutoLabel(server.server.getClientVersion()?.name)
+            : undefined;
+        const autoDevice =
+          args.device === undefined && !ctx.auth.isLocalStdio
+            ? sanitizeAutoLabel(ctx.auth.name)
+            : undefined;
+        const enriched = {
+          ...args,
+          ...(autoClient !== undefined ? { client: autoClient } : {}),
+          ...(autoDevice !== undefined ? { device: autoDevice } : {}),
+        };
+        return rememberTool(ctx, enriched);
+      }, onUnexpectedError),
   );
 
   server.registerTool(
