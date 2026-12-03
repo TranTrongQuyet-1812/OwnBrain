@@ -96,7 +96,6 @@ export function renderDashboardHtml(options: DashboardHtmlOptions): string {
   </header>
 
   <main id="main-content" class="main-root">
-    <!-- Unauthenticated Sign-in View -->
     <section id="login-view" class="login-shell" aria-labelledby="login-heading">
       <div class="login-panel">
         <h1 id="login-heading" class="login-title" data-i18n="loginTitle">Sign in to OwnBrain</h1>
@@ -113,9 +112,7 @@ export function renderDashboardHtml(options: DashboardHtmlOptions): string {
       </div>
     </section>
 
-    <!-- Authenticated Workbench -->
     <div id="app-view" class="app-view" hidden>
-      <!-- Panel 1: Memories Workbench -->
       <section id="panel-memories" class="workbench" aria-labelledby="memories-heading">
         <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
         <aside id="sidebar" class="sidebar" aria-label="Filters and scenes">
@@ -200,7 +197,6 @@ export function renderDashboardHtml(options: DashboardHtmlOptions): string {
         </div>
       </section>
 
-      <!-- Panel 2: Token Management (Admin Only) -->
       <section id="panel-tokens" class="single-pane" aria-labelledby="tokens-heading" hidden>
         <div class="pane-header">
           <h1 id="tokens-heading" class="page-title" data-i18n="tokensHeading">Device Tokens</h1>
@@ -264,7 +260,6 @@ export function renderDashboardHtml(options: DashboardHtmlOptions): string {
         </div>
       </section>
 
-      <!-- Panel 3: Export / Import / Danger Zone -->
       <section id="panel-transfer" class="single-pane" aria-labelledby="transfer-heading" hidden>
         <div class="pane-header">
           <h1 id="transfer-heading" class="page-title" data-i18n="transferHeading">Export &amp; Import</h1>
@@ -305,9 +300,8 @@ export function renderDashboardHtml(options: DashboardHtmlOptions): string {
     </div>
   </main>
 
-  <!-- Create / Edit Memory Dialog -->
   <dialog id="editor-dialog" class="dialog" aria-labelledby="editor-title">
-    <form id="editor-form" class="dialog-body" method="dialog">
+    <form id="editor-form" class="dialog-body">
       <div class="dialog-head">
         <h2 id="editor-title" class="dialog-title" data-i18n="editMemoryTitle">Edit memory</h2>
         <button type="button" id="btn-editor-close" class="btn-icon" aria-label="Close">
@@ -352,7 +346,6 @@ export function renderDashboardHtml(options: DashboardHtmlOptions): string {
     </form>
   </dialog>
 
-  <!-- Confirmation Dialog for Delete / Revoke / Clear -->
   <dialog id="confirm-dialog" class="dialog dialog-sm" aria-labelledby="confirm-title">
     <div class="dialog-body">
       <h2 id="confirm-title" class="dialog-title"></h2>
