@@ -106,7 +106,7 @@ export const en = {
   initClientSkippedExisting:
     "Preserved existing {client} config ({path}). Wrote merge snippet to: {examplePath}",
   initClientHttpHint:
-    "Next step: replace <YOUR_OWNBRAIN_TOKEN> with a token from `ownbrain token create` (never commit tokens to git).",
+    "Next step: replace <YOUR_OWNBRAIN_TOKEN> with a token from `ownbrain token create`. WARNING: once a real token is placed in `.mcp.json` (or any client config), do NOT commit that file to git.",
 } as const;
 
 export type MessageKey = keyof typeof en;

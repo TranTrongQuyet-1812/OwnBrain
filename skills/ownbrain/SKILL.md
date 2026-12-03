@@ -1,6 +1,6 @@
 ---
 name: ownbrain
-description: Maintenance playbook for infrequent OwnBrain operations: deduplicating and cleaning memories, migrating/restoring JSON backups, issuing and revoking temporary scoped device tokens, running WAL-safe backups, and troubleshooting MCP stdio/HTTP errors.
+description: "Maintenance playbook for infrequent OwnBrain operations: deduplicating and cleaning memories, migrating/restoring JSON backups, issuing and revoking temporary scoped device tokens, running WAL-safe backups, and troubleshooting MCP stdio/HTTP errors."
 ---
 
 # OwnBrain Maintenance Playbook
@@ -16,7 +16,7 @@ Use this skill only for infrequent maintenance tasks (daily `recall`/`remember` 
 ## 2. Migration & Portable Backup (Migrate & Export/Import JSON)
 - **Export:** Call `export_memory({ format: "json" })` (or `"markdown"` for human reading). Output is returned inline — save it to a protected `0600` file locally and never commit it to git.
 - **Import:** With an `admin` token, pass the OwnBrain JSON payload to `import_memory`. Secret Guard blocks any entry containing secrets, and existing `(scene, content_hash)` duplicates are automatically skipped.
-- **Legacy Tencent Memory (`vectors.db`):** Never pass file paths to `import_memory`; use the dedicated local CLI migration command when migrating legacy SQLite stores.
+- **Legacy SQLite stores:** Never pass local file paths to `import_memory`; convert data into the OwnBrain JSON export format first before importing.
 
 ## 3. Temporary Scoped Device Tokens (Tạo & thu hồi token tạm)
 - Always issue **scoped, expiring** tokens (`read` or `read_write`) for shared, school, or work machines — never use an `admin` token on shared devices:

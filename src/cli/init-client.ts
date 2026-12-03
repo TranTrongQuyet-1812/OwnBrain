@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { formatMessage, type Messages } from "../i18n/index.js";
 import type { CliIo } from "./token.js";
@@ -13,6 +14,8 @@ export interface InitClientCommandDeps {
   messages: Messages;
   env: Record<string, string | undefined>;
   defaultDbPath?: string;
+  nodeExecPath?: string;
+  cliEntryPath?: string;
 }
 
 const CLIENT_TARGETS: readonly SupportedClient[] = [
@@ -23,6 +26,29 @@ const CLIENT_TARGETS: readonly SupportedClient[] = [
 
 const DEFAULT_HTTP_URL = "http://127.0.0.1:3777/mcp";
 
+/**
+ * Resolves the absolute path to the local compiled CLI entry (`dist/cli/index.js`),
+ * avoiding `npx ownbrain` because the package is unpublished (`private: true`).
+ */
+function resolveCliEntryPath(): string {
+  const siblingJs = fileURLToPath(new URL("./index.js", import.meta.url));
+  if (existsSync(siblingJs)) {
+    try {
+      return realpathSync(siblingJs);
+    } catch {
+      return resolve(siblingJs);
+    }
+  }
+  return resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    "..",
+    "..",
+    "dist",
+    "cli",
+    "index.js",
+  );
+}
+
 function targetRelativePath(client: SupportedClient): string {
   switch (client) {
     case "claude-code":
@@ -30,15 +56,30 @@ function targetRelativePath(client: SupportedClient): string {
     case "cursor":
       return join(".cursor", "mcp.json");
     case "antigravity":
-      return join(".antigravity", "mcp_config.json");
+      return join(".agents", "mcp_config.json");
   }
 }
 
 function buildOwnBrainServerEntry(
+  client: SupportedClient,
   mode: TransportMode,
-  options: { url: string; dbPath?: string },
+  options: {
+    url: string;
+    dbPath?: string;
+    nodeExecPath: string;
+    cliEntryPath: string;
+  },
 ): Record<string, unknown> {
   if (mode === "http") {
+    if (client === "antigravity") {
+      // Antigravity MCP schema uses `serverUrl` for remote Streamable HTTP servers.
+      return {
+        serverUrl: options.url,
+        headers: {
+          Authorization: "Bearer <YOUR_OWNBRAIN_TOKEN>",
+        },
+      };
+    }
     return {
       type: "http",
       url: options.url,
@@ -48,23 +89,29 @@ function buildOwnBrainServerEntry(
     };
   }
 
-  const args = ["-y", "ownbrain", "stdio"];
+  const args = [options.cliEntryPath, "stdio"];
   if (options.dbPath && options.dbPath.trim().length > 0) {
     args.push("--db", options.dbPath.trim());
   }
   return {
-    command: "npx",
+    command: options.nodeExecPath,
     args,
   };
 }
 
 function buildConfigJson(
+  client: SupportedClient,
   mode: TransportMode,
-  options: { url: string; dbPath?: string },
+  options: {
+    url: string;
+    dbPath?: string;
+    nodeExecPath: string;
+    cliEntryPath: string;
+  },
 ): string {
   const payload = {
     mcpServers: {
-      ownbrain: buildOwnBrainServerEntry(mode, options),
+      ownbrain: buildOwnBrainServerEntry(client, mode, options),
     },
   };
   return `${JSON.stringify(payload, null, 2)}\n`;
@@ -174,9 +221,16 @@ export async function runInitClientCommand(
   const targetDir = resolve(values.dir?.trim() || process.cwd());
   const url = values.url?.trim() || DEFAULT_HTTP_URL;
   const dbPath = values.db?.trim() || deps.defaultDbPath?.trim();
-  const renderedConfig = buildConfigJson(mode, { url, dbPath });
+  const nodeExecPath = deps.nodeExecPath ?? process.execPath;
+  const cliEntryPath = deps.cliEntryPath ?? resolveCliEntryPath();
 
   for (const client of clients) {
+    const renderedConfig = buildConfigJson(client, mode, {
+      url,
+      dbPath,
+      nodeExecPath,
+      cliEntryPath,
+    });
     const configPath = join(targetDir, targetRelativePath(client));
     mkdirSync(dirname(configPath), { recursive: true });
 

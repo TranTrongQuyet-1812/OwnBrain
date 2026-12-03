@@ -39,6 +39,11 @@ const MAX_TOOL_INPUT_ELEMENTS = 100_000;
 
 export interface OwnBrainMcpServerOptions {
   onUnexpectedError?: UnexpectedErrorSink;
+  /**
+   * Optional fallback client label (e.g., HTTP `User-Agent`) used when stateless
+   * transports do not retain MCP `initialize` `clientInfo`. Filtered via `sanitizeAutoLabel`.
+   */
+  defaultClient?: string;
 }
 
 function toJsonToolResult(payload: unknown): CallToolResult {
@@ -144,7 +149,8 @@ export function createOwnBrainMcpServer(
       runToolSafely(() => {
         const autoClient =
           args.client === undefined
-            ? sanitizeAutoLabel(server.server.getClientVersion()?.name)
+            ? (sanitizeAutoLabel(server.server.getClientVersion()?.name) ??
+              sanitizeAutoLabel(options?.defaultClient))
             : undefined;
         const autoDevice =
           args.device === undefined && !ctx.auth.isLocalStdio

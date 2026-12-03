@@ -7,7 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -59,12 +59,23 @@ describe("P2-04 Protocol, maintenance Skill, client/device auto-fill, and init-c
     expect(content).toMatch(/token|mật khẩu|API key|secret/i);
   });
 
-  it("provides skills/ownbrain/SKILL.md for infrequent maintenance operations", () => {
+  it("provides skills/ownbrain/SKILL.md with valid YAML frontmatter and accurate maintenance instructions", () => {
     const skillPath = join(process.cwd(), "skills", "ownbrain", "SKILL.md");
     expect(existsSync(skillPath)).toBe(true);
 
     const content = readFileSync(skillPath, "utf8");
     expect(content).toMatch(/^---\r?\n[\s\S]*name:\s*ownbrain[\s\S]*---/);
+    // description contains ": " so it must be quoted to remain valid YAML
+    const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content);
+    expect(fmMatch).not.toBeNull();
+    const descLine = fmMatch![1]!
+      .split(/\r?\n/)
+      .find((line) => line.startsWith("description:"));
+    expect(descLine).toBeDefined();
+    expect(descLine).toMatch(/^description:\s*".*"$/);
+    // Must not claim a non-existent CLI migration command
+    expect(content).not.toMatch(/dedicated local CLI migration command/i);
+
     expect(content).toMatch(/dọn trùng|dedup|duplicate/i);
     expect(content).toMatch(/migrate|import_memory|export_memory/i);
     expect(content).toMatch(/token create|--expires/i);
@@ -119,7 +130,7 @@ describe("P2-04 Protocol, maintenance Skill, client/device auto-fill, and init-c
         await mcpServer.close();
       }
 
-      // 2. Over HTTP with a named device token: auto-fill `device` from token name
+      // 2. Over stateless HTTP: auto-fill `device` from token name and `client` from User-Agent
       const { token } = await createDeviceToken(
         adapter,
         {
@@ -139,7 +150,12 @@ describe("P2-04 Protocol, maintenance Skill, client/device auto-fill, and init-c
         new URL("http://localhost/mcp"),
         {
           fetch: appFetch,
-          requestInit: { headers: { Authorization: `Bearer ${token}` } },
+          requestInit: {
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "User-Agent": "claude-code/1.0.45",
+            },
+          },
         },
       );
       await httpClient.connect(httpTransport);
@@ -152,8 +168,38 @@ describe("P2-04 Protocol, maintenance Skill, client/device auto-fill, and init-c
         );
         const recHttp = await adapter.getMemoryById(savedHttp.id);
         expect(recHttp?.device).toBe("work-laptop");
+        expect(recHttp?.client).toBe("claude-code/1.0.45");
       } finally {
         await httpClient.close();
+      }
+
+      // 3. Over stateless HTTP: User-Agent containing a secret MUST be dropped (client remains null)
+      const secretUaClient = new Client({ name: "cursor", version: "1.0.0" });
+      const secretUaTransport = new StreamableHTTPClientTransport(
+        new URL("http://localhost/mcp"),
+        {
+          fetch: appFetch,
+          requestInit: {
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "User-Agent": "custom-client/1.0 ghp_abcdefghijklmnopqrstuvwxyz1234567890",
+            },
+          },
+        },
+      );
+      await secretUaClient.connect(secretUaTransport);
+      try {
+        const savedSecretUa = parseOkJson<{ id: string }>(
+          (await secretUaClient.callTool({
+            name: "remember",
+            arguments: { content: "Secret user-agent must not be saved", scene: "Work" },
+          })) as never,
+        );
+        const recSecretUa = await adapter.getMemoryById(savedSecretUa.id);
+        expect(recSecretUa?.device).toBe("work-laptop");
+        expect(recSecretUa?.client).toBeNull();
+      } finally {
+        await secretUaClient.close();
       }
     } finally {
       await adapter.close();
@@ -189,26 +235,40 @@ describe("P2-04 Protocol, maintenance Skill, client/device auto-fill, and init-c
       const claudeCfg = JSON.parse(
         readFileSync(join(freshDir, ".mcp.json"), "utf8"),
       ) as { mcpServers: { ownbrain: { command: string; args: string[] } } };
-      expect(claudeCfg.mcpServers.ownbrain.args).toContain("stdio");
+      expect(claudeCfg.mcpServers.ownbrain.command).toBe(process.execPath);
+      expect(claudeCfg.mcpServers.ownbrain.command).not.toBe("npx");
+      expect(isAbsolute(claudeCfg.mcpServers.ownbrain.args[0]!)).toBe(true);
+      expect(claudeCfg.mcpServers.ownbrain.args[0]).toMatch(/index\.js$/);
+      expect(claudeCfg.mcpServers.ownbrain.args[1]).toBe("stdio");
+      expect(claudeCfg.mcpServers.ownbrain.args).not.toContain("ownbrain");
 
       const cursorCfg = JSON.parse(
         readFileSync(join(freshDir, ".cursor", "mcp.json"), "utf8"),
       ) as { mcpServers: { ownbrain: { command: string; args: string[] } } };
-      expect(cursorCfg.mcpServers.ownbrain.args).toContain("stdio");
+      expect(cursorCfg.mcpServers.ownbrain.command).toBe(process.execPath);
+      expect(cursorCfg.mcpServers.ownbrain.args[1]).toBe("stdio");
 
+      // Antigravity project config path MUST be .agents/mcp_config.json
       const agyCfg = JSON.parse(
-        readFileSync(join(freshDir, ".antigravity", "mcp_config.json"), "utf8"),
+        readFileSync(join(freshDir, ".agents", "mcp_config.json"), "utf8"),
       ) as { mcpServers: { ownbrain: { command: string; args: string[] } } };
-      expect(agyCfg.mcpServers.ownbrain.args).toContain("stdio");
+      expect(agyCfg.mcpServers.ownbrain.command).toBe(process.execPath);
+      expect(agyCfg.mcpServers.ownbrain.args[1]).toBe("stdio");
+      expect(existsSync(join(freshDir, ".antigravity", "mcp_config.json"))).toBe(
+        false,
+      );
 
-      // 2. HTTP mode generates Authorization placeholder (no real secrets!)
+      // 2. HTTP mode generates Authorization placeholder (no real secrets!),
+      //    uses `serverUrl` for Antigravity, `type: "http"` + `url` for Claude Code/Cursor,
+      //    and warns not to commit `.mcp.json` when a real token is placed in it.
       const httpDir = join(tempDir, "http-mode");
       mkdirSync(httpDir, { recursive: true });
+      let httpOutVi = "";
       const codeHttp = await runCli(
         [
           "init-client",
           "--client",
-          "claude-code",
+          "all",
           "--mode",
           "http",
           "--url",
@@ -217,20 +277,77 @@ describe("P2-04 Protocol, maintenance Skill, client/device auto-fill, and init-c
           httpDir,
         ],
         {
-          io: { stdout: () => {}, stderr: () => {} },
+          io: {
+            stdout: (c) => {
+              httpOutVi += c;
+            },
+            stderr: () => {},
+          },
           env: { OWNBRAIN_LANG: "vi" },
         },
       );
       expect(codeHttp).toBe(0);
-      const httpRaw = readFileSync(join(httpDir, ".mcp.json"), "utf8");
-      expect(httpRaw).toContain("http://127.0.0.1:3777/mcp");
-      expect(httpRaw).toContain("YOUR_OWNBRAIN_TOKEN");
-      expect(checkSecret(httpRaw).allowed).toBe(true);
+      expect(httpOutVi).toContain(".mcp.json");
+      expect(httpOutVi).toMatch(/không commit/i);
+
+      const httpClaudeRaw = readFileSync(join(httpDir, ".mcp.json"), "utf8");
+      const httpClaude = JSON.parse(httpClaudeRaw) as {
+        mcpServers: { ownbrain: Record<string, unknown> };
+      };
+      expect(httpClaude.mcpServers.ownbrain.type).toBe("http");
+      expect(httpClaude.mcpServers.ownbrain.url).toBe(
+        "http://127.0.0.1:3777/mcp",
+      );
+      expect(httpClaudeRaw).toContain("YOUR_OWNBRAIN_TOKEN");
+      expect(checkSecret(httpClaudeRaw).allowed).toBe(true);
+
+      const httpAgyRaw = readFileSync(
+        join(httpDir, ".agents", "mcp_config.json"),
+        "utf8",
+      );
+      const httpAgy = JSON.parse(httpAgyRaw) as {
+        mcpServers: { ownbrain: Record<string, unknown> };
+      };
+      expect(httpAgy.mcpServers.ownbrain.serverUrl).toBe(
+        "http://127.0.0.1:3777/mcp",
+      );
+      expect(httpAgy.mcpServers.ownbrain.url).toBeUndefined();
+      expect(httpAgy.mcpServers.ownbrain.type).toBeUndefined();
+      expect(httpAgyRaw).toContain("YOUR_OWNBRAIN_TOKEN");
+      expect(checkSecret(httpAgyRaw).allowed).toBe(true);
+
+      // Verify English HTTP hint also warns against committing `.mcp.json`
+      let httpOutEn = "";
+      const httpEnDir = join(tempDir, "http-en");
+      mkdirSync(httpEnDir, { recursive: true });
+      const codeHttpEn = await runCli(
+        [
+          "init-client",
+          "--client",
+          "claude-code",
+          "--mode",
+          "http",
+          "--dir",
+          httpEnDir,
+        ],
+        {
+          io: {
+            stdout: (c) => {
+              httpOutEn += c;
+            },
+            stderr: () => {},
+          },
+          env: { OWNBRAIN_LANG: "en" },
+        },
+      );
+      expect(codeHttpEn).toBe(0);
+      expect(httpOutEn).toContain(".mcp.json");
+      expect(httpOutEn).toMatch(/do not commit/i);
 
       // 3. Existing user files MUST NOT be overwritten or lose a single byte!
       const existingDir = join(tempDir, "existing");
       mkdirSync(join(existingDir, ".cursor"), { recursive: true });
-      mkdirSync(join(existingDir, ".antigravity"), { recursive: true });
+      mkdirSync(join(existingDir, ".agents"), { recursive: true });
 
       const origClaude = '{"mcpServers":{"other":{"command":"custom"}}}\n';
       const origCursor = "// custom user comment\n{}\n";
@@ -242,7 +359,7 @@ describe("P2-04 Protocol, maintenance Skill, client/device auto-fill, and init-c
         "utf8",
       );
       writeFileSync(
-        join(existingDir, ".antigravity", "mcp_config.json"),
+        join(existingDir, ".agents", "mcp_config.json"),
         origAgy,
         "utf8",
       );
@@ -269,7 +386,7 @@ describe("P2-04 Protocol, maintenance Skill, client/device auto-fill, and init-c
       ).toBe(origCursor);
       expect(
         readFileSync(
-          join(existingDir, ".antigravity", "mcp_config.json"),
+          join(existingDir, ".agents", "mcp_config.json"),
           "utf8",
         ),
       ).toBe(origAgy);
@@ -285,7 +402,7 @@ describe("P2-04 Protocol, maintenance Skill, client/device auto-fill, and init-c
         existsSync(
           join(
             existingDir,
-            ".antigravity",
+            ".agents",
             "mcp_config.json.ownbrain.example",
           ),
         ),

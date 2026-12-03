@@ -109,5 +109,5 @@ export const vi: Messages = {
   initClientSkippedExisting:
     "Giữ nguyên file cấu hình {client} có sẵn ({path}). Đã ghi đoạn mẫu cần gộp tại: {examplePath}",
   initClientHttpHint:
-    "Bước tiếp theo: thay <YOUR_OWNBRAIN_TOKEN> bằng token tạo từ `ownbrain token create` (không đưa token lên git).",
+    "Bước tiếp theo: thay <YOUR_OWNBRAIN_TOKEN> bằng token tạo từ `ownbrain token create`. CẢNH BÁO: khi đã điền token thật vào `.mcp.json` (hoặc file cấu hình client), tuyệt đối không commit file đó lên git.",
 };

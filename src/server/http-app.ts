@@ -317,7 +317,10 @@ export function createHttpApp(options: HttpAppOptions): Hono {
     // 5. Stateless per-request MCP server & transport (never caches AuthContext across requests).
     const mcpServer = createOwnBrainMcpServer(
       { adapter: options.adapter, auth, now },
-      { onUnexpectedError },
+      {
+        onUnexpectedError,
+        defaultClient: c.req.header("user-agent"),
+      },
     );
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
