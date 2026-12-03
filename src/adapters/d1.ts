@@ -1,5 +1,6 @@
 import {
   DuplicateMemoryError,
+  type BatchCreateMemoriesResult,
   type CreateDeviceTokenRecord,
   type CreateMemoryRecord,
   type DeviceToken,
@@ -75,9 +76,11 @@ export class D1Adapter implements StorageAdapter {
   }
 
   async init(): Promise<void> {
-    for (const statement of SCHEMA_STATEMENTS) {
-      await this.db.prepare(statement).run();
-    }
+    // Execute all DDL statements in a single D1 batch() call (1 query instead of 11+)
+    // so isolate cold starts consume minimal budget under D1's 50-query free-tier limit.
+    await this.db.batch(
+      SCHEMA_STATEMENTS.map((statement) => this.db.prepare(statement)),
+    );
   }
 
   async close(): Promise<void> {
@@ -114,6 +117,61 @@ export class D1Adapter implements StorageAdapter {
       throw err;
     }
     return { ...record };
+  }
+
+  async createMemoriesBatch(
+    records: readonly CreateMemoryRecord[],
+  ): Promise<BatchCreateMemoriesResult> {
+    if (records.length === 0) {
+      return { imported: 0, skipped: 0 };
+    }
+
+    // Chunk into 200 inserts per atomic D1 batch() call (1 D1 query per chunk):
+    // 5,000 items (max import_memory size) takes only 25 D1 queries (< 50 free-tier limit).
+    const CHUNK_SIZE = 200;
+    const insertSql = `INSERT OR IGNORE INTO memories (
+      id, content, type, scene, priority, device, client,
+      content_normalized, content_hash, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
+    let imported = 0;
+    let skipped = 0;
+
+    for (let offset = 0; offset < records.length; offset += CHUNK_SIZE) {
+      const chunk = records.slice(offset, offset + CHUNK_SIZE);
+      const statements: D1PreparedStatementLike[] = [
+        this.db.prepare("SELECT COUNT(*) AS total FROM memories"),
+        ...chunk.map((record) =>
+          this.db
+            .prepare(insertSql)
+            .bind(
+              record.id,
+              record.content,
+              record.type,
+              record.scene,
+              record.priority,
+              record.device,
+              record.client,
+              record.content_normalized,
+              record.content_hash,
+              record.created_at,
+              record.updated_at,
+            ),
+        ),
+        this.db.prepare("SELECT COUNT(*) AS total FROM memories"),
+      ];
+
+      const results = await this.db.batch<SqlRow>(statements);
+      const beforeTotal = Number(results[0]?.results[0]?.total ?? 0);
+      const afterTotal = Number(
+        results[results.length - 1]?.results[0]?.total ?? beforeTotal,
+      );
+      const chunkImported = Math.max(0, afterTotal - beforeTotal);
+      imported += chunkImported;
+      skipped += chunk.length - chunkImported;
+    }
+
+    return { imported, skipped };
   }
 
   async getMemoryById(id: string): Promise<Memory | null> {

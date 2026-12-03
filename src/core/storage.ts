@@ -121,6 +121,11 @@ export interface MemoryStats {
   byDevice: Record<string, number>;
 }
 
+export interface BatchCreateMemoriesResult {
+  imported: number;
+  skipped: number;
+}
+
 export type CreateDeviceTokenRecord = DeviceToken;
 
 /**
@@ -140,6 +145,13 @@ export interface StorageAdapter {
 
   /** Inserts a memory; throws `DuplicateMemoryError` on `UNIQUE(scene, content_hash)` violation. */
   createMemory(record: CreateMemoryRecord): Promise<Memory>;
+  /**
+   * Bulk-inserts memories while skipping `UNIQUE(scene, content_hash)` duplicates.
+   * Uses `D1.batch()` on Cloudflare D1 so large imports stay well below the 50-query free-tier limit.
+   */
+  createMemoriesBatch(
+    records: readonly CreateMemoryRecord[],
+  ): Promise<BatchCreateMemoriesResult>;
   getMemoryById(id: string): Promise<Memory | null>;
   findMemoryByHash(scene: string, contentHash: string): Promise<Memory | null>;
   searchMemories(query: SearchMemoriesQuery): Promise<MemorySearchResult[]>;

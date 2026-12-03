@@ -20,7 +20,7 @@ import {
   memoryStatusInputSchema,
 } from "./schemas.js";
 import { assertNoSecret, checkSecret } from "./secret-guard.js";
-import { DuplicateMemoryError } from "./storage.js";
+import type { CreateMemoryRecord } from "./storage.js";
 import type { ExportFormat, Memory, StorageDriver } from "./types.js";
 
 export const EXPORT_FORMAT_VERSION = 1 as const;
@@ -285,10 +285,11 @@ export async function importMemoryTool(
   const input = importMemoryInputSchema.parse(rawInput);
 
   const nowIso = (ctx.now ?? (() => new Date()))().toISOString();
-  let imported = 0;
-  let skipped = 0;
+  let inBatchSkipped = 0;
   let blocked = 0;
   const blockedItems: ImportBlockedItem[] = [];
+  const seenKeys = new Set<string>();
+  const candidates: CreateMemoryRecord[] = [];
 
   for (let index = 0; index < input.memories.length; index++) {
     const item = input.memories[index]!;
@@ -303,18 +304,16 @@ export async function importMemoryTool(
     assertSceneAccess(ctx.auth, item.scene);
 
     const contentHash = await computeContentHash(item.content);
-    const existing = await ctx.adapter.findMemoryByHash(
-      item.scene,
-      contentHash,
-    );
-    if (existing) {
-      skipped++;
+    const dedupKey = `${item.scene}\u0000${contentHash}`;
+    if (seenKeys.has(dedupKey)) {
+      inBatchSkipped++;
       continue;
     }
+    seenKeys.add(dedupKey);
 
     const createdAt = item.created_at ?? nowIso;
     const updatedAt = item.updated_at ?? createdAt;
-    const record: Memory = {
+    candidates.push({
       id: createMemoryId(),
       content: item.content,
       type: item.type,
@@ -326,24 +325,15 @@ export async function importMemoryTool(
       content_hash: contentHash,
       created_at: createdAt,
       updated_at: updatedAt,
-    };
-
-    try {
-      await ctx.adapter.createMemory(record);
-      imported++;
-    } catch (err) {
-      if (err instanceof DuplicateMemoryError) {
-        skipped++;
-      } else {
-        throw err;
-      }
-    }
+    });
   }
+
+  const batchResult = await ctx.adapter.createMemoriesBatch(candidates);
 
   return {
     total: input.memories.length,
-    imported,
-    skipped,
+    imported: batchResult.imported,
+    skipped: inBatchSkipped + batchResult.skipped,
     blocked,
     blocked_items: blockedItems,
   };

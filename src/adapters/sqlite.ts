@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   DuplicateMemoryError,
+  type BatchCreateMemoriesResult,
   type CreateDeviceTokenRecord,
   type CreateMemoryRecord,
   type DeviceToken,
@@ -205,6 +206,52 @@ export class SQLiteAdapter implements StorageAdapter {
       throw err;
     }
     return { ...record };
+  }
+
+  async createMemoriesBatch(
+    records: readonly CreateMemoryRecord[],
+  ): Promise<BatchCreateMemoriesResult> {
+    if (records.length === 0) {
+      return { imported: 0, skipped: 0 };
+    }
+    const db = this.requireDb();
+    const stmt = db.prepare(
+      `INSERT OR IGNORE INTO memories (
+        id, content, type, scene, priority, device, client,
+        content_normalized, content_hash, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    let imported = 0;
+    let skipped = 0;
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      for (const record of records) {
+        const info = stmt.run(
+          record.id,
+          record.content,
+          record.type,
+          record.scene,
+          record.priority,
+          record.device,
+          record.client,
+          record.content_normalized,
+          record.content_hash,
+          record.created_at,
+          record.updated_at,
+        );
+        if (Number(info.changes) > 0) {
+          imported++;
+        } else {
+          skipped++;
+        }
+      }
+      db.exec("COMMIT;");
+    } catch (err) {
+      db.exec("ROLLBACK;");
+      throw err;
+    }
+    return { imported, skipped };
   }
 
   async getMemoryById(id: string): Promise<Memory | null> {

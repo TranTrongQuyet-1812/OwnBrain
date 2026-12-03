@@ -178,6 +178,59 @@ export function runStorageAdapterContractTests(
       ).rejects.toBeInstanceOf(DuplicateMemoryError);
     });
 
+    it("supports createMemoriesBatch with duplicate skipping and FTS5 sync", async () => {
+      await adapter.createMemory(
+        makeMemory({
+          id: "batch_existing",
+          content: "Ký ức đã tồn tại sẵn trong dự án",
+          scene: "BatchScene",
+          content_hash: "batch_hash_dup",
+        }),
+      );
+
+      const batchResult = await adapter.createMemoriesBatch([
+        makeMemory({
+          id: "batch_dup_db",
+          content: "Ký ức đã tồn tại sẵn trong dự án",
+          scene: "BatchScene",
+          content_hash: "batch_hash_dup",
+        }),
+        makeMemory({
+          id: "batch_new_1",
+          content: "Quyết định dùng batch insert cho Cloudflare D1",
+          scene: "BatchScene",
+          content_hash: "batch_hash_1",
+        }),
+        makeMemory({
+          id: "batch_dup_in_batch",
+          content: "Quyết định dùng batch insert cho Cloudflare D1",
+          scene: "BatchScene",
+          content_hash: "batch_hash_1",
+        }),
+        makeMemory({
+          id: "batch_new_2",
+          content: "Cấu trúc migration tách riêng từng phiên bản",
+          scene: "OtherBatch",
+          content_hash: "batch_hash_2",
+        }),
+      ]);
+
+      expect(batchResult).toEqual({ imported: 2, skipped: 2 });
+      expect(await adapter.getMemoryById("batch_new_1")).not.toBeNull();
+      expect(await adapter.getMemoryById("batch_new_2")).not.toBeNull();
+      expect(await adapter.getMemoryById("batch_dup_db")).toBeNull();
+      expect(await adapter.getMemoryById("batch_dup_in_batch")).toBeNull();
+
+      // FTS5 triggers must index batch-inserted records cleanly.
+      const ftsHits = await adapter.searchMemories({
+        query: "batch insert Cloudflare",
+        scene: "BatchScene",
+        allowedScenes: ["*"],
+        limit: 5,
+      });
+      expect(ftsHits.some((hit) => hit.memory.id === "batch_new_1")).toBe(true);
+    });
+
     it("searches Vietnamese accented, unaccented, and đ/Đ via FTS5 and keeps index in sync", async () => {
       await adapter.createMemory(
         makeMemory({

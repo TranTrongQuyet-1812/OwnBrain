@@ -279,4 +279,239 @@ describe("P3-02 Cloudflare Workers entry, wrangler.toml, rate limiting, and safe
       retryAfterSeconds: 60,
     });
   });
+
+  it("keeps D1 query count well below Cloudflare's 50-query free-tier limit when initializing and importing 300 memories via MCP and REST", async () => {
+    const rawShim = await createInMemoryD1Shim();
+    let d1QueryCount = 0;
+
+    // Count every single direct execution (first/all/run) AND every batch() call as 1 D1 query,
+    // matching Cloudflare D1's 50-query-per-Worker-invocation limit.
+    const countingDb: D1DatabaseLike = {
+      prepare(query: string) {
+        const wrapStmt = (stmt: D1PreparedStatementLike): D1PreparedStatementLike => ({
+          bind(...values: unknown[]) {
+            return wrapStmt(stmt.bind(...values));
+          },
+          async first<T>() {
+            d1QueryCount++;
+            return stmt.first<T>();
+          },
+          async all<T>() {
+            d1QueryCount++;
+            return stmt.all<T>();
+          },
+          async run() {
+            d1QueryCount++;
+            return stmt.run();
+          },
+        });
+        return wrapStmt(rawShim.db.prepare(query));
+      },
+      async batch(statements) {
+        d1QueryCount++;
+        // Call underlying raw statements directly so batch counts as 1 D1 query total
+        const results = [];
+        for (const stmt of statements) {
+          // Unwrap via running rawShim? Wait: statements passed here are wrapped,
+          // so compensate by subtracting the inner increment per statement.
+          const before = d1QueryCount;
+          const res = await stmt.all();
+          d1QueryCount = before;
+          results.push(res);
+        }
+        return results as never;
+      },
+    };
+
+    try {
+      const { D1Adapter } = await import("../src/adapters/d1.js");
+      const d1Adapter = new D1Adapter(countingDb);
+
+      // 1. Cold-start init() should use a single batch() query (1, not 11+)
+      d1QueryCount = 0;
+      await d1Adapter.init();
+      expect(d1QueryCount).toBeLessThanOrEqual(2);
+
+      const { token: adminToken } = await createDeviceToken(d1Adapter, {
+        name: "batch-import-admin",
+        allowed_scenes: ["*"],
+        permissions: "admin",
+      });
+
+      const mockRl = createMockCloudflareRateLimiter(10);
+      const worker = createWorkerHandler({ onPublicWarning: () => {} });
+      const env: WorkerEnv = {
+        DB: countingDb,
+        AUTH_RATE_LIMITER: mockRl.binding,
+        OWNBRAIN_PUBLIC: "true",
+      };
+
+      const secretVal = ["ghp", "1234567890abcdef1234567890abcdef1234"].join("_");
+      // 300 items: 290 unique valid + 9 in-payload duplicates + 1 secret blocked
+      const mcpMemories = [
+        ...Array.from({ length: 290 }, (_, i) => ({
+          content: `MCP batch memory number ${i + 1}`,
+          scene: "OwnBrain",
+          type: "fact",
+        })),
+        ...Array.from({ length: 9 }, (_, i) => ({
+          content: `MCP batch memory number ${i + 1}`,
+          scene: "OwnBrain",
+          type: "fact",
+        })),
+        {
+          content: `Blocked secret ${secretVal}`,
+          scene: "OwnBrain",
+          type: "fact",
+        },
+      ];
+
+      // 2. Import 300 memories via MCP POST /mcp -> must stay well under 50 D1 queries!
+      d1QueryCount = 0;
+      const mcpRes = await worker.fetch(
+        new Request("https://worker.example.com/mcp", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: {
+              name: "import_memory",
+              arguments: { version: 1, memories: mcpMemories },
+            },
+          }),
+        }),
+        env,
+      );
+      expect(mcpRes.status).toBe(200);
+      const mcpPayload = (await mcpRes.json()) as {
+        result: { content: Array<{ text: string }> };
+      };
+      const mcpImport = JSON.parse(mcpPayload.result.content[0]!.text) as {
+        total: number;
+        imported: number;
+        skipped: number;
+        blocked: number;
+      };
+      expect(mcpImport).toMatchObject({
+        total: 300,
+        imported: 290,
+        skipped: 9,
+        blocked: 1,
+      });
+      expect(d1QueryCount).toBeLessThanOrEqual(15);
+
+      // 3. Import 300 memories via REST POST /api/import (100 already in DB + 200 new) -> well under 50 D1 queries!
+      const restMemories = [
+        ...Array.from({ length: 100 }, (_, i) => ({
+          content: `MCP batch memory number ${i + 1}`,
+          scene: "OwnBrain",
+          type: "fact",
+        })),
+        ...Array.from({ length: 200 }, (_, i) => ({
+          content: `REST batch memory number ${i + 1}`,
+          scene: "Work",
+          type: "decision",
+        })),
+      ];
+
+      d1QueryCount = 0;
+      const restRes = await worker.fetch(
+        new Request("https://worker.example.com/api/import", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({ version: 1, memories: restMemories }),
+        }),
+        env,
+      );
+      expect(restRes.status).toBe(200);
+      const restImport = (await restRes.json()) as {
+        total: number;
+        imported: number;
+        skipped: number;
+        blocked: number;
+      };
+      expect(restImport).toMatchObject({
+        total: 300,
+        imported: 200,
+        skipped: 100,
+        blocked: 0,
+      });
+      expect(d1QueryCount).toBeLessThanOrEqual(15);
+    } finally {
+      await rawShim.close();
+    }
+  });
+
+  it("fails closed (503) in public mode when AUTH_RATE_LIMITER binding is missing, and reuses fallback limiter with warning in non-public mode", async () => {
+    const { db, close } = await createInMemoryD1Shim();
+    try {
+      const warnings: string[] = [];
+      const worker = createWorkerHandler({
+        onPublicWarning: (msg) => warnings.push(msg),
+      });
+
+      // Public mode without AUTH_RATE_LIMITER MUST refuse requests with 503
+      const publicEnvNoRl: WorkerEnv = {
+        DB: db,
+        OWNBRAIN_PUBLIC: "true",
+      };
+      const publicRes = await worker.fetch(
+        new Request("https://worker.example.com/mcp", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer ob_wrong_token",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        }),
+        publicEnvNoRl,
+      );
+      expect(publicRes.status).toBe(503);
+      expect(
+        warnings.some((w) => /AUTH_RATE_LIMITER/i.test(w)),
+      ).toBe(true);
+
+      // Non-public local dev mode without AUTH_RATE_LIMITER logs warning and persists fallback limiter across requests
+      const devWarnings: string[] = [];
+      const devWorker = createWorkerHandler({
+        onPublicWarning: (msg) => devWarnings.push(msg),
+      });
+      const devEnvNoRl: WorkerEnv = {
+        DB: db,
+        OWNBRAIN_PUBLIC: "false",
+      };
+      const statuses: number[] = [];
+      for (let i = 0; i < 11; i++) {
+        const res = await devWorker.fetch(
+          new Request("http://127.0.0.1:8787/mcp", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "CF-Connecting-IP": "198.51.100.99",
+              Authorization: "Bearer ob_wrong_token",
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: i, method: "tools/list" }),
+          }),
+          devEnvNoRl,
+        );
+        statuses.push(res.status);
+      }
+      expect(statuses.slice(0, 10)).toEqual(Array(10).fill(401));
+      expect(statuses[10]).toBe(429);
+      expect(
+        devWarnings.some((w) => /AUTH_RATE_LIMITER/i.test(w)),
+      ).toBe(true);
+    } finally {
+      await close();
+    }
+  });
 });
