@@ -1,0 +1,40 @@
+# OwnBrain default Docker Compose (localhost-only, NO public port exposed).
+#
+# SECURITY NOTE:
+# OwnBrain serves unencrypted HTTP. Binding OWNBRAIN_HOST=0.0.0.0 inside the
+# container is ONLY safe because the host mapping below binds strictly to
+# 127.0.0.1 (localhost). Never publish port 3777 directly to 0.0.0.0 / internet;
+# use Tailscale (docker-compose.tailscale.yml) or Cloudflare Tunnel
+# (docker-compose.tunnel.yml) for remote HTTPS access.
+
+services:
+  ownbrain:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ownbrain:local
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      OWNBRAIN_HOST: "0.0.0.0"
+      OWNBRAIN_PORT: "3777"
+      OWNBRAIN_DB_PATH: "/data/brain.db"
+      OWNBRAIN_LANG: "${OWNBRAIN_LANG:-en}"
+      OWNBRAIN_ALLOWED_ORIGINS: "${OWNBRAIN_ALLOWED_ORIGINS:-}"
+      OWNBRAIN_PUBLIC: "${OWNBRAIN_PUBLIC:-false}"
+    ports:
+      - "127.0.0.1:${OWNBRAIN_PORT:-3777}:3777"
+    volumes:
+      - ownbrain_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  ownbrain_data:

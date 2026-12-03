@@ -1,0 +1,62 @@
+# OwnBrain + Tailscale sidecar (private Tailnet HTTPS, ZERO public host ports).
+#
+# Usage:
+#   docker compose -f docker-compose.tailscale.yml up -d
+#
+# SECURITY NOTES:
+# - OwnBrain listens ONLY on 127.0.0.1:3777 inside the shared Tailscale pod network.
+# - Tailscale Serve terminates HTTPS inside your private Tailnet (`https://<node>.<tailnet>.ts.net/mcp`).
+# - If you explicitly enable Tailscale Funnel (public internet exposure), you MUST set
+#   OWNBRAIN_PUBLIC=true in `.env` so public security warnings are active, and use
+#   scoped, expiring non-admin tokens on shared/untrusted devices.
+
+services:
+  tailscale:
+    image: tailscale/tailscale:stable
+    hostname: "${TS_HOSTNAME:-ownbrain}"
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TS_AUTHKEY: "${TS_AUTHKEY:?Set TS_AUTHKEY in .env}"
+      TS_STATE_DIR: "/var/lib/tailscale"
+      TS_SERVE_CONFIG: "/config/tailscale-serve.json"
+      TS_USERSPACE: "true"
+    volumes:
+      - tailscale_state:/var/lib/tailscale
+      - ./deploy/tailscale-serve.json:/config/tailscale-serve.json:ro
+
+  ownbrain:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ownbrain:local
+    restart: unless-stopped
+    network_mode: service:tailscale
+    depends_on:
+      - tailscale
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      OWNBRAIN_HOST: "127.0.0.1"
+      OWNBRAIN_PORT: "3777"
+      OWNBRAIN_DB_PATH: "/data/brain.db"
+      OWNBRAIN_LANG: "${OWNBRAIN_LANG:-en}"
+      OWNBRAIN_ALLOWED_ORIGINS: "${OWNBRAIN_ALLOWED_ORIGINS:-}"
+      # Keep false for private Tailnet Serve; set OWNBRAIN_PUBLIC=true in .env if enabling Funnel.
+      OWNBRAIN_PUBLIC: "${OWNBRAIN_PUBLIC:-false}"
+    volumes:
+      - ownbrain_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  ownbrain_data:
+  tailscale_state:

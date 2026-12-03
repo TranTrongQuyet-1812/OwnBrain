@@ -1,0 +1,67 @@
+# OwnBrain + Cloudflare Tunnel (outbound-only HTTPS 443, ZERO public host ports).
+#
+# Usage:
+#   docker compose -f docker-compose.tunnel.yml up -d
+#
+# SECURITY WARNING / CẢNH BÁO BẢO MẬT (PUBLIC MODE):
+# - Cloudflare Tunnel exposes your OwnBrain MCP endpoint to the public internet over HTTPS.
+# - OWNBRAIN_PUBLIC=true is forced on so public-exposure warnings are always shown.
+# - Anyone with a leaked token can access memories within that token's scope; Cloudflare
+#   terminates TLS; Secret Guard cannot detect every secret.
+# - Never use an `admin` token on shared/school/work computers; issue short-lived scoped tokens.
+# - OwnBrain speaks unencrypted HTTP only on the internal Docker bridge network (`ownbrain:3777`),
+#   never published to host ports.
+
+services:
+  ownbrain:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ownbrain:local
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      OWNBRAIN_HOST: "0.0.0.0"
+      OWNBRAIN_PORT: "3777"
+      OWNBRAIN_DB_PATH: "/data/brain.db"
+      OWNBRAIN_LANG: "${OWNBRAIN_LANG:-en}"
+      OWNBRAIN_ALLOWED_ORIGINS: "${OWNBRAIN_ALLOWED_ORIGINS:-}"
+      OWNBRAIN_PUBLIC: "true"
+    volumes:
+      - ownbrain_data:/data
+    networks:
+      - ownbrain_tunnel
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    depends_on:
+      - ownbrain
+    command: tunnel --no-autoupdate run
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN:?Set CLOUDFLARE_TUNNEL_TOKEN in .env}"
+    networks:
+      - ownbrain_tunnel
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+networks:
+  ownbrain_tunnel:
+    driver: bridge
+
+volumes:
+  ownbrain_data:
