@@ -292,9 +292,11 @@ export async function importMemoryTool(
   let inBatchSkipped = 0;
   let blocked = 0;
   const blockedItems: ImportBlockedItem[] = [];
-  const seenKeys = new Set<string>();
+  const seenKeys = new Map<string, string>();
   const sourceIdMap = new Map<string, string>();
+  const blockedSourceIds = new Set<string>();
   const pendingCandidates: Array<{
+    sourceId?: string;
     record: CreateMemoryRecord;
     rawSupersededBy: string | null;
   }> = [];
@@ -306,6 +308,9 @@ export async function importMemoryTool(
     if (secretReason !== null) {
       blocked++;
       blockedItems.push({ index, reason: secretReason });
+      if (item.id) {
+        blockedSourceIds.add(item.id);
+      }
       continue;
     }
 
@@ -313,13 +318,17 @@ export async function importMemoryTool(
 
     const contentHash = await computeContentHash(item.content);
     const dedupKey = `${item.scene}\u0000${contentHash}`;
-    if (seenKeys.has(dedupKey)) {
+    const existingWinnerId = seenKeys.get(dedupKey);
+    if (existingWinnerId !== undefined) {
       inBatchSkipped++;
+      if (item.id) {
+        sourceIdMap.set(item.id, existingWinnerId);
+      }
       continue;
     }
-    seenKeys.add(dedupKey);
 
     const newId = createMemoryId();
+    seenKeys.set(dedupKey, newId);
     if (item.id) {
       sourceIdMap.set(item.id, newId);
     }
@@ -327,6 +336,7 @@ export async function importMemoryTool(
     const createdAt = item.created_at ?? nowIso;
     const updatedAt = item.updated_at ?? createdAt;
     pendingCandidates.push({
+      sourceId: item.id,
       record: {
         id: newId,
         content: item.content,
@@ -345,19 +355,82 @@ export async function importMemoryTool(
     });
   }
 
-  // Remap exported `superseded_by` references onto newly assigned IDs in-memory (0 extra DB queries).
-  const candidates: CreateMemoryRecord[] = pendingCandidates.map(
-    ({ record, rawSupersededBy }) => {
-      const remapped =
-        rawSupersededBy !== null
-          ? (sourceIdMap.get(rawSupersededBy) ?? rawSupersededBy)
-          : null;
-      return {
-        ...record,
-        superseded_by: remapped === record.id ? null : remapped,
-      };
-    },
-  );
+  // Resolve superseded_by targets safely (zero extra queries when no superseded_by links exist):
+  // 1. If a referenced replacement in the batch already exists in DB (will be skipped as duplicate),
+  //    remap superseded_by to the existing DB record's real ID instead of an uninserted new ID.
+  // 2. If a referenced replacement is missing from both batch and DB (e.g. filtered by scene or
+  //    blocked by Secret Guard), import the item as active (`superseded_by: null`) rather than hidden.
+  const referencedSourceIds = new Set<string>();
+  for (const entry of pendingCandidates) {
+    if (entry.rawSupersededBy !== null) {
+      referencedSourceIds.add(entry.rawSupersededBy);
+    }
+  }
+
+  if (referencedSourceIds.size > 0) {
+    // Check in-batch items that are referenced by some superseded_by link to see if they already exist in DB.
+    for (const entry of pendingCandidates) {
+      if (entry.sourceId && referencedSourceIds.has(entry.sourceId)) {
+        const existingInDb = await ctx.adapter.findMemoryByHash(
+          entry.record.scene,
+          entry.record.content_hash,
+        );
+        if (existingInDb) {
+          sourceIdMap.set(entry.sourceId, existingInDb.id);
+        }
+      }
+    }
+  }
+
+  // External references not present in the batch: verify they exist in DB and are active.
+  const validExternalTargets = new Map<string, string>();
+  for (const refId of referencedSourceIds) {
+    if (sourceIdMap.has(refId) || blockedSourceIds.has(refId)) {
+      continue;
+    }
+    const existingRef = await ctx.adapter.getMemoryById(refId);
+    if (existingRef && existingRef.superseded_by === null) {
+      validExternalTargets.set(refId, existingRef.id);
+    }
+  }
+
+  // First pass: map every candidate's superseded_by to a verified target ID (or null).
+  const mappedNext = new Map<string, string | null>();
+  const batchIds = new Set(pendingCandidates.map((e) => e.record.id));
+  for (const entry of pendingCandidates) {
+    let targetId: string | null = null;
+    if (entry.rawSupersededBy !== null && !blockedSourceIds.has(entry.rawSupersededBy)) {
+      if (sourceIdMap.has(entry.rawSupersededBy)) {
+        targetId = sourceIdMap.get(entry.rawSupersededBy)!;
+      } else if (validExternalTargets.has(entry.rawSupersededBy)) {
+        targetId = validExternalTargets.get(entry.rawSupersededBy)!;
+      }
+    }
+    if (targetId === entry.record.id) {
+      targetId = null;
+    }
+    mappedNext.set(entry.record.id, targetId);
+  }
+
+  // Second pass: break any cycles within the imported JSON so no imported records vanish silently.
+  for (const entry of pendingCandidates) {
+    const startId = entry.record.id;
+    const visited = new Set<string>([startId]);
+    let cursor = mappedNext.get(startId) ?? null;
+    while (cursor !== null && batchIds.has(cursor)) {
+      if (visited.has(cursor)) {
+        mappedNext.set(startId, null);
+        break;
+      }
+      visited.add(cursor);
+      cursor = mappedNext.get(cursor) ?? null;
+    }
+  }
+
+  const candidates: CreateMemoryRecord[] = pendingCandidates.map((entry) => ({
+    ...entry.record,
+    superseded_by: mappedNext.get(entry.record.id) ?? null,
+  }));
 
   const batchResult = await ctx.adapter.createMemoriesBatch(candidates);
 

@@ -531,10 +531,16 @@ export class SQLiteAdapter implements StorageAdapter {
     const db = this.requireDb();
     db.exec("BEGIN IMMEDIATE");
     try {
-      // Clear any superseded_by links pointing to the deleted replacement so old memories do not stay orphaned.
+      // Relink any memories that pointed to the deleted record onto its own replacement
+      // (so deleting B in A -> B -> C relinks A -> C; deleting head C restores A/B to NULL).
       db.prepare(
-        "UPDATE memories SET superseded_by = NULL WHERE superseded_by = ?",
-      ).run(id);
+        `UPDATE memories
+         SET superseded_by = CASE
+           WHEN (SELECT superseded_by FROM memories WHERE id = ?) = id THEN NULL
+           ELSE (SELECT superseded_by FROM memories WHERE id = ?)
+         END
+         WHERE superseded_by = ?`,
+      ).run(id, id, id);
       const info = db.prepare("DELETE FROM memories WHERE id = ?").run(id);
       db.exec("COMMIT");
       return Number(info.changes) > 0;

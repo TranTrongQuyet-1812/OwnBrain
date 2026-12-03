@@ -15,6 +15,7 @@ import {
   getPersonaTool,
   importMemoryInputSchema,
   importMemoryTool,
+  InvalidSupersedeError,
   listMemoriesInputSchema,
   listMemoriesTool,
   MemoryNotFoundError,
@@ -61,7 +62,8 @@ function toSafeToolError(
     err instanceof AuthorizationError ||
     err instanceof SecretDetectedError ||
     err instanceof DuplicateMemoryError ||
-    err instanceof MemoryNotFoundError
+    err instanceof MemoryNotFoundError ||
+    err instanceof InvalidSupersedeError
   ) {
     return {
       isError: true,

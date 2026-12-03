@@ -432,13 +432,19 @@ export class D1Adapter implements StorageAdapter {
   }
 
   async deleteMemory(id: string): Promise<boolean> {
-    // Atomically clear dangling superseded_by references and delete the target row in 1 D1 batch query.
+    // Atomically relink superseded_by chains (A -> B -> C becomes A -> C when deleting B;
+    // deleting head C clears superseded_by to NULL) and delete the target row in 1 D1 batch query.
     const [, deleteRes] = await this.db.batch<SqlRow>([
       this.db
         .prepare(
-          "UPDATE memories SET superseded_by = NULL WHERE superseded_by = ?",
+          `UPDATE memories
+           SET superseded_by = CASE
+             WHEN (SELECT superseded_by FROM memories WHERE id = ?) = id THEN NULL
+             ELSE (SELECT superseded_by FROM memories WHERE id = ?)
+           END
+           WHERE superseded_by = ?`,
         )
-        .bind(id),
+        .bind(id, id, id),
       this.db
         .prepare("DELETE FROM memories WHERE id = ? RETURNING id")
         .bind(id),

@@ -13,6 +13,7 @@ import {
   forgetMemoryTool,
   getPersonaTool,
   importMemoryTool,
+  InvalidSupersedeError,
   listMemoriesTool,
   MemoryNotFoundError,
   memoryStatusTool,
@@ -99,6 +100,9 @@ function mapCoreErrorToResponse(
   }
   if (err instanceof MemoryNotFoundError) {
     return jsonResponse(404, { error: err.message, code: err.code });
+  }
+  if (err instanceof InvalidSupersedeError) {
+    return jsonResponse(400, { error: err.message, code: err.code });
   }
   if (err instanceof AuthError) {
     return jsonResponse(400, { error: err.message, code: err.code });

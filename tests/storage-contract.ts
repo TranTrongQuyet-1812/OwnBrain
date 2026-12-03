@@ -1,7 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  createLocalStdioAuthContext,
   DuplicateMemoryError,
+  forgetMemoryTool,
+  importMemoryTool,
+  listMemoriesTool,
   normalizeForSearch,
+  recallTool,
+  rememberTool,
+  updateMemoryTool,
   type CreateDeviceTokenRecord,
   type CreateMemoryRecord,
   type StorageAdapter,
@@ -931,6 +938,224 @@ export function runStorageAdapterContractTests(
       });
       expect(afterDeleteList.total).toBe(1);
       expect(afterDeleteList.items.map((m) => m.id)).toEqual([oldRec.id]);
+    });
+
+    it("relinks superseded_by chain when deleting a middle memory (MySQL -> SQLite -> Postgres)", async () => {
+      const ctx = {
+        adapter,
+        auth: createLocalStdioAuthContext(),
+        now: () => new Date("2026-12-04T10:00:00.000Z"),
+      };
+      const mysql = await rememberTool(ctx, {
+        content: "Database choice: MySQL 8",
+        type: "decision",
+        scene: "ChainScene",
+      });
+      const sqlite = await rememberTool(ctx, {
+        content: "Database choice: SQLite WAL",
+        type: "decision",
+        scene: "ChainScene",
+        supersedes: mysql.id,
+      });
+      const postgres = await rememberTool(ctx, {
+        content: "Database choice: Postgres 17",
+        type: "decision",
+        scene: "ChainScene",
+        supersedes: sqlite.id,
+      });
+
+      // Delete the middle node (SQLite): MySQL must relink to Postgres, NOT revive alongside Postgres!
+      await forgetMemoryTool(ctx, { id: sqlite.id });
+
+      const mysqlAfter = await adapter.getMemoryById(mysql.id);
+      expect(mysqlAfter?.superseded_by).toBe(postgres.id);
+
+      const activeList = await listMemoriesTool(ctx, { scene: "ChainScene" });
+      expect(activeList.total).toBe(1);
+      expect(activeList.items.map((i) => i.id)).toEqual([postgres.id]);
+
+      const activeRecall = await recallTool(ctx, {
+        query: "Database choice",
+        scene: "ChainScene",
+      });
+      expect(activeRecall.items.map((i) => i.id)).toEqual([postgres.id]);
+
+      // Deleting the final node (Postgres) now restores MySQL to active
+      await forgetMemoryTool(ctx, { id: postgres.id });
+      const mysqlRestored = await adapter.getMemoryById(mysql.id);
+      expect(mysqlRestored?.superseded_by).toBeNull();
+    });
+
+    it("rejects circular or inactive-target superseding so active memories never vanish", async () => {
+      const ctx = {
+        adapter,
+        auth: createLocalStdioAuthContext(),
+        now: () => new Date("2026-12-04T10:00:00.000Z"),
+      };
+      const a = await rememberTool(ctx, {
+        content: "Option A for job queue",
+        type: "decision",
+        scene: "CycleScene",
+      });
+      const b = await rememberTool(ctx, {
+        content: "Option B for job queue",
+        type: "decision",
+        scene: "CycleScene",
+        supersedes: a.id,
+      });
+      const c = await rememberTool(ctx, {
+        content: "Option C for job queue",
+        type: "decision",
+        scene: "CycleScene",
+        supersedes: b.id,
+      });
+
+      // Direct 2-node cycle (B -> A when A is already superseded) MUST be rejected
+      await expect(
+        updateMemoryTool(ctx, { id: b.id, superseded_by: a.id }),
+      ).rejects.toMatchObject({ code: "INVALID_SUPERSEDE" });
+
+      // 3-node cycle (C -> A when A is already superseded) MUST be rejected
+      await expect(
+        updateMemoryTool(ctx, { id: c.id, superseded_by: a.id }),
+      ).rejects.toMatchObject({ code: "INVALID_SUPERSEDE" });
+
+      // Pointing C to inactive B MUST also be rejected
+      await expect(
+        updateMemoryTool(ctx, { id: c.id, superseded_by: b.id }),
+      ).rejects.toMatchObject({ code: "INVALID_SUPERSEDE" });
+
+      // C remains active and visible
+      const activeList = await listMemoriesTool(ctx, { scene: "CycleScene" });
+      expect(activeList.total).toBe(1);
+      expect(activeList.items.map((i) => i.id)).toEqual([c.id]);
+    });
+
+    it("resolves import superseded_by safely when replacement is missing, blocked by Secret Guard, or skipped as duplicate", async () => {
+      const ctx = {
+        adapter,
+        auth: createLocalStdioAuthContext(),
+        now: () => new Date("2026-12-04T10:00:00.000Z"),
+      };
+
+      // Pre-existing active record in DB that will cause a duplicate skip during import
+      const existingReplacement = await rememberTool(ctx, {
+        content: "Production DB is SQLite with WAL",
+        type: "decision",
+        scene: "ImportSup",
+      });
+
+      const importRes = await importMemoryTool(ctx, {
+        version: 1,
+        memories: [
+          // 1. Replacement missing from file & DB (e.g. filtered by scene export) -> must import as active (null)
+          {
+            id: "src_missing_old",
+            content: "Old staging config pointing to filtered scene",
+            type: "decision",
+            scene: "ImportSup",
+            superseded_by: "src_not_in_file_or_db",
+          },
+          // 2. Replacement blocked by Secret Guard in the same batch -> old must import as active (null)
+          {
+            id: "src_secret_old",
+            content: "Old webhook setup before secret rotation",
+            type: "decision",
+            scene: "ImportSup",
+            superseded_by: "src_secret_new",
+          },
+          {
+            id: "src_secret_new",
+            content: "New webhook with token ghp_abcdefghijklmnopqrstuvwxyz1234567890",
+            type: "decision",
+            scene: "ImportSup",
+          },
+          // 3. Replacement already exists in DB (duplicate skipped) -> old must point to existingReplacement.id!
+          {
+            id: "src_dup_old",
+            content: "Production DB was MySQL 5.7",
+            type: "decision",
+            scene: "ImportSup",
+            superseded_by: "src_dup_new",
+          },
+          {
+            id: "src_dup_new",
+            content: "Production DB is SQLite with WAL",
+            type: "decision",
+            scene: "ImportSup",
+          },
+        ],
+      });
+
+      expect(importRes.imported).toBe(3);
+      expect(importRes.skipped).toBe(1);
+      expect(importRes.blocked).toBe(1);
+
+      // Active memories in ImportSup must be: existingReplacement, src_missing_old, src_secret_old (3 total)
+      const activeList = await listMemoriesTool(ctx, { scene: "ImportSup" });
+      expect(activeList.total).toBe(3);
+      expect(
+        activeList.items.some((m) => m.content.includes("filtered scene")),
+      ).toBe(true);
+      expect(
+        activeList.items.some((m) => m.content.includes("Old webhook setup")),
+      ).toBe(true);
+      expect(
+        activeList.items.some((m) => m.content.includes("MySQL 5.7")),
+      ).toBe(false);
+
+      // Verify src_dup_old actually points to the real existingReplacement.id in DB
+      const allList = await listMemoriesTool(ctx, {
+        scene: "ImportSup",
+        include_superseded: true,
+      });
+      const dupOld = allList.items.find((m) => m.content.includes("MySQL 5.7"));
+      expect(dupOld?.superseded_by).toBe(existingReplacement.id);
+    });
+
+    it("applies a minimum similarity threshold (no single-word 'dùng' noise) and truncates long similar_memories suggestions", async () => {
+      const ctx = {
+        adapter,
+        auth: createLocalStdioAuthContext(),
+        now: () => new Date("2026-12-04T10:00:00.000Z"),
+      };
+
+      // 1. Two completely unrelated notes sharing ONLY the generic word "dùng" -> MUST NOT suggest
+      await rememberTool(ctx, {
+        content: "Tôi dùng bàn phím cơ Keychron gõ code hàng ngày",
+        type: "persona",
+        scene: "General",
+      });
+      const unrelatedRes = await rememberTool(ctx, {
+        content: "Server production dùng Nginx làm reverse proxy",
+        type: "project",
+        scene: "Infra",
+      });
+      expect(unrelatedRes.similar_memories).toBeUndefined();
+
+      // 2. Very long (>9,000 chars) related memory -> MUST suggest AND truncate content cleanly (<= 300 chars)
+      const longBody =
+        "PostgreSQL connection pool tuning PgBouncer transaction mode notes: " +
+        "detail ".repeat(1300);
+      expect(longBody.length).toBeGreaterThan(9000);
+      await rememberTool(ctx, {
+        content: longBody,
+        type: "decision",
+        scene: "DbOps",
+      });
+
+      const relatedRes = await rememberTool(ctx, {
+        content:
+          "Switched PostgreSQL connection pool tuning PgBouncer from transaction mode to session mode",
+        type: "decision",
+        scene: "DbOps",
+      });
+      expect(relatedRes.similar_memories).toBeDefined();
+      expect(relatedRes.similar_memories!.length).toBe(1);
+      expect(relatedRes.similar_memories![0]!.content.length).toBeLessThanOrEqual(
+        300,
+      );
+      expect(relatedRes.similar_memories![0]!.content.endsWith("...")).toBe(true);
     });
   });
 }
