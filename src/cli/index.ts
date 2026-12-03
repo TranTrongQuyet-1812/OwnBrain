@@ -6,6 +6,7 @@ import {
   checkRuntimeSupport,
   type RuntimeCheckOptions,
 } from "./runtime-check.js";
+import type { HttpServerStartedInfo } from "./start.js";
 import type { StdioStreams } from "./stdio.js";
 import type { CliIo } from "./token.js";
 
@@ -16,6 +17,8 @@ export interface RunCliOptions {
   systemLocale?: string;
   runtimeCheck?: RuntimeCheckOptions;
   stdioStreams?: StdioStreams;
+  signal?: AbortSignal;
+  onHttpServerStarted?: (info: HttpServerStartedInfo) => void;
 }
 
 interface LeadingGlobalOptions {
@@ -124,6 +127,19 @@ export async function runCli(
   if (!command || command === "-h" || command === "--help") {
     io.stdout(`${messages.cliUsage}\n`);
     return 0;
+  }
+
+  if (command === "start") {
+    const { runStartCommand } = await import("./start.js");
+    return runStartCommand(leading.rest.slice(1), {
+      io,
+      messages,
+      env,
+      now,
+      defaultDbPath: leading.db,
+      signal: options?.signal,
+      onHttpServerStarted: options?.onHttpServerStarted,
+    });
   }
 
   if (command === "stdio") {

@@ -5,6 +5,7 @@ export const vi: Messages = {
     "Cách dùng: ownbrain <lệnh> [tùy chọn]",
     "",
     "Các lệnh:",
+    "  start          Chạy MCP Streamable HTTP server (mặc định: 127.0.0.1:3777)",
     "  stdio          Chạy MCP server qua stdio (chế độ admin cục bộ)",
     "  token create   Tạo token thiết bị mới",
     "  token list     Liệt kê token thiết bị (không in token hay hash)",
@@ -15,6 +16,18 @@ export const vi: Messages = {
     "  --lang <en|vi>    Đổi ngôn ngữ hiển thị (mặc định: OWNBRAIN_LANG hoặc ngôn ngữ máy)",
     "  -h, --help        Xem hướng dẫn",
   ].join("\n"),
+  startUsage: [
+    "Cách dùng: ownbrain start [--host <địa chỉ>] [--port <cổng>] [--origins <o1,o2>] [--db <đường dẫn>] [--lang <en|vi>]",
+    "",
+    "Khởi chạy OwnBrain MCP Streamable HTTP server stateless (POST /mcp).",
+    "Mặc định chỉ nghe trên 127.0.0.1:3777 (đổi bằng --host/--port hoặc OWNBRAIN_HOST/OWNBRAIN_PORT).",
+  ].join("\n"),
+  invalidPort: "Giá trị --port không hợp lệ: {port}. Phải là số nguyên từ 0 đến 65535.",
+  startListening: "OwnBrain MCP HTTP server đang lắng nghe tại http://{host}:{port}/mcp",
+  startNoTokensHint:
+    'Cảnh báo: Chưa có token thiết bị nào đang hoạt động. Hãy tạo token trước bằng: ownbrain token create --name "home-pc" --scenes "*" --permissions admin',
+  startPublicWarning:
+    "CẢNH BÁO BẢO MẬT (chế độ công khai / public): Endpoint đang mở ra internet. Lộ token là lộ ký ức trong phạm vi token đó; nhà cung cấp hạ tầng về mặt kỹ thuật đọc được dữ liệu; Secret Guard không thể bắt mọi bí mật. Không dùng token admin trên máy chung.",
   stdioUsage: [
     "Cách dùng: ownbrain stdio [--db <đường dẫn>] [--lang <en|vi>]",
     "",

@@ -28,6 +28,7 @@ import {
   updateMemoryTool,
   type ToolExecutionContext,
 } from "../core/index.js";
+import { logUnexpectedError, type UnexpectedErrorSink } from "./error-log.js";
 
 export const OWNBRAIN_SERVER_NAME = "ownbrain";
 export const OWNBRAIN_SERVER_VERSION = "0.1.0";
@@ -35,13 +36,20 @@ export const OWNBRAIN_SERVER_VERSION = "0.1.0";
 // Allows full 5,000-item imports while bounding deeply nested malformed payloads.
 const MAX_TOOL_INPUT_ELEMENTS = 100_000;
 
+export interface OwnBrainMcpServerOptions {
+  onUnexpectedError?: UnexpectedErrorSink;
+}
+
 function toJsonToolResult(payload: unknown): CallToolResult {
   return {
     content: [{ type: "text", text: JSON.stringify(payload) }],
   };
 }
 
-function toSafeToolError(err: unknown): CallToolResult {
+function toSafeToolError(
+  err: unknown,
+  onUnexpectedError?: UnexpectedErrorSink,
+): CallToolResult {
   if (
     err instanceof AuthorizationError ||
     err instanceof SecretDetectedError ||
@@ -68,7 +76,8 @@ function toSafeToolError(err: unknown): CallToolResult {
     };
   }
 
-  // Never leak stack traces, SQL internals, or memory contents on unexpected errors.
+  // Log only error name & code to stderr; never leak stack traces, SQL internals, or memory contents.
+  logUnexpectedError(err, onUnexpectedError);
   return {
     isError: true,
     content: [
@@ -77,12 +86,15 @@ function toSafeToolError(err: unknown): CallToolResult {
   };
 }
 
-async function runToolSafely<T>(fn: () => Promise<T>): Promise<CallToolResult> {
+async function runToolSafely<T>(
+  fn: () => Promise<T>,
+  onUnexpectedError?: UnexpectedErrorSink,
+): Promise<CallToolResult> {
   try {
     const result = await fn();
     return toJsonToolResult(result);
   } catch (err) {
-    return toSafeToolError(err);
+    return toSafeToolError(err, onUnexpectedError);
   }
 }
 
@@ -90,7 +102,11 @@ async function runToolSafely<T>(fn: () => Promise<T>): Promise<CallToolResult> {
  * Registers all 10 OwnBrain MCP tools against the provided execution context
  * (`StorageAdapter` + authenticated `AuthContext`). Reused by both stdio and HTTP.
  */
-export function createOwnBrainMcpServer(ctx: ToolExecutionContext): McpServer {
+export function createOwnBrainMcpServer(
+  ctx: ToolExecutionContext,
+  options?: OwnBrainMcpServerOptions,
+): McpServer {
+  const onUnexpectedError = options?.onUnexpectedError;
   const server = new McpServer(
     { name: OWNBRAIN_SERVER_NAME, version: OWNBRAIN_SERVER_VERSION },
     { maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS },
@@ -109,7 +125,7 @@ export function createOwnBrainMcpServer(ctx: ToolExecutionContext): McpServer {
         openWorldHint: false,
       },
     },
-    (args) => runToolSafely(() => rememberTool(ctx, args)),
+    (args) => runToolSafely(() => rememberTool(ctx, args), onUnexpectedError),
   );
 
   server.registerTool(
@@ -125,7 +141,7 @@ export function createOwnBrainMcpServer(ctx: ToolExecutionContext): McpServer {
         openWorldHint: false,
       },
     },
-    (args) => runToolSafely(() => recallTool(ctx, args)),
+    (args) => runToolSafely(() => recallTool(ctx, args), onUnexpectedError),
   );
 
   server.registerTool(
@@ -141,7 +157,8 @@ export function createOwnBrainMcpServer(ctx: ToolExecutionContext): McpServer {
         openWorldHint: false,
       },
     },
-    (args) => runToolSafely(() => listMemoriesTool(ctx, args)),
+    (args) =>
+      runToolSafely(() => listMemoriesTool(ctx, args), onUnexpectedError),
   );
 
   server.registerTool(
@@ -157,7 +174,8 @@ export function createOwnBrainMcpServer(ctx: ToolExecutionContext): McpServer {
         openWorldHint: false,
       },
     },
-    (args) => runToolSafely(() => updateMemoryTool(ctx, args)),
+    (args) =>
+      runToolSafely(() => updateMemoryTool(ctx, args), onUnexpectedError),
   );
 
   server.registerTool(
@@ -173,7 +191,8 @@ export function createOwnBrainMcpServer(ctx: ToolExecutionContext): McpServer {
         openWorldHint: false,
       },
     },
-    (args) => runToolSafely(() => forgetMemoryTool(ctx, args)),
+    (args) =>
+      runToolSafely(() => forgetMemoryTool(ctx, args), onUnexpectedError),
   );
 
   server.registerTool(
@@ -189,7 +208,7 @@ export function createOwnBrainMcpServer(ctx: ToolExecutionContext): McpServer {
         openWorldHint: false,
       },
     },
-    (args) => runToolSafely(() => getPersonaTool(ctx, args)),
+    (args) => runToolSafely(() => getPersonaTool(ctx, args), onUnexpectedError),
   );
 
   server.registerTool(
@@ -205,7 +224,8 @@ export function createOwnBrainMcpServer(ctx: ToolExecutionContext): McpServer {
         openWorldHint: false,
       },
     },
-    (args) => runToolSafely(() => memoryStatusTool(ctx, args)),
+    (args) =>
+      runToolSafely(() => memoryStatusTool(ctx, args), onUnexpectedError),
   );
 
   server.registerTool(
@@ -221,7 +241,8 @@ export function createOwnBrainMcpServer(ctx: ToolExecutionContext): McpServer {
         openWorldHint: false,
       },
     },
-    (args) => runToolSafely(() => exportMemoryTool(ctx, args)),
+    (args) =>
+      runToolSafely(() => exportMemoryTool(ctx, args), onUnexpectedError),
   );
 
   server.registerTool(
@@ -237,7 +258,8 @@ export function createOwnBrainMcpServer(ctx: ToolExecutionContext): McpServer {
         openWorldHint: false,
       },
     },
-    (args) => runToolSafely(() => importMemoryTool(ctx, args)),
+    (args) =>
+      runToolSafely(() => importMemoryTool(ctx, args), onUnexpectedError),
   );
 
   server.registerTool(
@@ -253,7 +275,8 @@ export function createOwnBrainMcpServer(ctx: ToolExecutionContext): McpServer {
         openWorldHint: false,
       },
     },
-    (args) => runToolSafely(() => clearMemoryTool(ctx, args)),
+    (args) =>
+      runToolSafely(() => clearMemoryTool(ctx, args), onUnexpectedError),
   );
 
   return server;

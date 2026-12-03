@@ -3,6 +3,7 @@ export const en = {
     "Usage: ownbrain <command> [options]",
     "",
     "Commands:",
+    "  start          Start MCP Streamable HTTP server (default: 127.0.0.1:3777)",
     "  stdio          Start MCP server over stdio (local admin mode)",
     "  token create   Create a new device token",
     "  token list     List device tokens (never displays token values or hashes)",
@@ -13,6 +14,18 @@ export const en = {
     "  --lang <en|vi>    Override display language (default: OWNBRAIN_LANG or system locale)",
     "  -h, --help        Show help",
   ].join("\n"),
+  startUsage: [
+    "Usage: ownbrain start [--host <host>] [--port <port>] [--origins <o1,o2>] [--db <path>] [--lang <en|vi>]",
+    "",
+    "Starts the OwnBrain stateless MCP Streamable HTTP server (POST /mcp).",
+    "Defaults to listening on 127.0.0.1:3777 (override with --host/--port or OWNBRAIN_HOST/OWNBRAIN_PORT).",
+  ].join("\n"),
+  invalidPort: "Invalid --port value: {port}. Must be an integer from 0 to 65535.",
+  startListening: "OwnBrain MCP HTTP server listening at http://{host}:{port}/mcp",
+  startNoTokensHint:
+    'Warning: No active device tokens exist yet. Create one first with: ownbrain token create --name "home-pc" --scenes "*" --permissions admin',
+  startPublicWarning:
+    "SECURITY WARNING (public mode): This endpoint is exposed to the internet. Anyone with a leaked token can read memories in that token's scope, your hosting provider can technically inspect stored data, and Secret Guard cannot catch every secret. Never use an admin token on shared devices.",
   stdioUsage: [
     "Usage: ownbrain stdio [--db <path>] [--lang <en|vi>]",
     "",
