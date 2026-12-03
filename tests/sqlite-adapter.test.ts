@@ -1,5 +1,13 @@
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -76,6 +84,62 @@ describe("SQLiteAdapter file persistence and defaults", () => {
         expect(hits.map((h) => h.memory.id)).toEqual(["persist_1"]);
       } finally {
         await second.close();
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("sets 0600 permissions on DB, -wal, and -shm files on POSIX even inside a 0755 directory", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "ownbrain-sqlite-perm-"));
+    const dbPath = join(tempDir, "brain.db");
+
+    try {
+      if (process.platform !== "win32") {
+        chmodSync(tempDir, 0o755);
+      }
+
+      const adapter = new SQLiteAdapter(dbPath);
+      await adapter.init();
+      try {
+        await adapter.createMemory({
+          id: "perm_1",
+          content: "Permission check record",
+          type: "fact",
+          scene: "OwnBrain",
+          priority: 85,
+          device: null,
+          client: null,
+          content_normalized: normalizeForSearch("Permission check record"),
+          content_hash: "hash_perm_1",
+          created_at: "2026-12-03T10:00:00.000Z",
+          updated_at: "2026-12-03T10:00:00.000Z",
+        });
+
+        if (process.platform !== "win32") {
+          expect(statSync(dbPath).mode & 0o777).toBe(0o600);
+          expect(existsSync(`${dbPath}-wal`)).toBe(true);
+          expect(statSync(`${dbPath}-wal`).mode & 0o777).toBe(0o600);
+          if (existsSync(`${dbPath}-shm`)) {
+            expect(statSync(`${dbPath}-shm`).mode & 0o777).toBe(0o600);
+          }
+        }
+      } finally {
+        await adapter.close();
+      }
+
+      if (process.platform !== "win32") {
+        expect(statSync(dbPath).mode & 0o777).toBe(0o600);
+
+        // Existing overly permissive 0644 DB file must also be tightened to 0600 on init()
+        chmodSync(dbPath, 0o644);
+        const reopened = new SQLiteAdapter(dbPath);
+        await reopened.init();
+        try {
+          expect(statSync(dbPath).mode & 0o777).toBe(0o600);
+        } finally {
+          await reopened.close();
+        }
       }
     } finally {
       rmSync(tempDir, { recursive: true, force: true });

@@ -1,4 +1,10 @@
-import { mkdirSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  mkdirSync,
+  openSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -68,6 +74,34 @@ async function execWithBusyRetry(db: DatabaseSync, sql: string): Promise<void> {
   }
 }
 
+function tightenFilePermissions(filePath: string, createIfMissing: boolean): void {
+  if (process.platform === "win32") {
+    return;
+  }
+  if (createIfMissing) {
+    // Atomically create the DB file as 0600 before SQLite opens it so there is no
+    // window where the file is world-readable, and also tighten pre-existing files.
+    const fd = openSync(
+      filePath,
+      fsConstants.O_CREAT | fsConstants.O_RDWR,
+      0o600,
+    );
+    try {
+      chmodSync(filePath, 0o600);
+    } finally {
+      closeSync(fd);
+    }
+    return;
+  }
+  try {
+    chmodSync(filePath, 0o600);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+}
+
 export function getDefaultDbPath(): string {
   return join(homedir(), ".ownbrain", "brain.db");
 }
@@ -92,6 +126,7 @@ export class SQLiteAdapter implements StorageAdapter {
     if (!this.db) {
       if (this.dbPath !== ":memory:") {
         mkdirSync(dirname(this.dbPath), { recursive: true, mode: 0o700 });
+        tightenFilePermissions(this.dbPath, true);
       }
       this.db = new DatabaseSync(this.dbPath);
     }
@@ -106,6 +141,11 @@ export class SQLiteAdapter implements StorageAdapter {
 
     for (const statement of SCHEMA_STATEMENTS) {
       await execWithBusyRetry(this.db, statement);
+    }
+
+    if (this.dbPath !== ":memory:") {
+      tightenFilePermissions(`${this.dbPath}-wal`, false);
+      tightenFilePermissions(`${this.dbPath}-shm`, false);
     }
   }
 
