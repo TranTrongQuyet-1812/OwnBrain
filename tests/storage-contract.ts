@@ -1,0 +1,665 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  DuplicateMemoryError,
+  normalizeForSearch,
+  type CreateDeviceTokenRecord,
+  type CreateMemoryRecord,
+  type StorageAdapter,
+} from "../src/core/index.js";
+
+function makeMemory(
+  overrides: Partial<CreateMemoryRecord> & { id: string; content: string },
+): CreateMemoryRecord {
+  const { id, content, ...rest } = overrides;
+  const now = rest.created_at ?? "2026-12-03T10:00:00.000Z";
+  return {
+    id,
+    content,
+    type: rest.type ?? "fact",
+    scene: rest.scene ?? "General",
+    priority: rest.priority ?? 85,
+    device: rest.device ?? null,
+    client: rest.client ?? null,
+    content_normalized: rest.content_normalized ?? normalizeForSearch(content),
+    content_hash: rest.content_hash ?? `hash_${id}`,
+    created_at: now,
+    updated_at: rest.updated_at ?? now,
+  };
+}
+
+function makeToken(
+  overrides: Partial<CreateDeviceTokenRecord> & { id: string },
+): CreateDeviceTokenRecord {
+  const { id, ...rest } = overrides;
+  return {
+    id,
+    name: rest.name ?? `device-${id}`,
+    token_hash: rest.token_hash ?? `${id.padEnd(64, "a").slice(0, 64)}`,
+    allowed_scenes: rest.allowed_scenes ?? ["Work"],
+    permissions: rest.permissions ?? "read_write",
+    expires_at:
+      rest.expires_at !== undefined
+        ? rest.expires_at
+        : "2026-12-10T00:00:00.000Z",
+    revoked_at: rest.revoked_at ?? null,
+    last_used_at: rest.last_used_at ?? null,
+    created_at: rest.created_at ?? "2026-12-03T10:00:00.000Z",
+  };
+}
+
+/**
+ * Reusable contract test suite for any `StorageAdapter` implementation
+ * (SQLite in P1-04, Cloudflare D1 in P3-01).
+ */
+export function runStorageAdapterContractTests(
+  suiteName: string,
+  createAdapter: () => Promise<StorageAdapter>,
+): void {
+  describe(suiteName, () => {
+    let adapter: StorageAdapter;
+
+    beforeEach(async () => {
+      adapter = await createAdapter();
+      await adapter.init();
+    });
+
+    afterEach(async () => {
+      await adapter.close();
+    });
+
+    it("supports idempotent init and basic memory CRUD", async () => {
+      await expect(adapter.init()).resolves.toBeUndefined();
+
+      const record = makeMemory({
+        id: "mem_1",
+        content: "Use node:sqlite on Node 22.16+",
+        type: "decision",
+        scene: "OwnBrain",
+        priority: 95,
+        device: "home-pc",
+        client: "claude-code",
+      });
+
+      const created = await adapter.createMemory(record);
+      expect(created).toEqual(record);
+
+      expect(await adapter.getMemoryById("mem_1")).toEqual(record);
+      expect(await adapter.getMemoryById("missing")).toBeNull();
+      expect(
+        await adapter.findMemoryByHash("OwnBrain", record.content_hash),
+      ).toEqual(record);
+      expect(
+        await adapter.findMemoryByHash("Other", record.content_hash),
+      ).toBeNull();
+
+      const updatedMeta = await adapter.updateMemory("mem_1", {
+        priority: 99,
+        updated_at: "2026-12-03T11:00:00.000Z",
+      });
+      expect(updatedMeta?.priority).toBe(99);
+      expect(updatedMeta?.content).toBe(record.content);
+
+      const updatedContent = await adapter.updateMemory("mem_1", {
+        content: "Đường dẫn cơ sở dữ liệu mới",
+        content_normalized: normalizeForSearch("Đường dẫn cơ sở dữ liệu mới"),
+        content_hash: "hash_mem_1_v2",
+        updated_at: "2026-12-03T12:00:00.000Z",
+      });
+      expect(updatedContent?.content_hash).toBe("hash_mem_1_v2");
+
+      expect(
+        await adapter.updateMemory("missing", {
+          priority: 50,
+          updated_at: "2026-12-03T12:00:00.000Z",
+        }),
+      ).toBeNull();
+
+      expect(await adapter.deleteMemory("mem_1")).toBe(true);
+      expect(await adapter.deleteMemory("mem_1")).toBe(false);
+      expect(await adapter.getMemoryById("mem_1")).toBeNull();
+    });
+
+    it("enforces UNIQUE(scene, content_hash) with DuplicateMemoryError on create and update", async () => {
+      await adapter.createMemory(
+        makeMemory({
+          id: "mem_a",
+          content: "First note",
+          scene: "Work",
+          content_hash: "same_hash",
+        }),
+      );
+
+      // Duplicate in same scene must throw DuplicateMemoryError
+      await expect(
+        adapter.createMemory(
+          makeMemory({
+            id: "mem_b",
+            content: "First note",
+            scene: "Work",
+            content_hash: "same_hash",
+          }),
+        ),
+      ).rejects.toBeInstanceOf(DuplicateMemoryError);
+
+      // Same hash in a different scene is allowed
+      await adapter.createMemory(
+        makeMemory({
+          id: "mem_c",
+          content: "First note",
+          scene: "Personal",
+          content_hash: "same_hash",
+        }),
+      );
+
+      // Updating scene into a conflicting (scene, content_hash) must throw DuplicateMemoryError
+      await expect(
+        adapter.updateMemory("mem_c", {
+          scene: "Work",
+          updated_at: "2026-12-03T11:00:00.000Z",
+        }),
+      ).rejects.toBeInstanceOf(DuplicateMemoryError);
+
+      // Updating content_hash to conflict with another record in same scene must throw
+      await adapter.createMemory(
+        makeMemory({
+          id: "mem_d",
+          content: "Different note",
+          scene: "Work",
+          content_hash: "other_hash",
+        }),
+      );
+      await expect(
+        adapter.updateMemory("mem_d", {
+          content: "First note",
+          content_normalized: normalizeForSearch("First note"),
+          content_hash: "same_hash",
+          updated_at: "2026-12-03T11:05:00.000Z",
+        }),
+      ).rejects.toBeInstanceOf(DuplicateMemoryError);
+    });
+
+    it("searches Vietnamese accented, unaccented, and đ/Đ via FTS5 and keeps index in sync", async () => {
+      await adapter.createMemory(
+        makeMemory({
+          id: "mem_vn_1",
+          content: "Đường dẫn lưu cấu hình máy chủ",
+          scene: "OwnBrain",
+        }),
+      );
+      await adapter.createMemory(
+        makeMemory({
+          id: "mem_vn_2",
+          content: "Quyết định dùng node:sqlite cho bản local",
+          scene: "OwnBrain",
+        }),
+      );
+
+      const res1 = await adapter.searchMemories({
+        query: normalizeForSearch("duong dan"),
+        allowedScenes: ["*"],
+        limit: 5,
+      });
+      expect(res1.map((r) => r.memory.id)).toEqual(["mem_vn_1"]);
+      expect(res1[0]!.score).toBeGreaterThan(0);
+
+      const res2 = await adapter.searchMemories({
+        query: normalizeForSearch("quyet dinh"),
+        allowedScenes: ["*"],
+        limit: 5,
+      });
+      expect(res2.map((r) => r.memory.id)).toEqual(["mem_vn_2"]);
+
+      // Update content and verify FTS index updates cleanly
+      await adapter.updateMemory("mem_vn_1", {
+        content: "Kế hoạch sao lưu định kỳ",
+        content_normalized: normalizeForSearch("Kế hoạch sao lưu định kỳ"),
+        content_hash: "hash_vn_1_v2",
+        updated_at: "2026-12-03T11:00:00.000Z",
+      });
+      const oldTerm = await adapter.searchMemories({
+        query: normalizeForSearch("duong dan"),
+        allowedScenes: ["*"],
+        limit: 5,
+      });
+      expect(oldTerm.map((r) => r.memory.id)).not.toContain("mem_vn_1");
+
+      const newTerm = await adapter.searchMemories({
+        query: normalizeForSearch("sao luu dinh ky"),
+        allowedScenes: ["*"],
+        limit: 5,
+      });
+      expect(newTerm[0]?.memory.id).toBe("mem_vn_1");
+
+      // Delete and verify FTS index removes entry
+      await adapter.deleteMemory("mem_vn_1");
+      const afterDelete = await adapter.searchMemories({
+        query: normalizeForSearch("sao luu"),
+        allowedScenes: ["*"],
+        limit: 5,
+      });
+      expect(afterDelete).toEqual([]);
+    });
+
+    it("matches natural-language multi-word queries using OR with BM25 ranking best hit first", async () => {
+      await adapter.createMemory(
+        makeMemory({
+          id: "mem_db",
+          content: "Dự án OwnBrain dùng SQLite làm cơ sở dữ liệu",
+          scene: "OwnBrain",
+        }),
+      );
+      await adapter.createMemory(
+        makeMemory({
+          id: "mem_vps",
+          content: "Triển khai VPS bằng Docker Compose và Tailscale",
+          scene: "OwnBrain",
+        }),
+      );
+      await adapter.createMemory(
+        makeMemory({
+          id: "mem_noise",
+          content: "Ghi chú dự án web khác dùng Redis",
+          scene: "OwnBrain",
+        }),
+      );
+
+      const q1 = await adapter.searchMemories({
+        query: normalizeForSearch("dự án dùng database gì"),
+        allowedScenes: ["*"],
+        limit: 5,
+      });
+      expect(q1[0]?.memory.id).toBe("mem_db");
+
+      const q2 = await adapter.searchMemories({
+        query: normalizeForSearch("OwnBrain database SQLite"),
+        allowedScenes: ["*"],
+        limit: 5,
+      });
+      expect(q2[0]?.memory.id).toBe("mem_db");
+
+      const q3 = await adapter.searchMemories({
+        query: normalizeForSearch("deploy VPS thế nào"),
+        allowedScenes: ["*"],
+        limit: 5,
+      });
+      expect(q3[0]?.memory.id).toBe("mem_vps");
+
+      const q4 = await adapter.searchMemories({
+        query: normalizeForSearch("docker deployment"),
+        allowedScenes: ["*"],
+        limit: 5,
+      });
+      expect(q4[0]?.memory.id).toBe("mem_vps");
+    });
+
+    it("handles FTS5 special characters safely without throwing", async () => {
+      await adapter.createMemory(
+        makeMemory({
+          id: "mem_special",
+          content: "Discount 50% near (alpha) * beta",
+          scene: "General",
+        }),
+      );
+
+      const nastyQueries = [
+        '" * ( ) OR NEAR %',
+        '"""',
+        "(( )) *** ^ : - + ~",
+        "NOT OR AND NEAR/2",
+        "50%",
+      ];
+
+      for (const raw of nastyQueries) {
+        const results = await adapter.searchMemories({
+          query: normalizeForSearch(raw),
+          allowedScenes: ["*"],
+          limit: 5,
+        });
+        expect(Array.isArray(results)).toBe(true);
+      }
+
+      // Fallback search should match literal "%" without matching unrelated records
+      await adapter.createMemory(
+        makeMemory({
+          id: "mem_plain",
+          content: "Discount 500 units",
+          scene: "General",
+        }),
+      );
+      const percentRes = await adapter.searchMemories({
+        query: normalizeForSearch("%"),
+        allowedScenes: ["*"],
+        limit: 5,
+      });
+      expect(percentRes.map((r) => r.memory.id)).toEqual(["mem_special"]);
+    });
+
+    it("enforces allowedScenes in SQL before LIMIT and fails closed on empty scope", async () => {
+      // Insert 5 high-priority records in Private that match the query
+      for (let i = 1; i <= 5; i++) {
+        await adapter.createMemory(
+          makeMemory({
+            id: `priv_${i}`,
+            content: `Secret roadmap item ${i} about sqlite`,
+            scene: "Private",
+            priority: 100,
+          }),
+        );
+      }
+      // Insert 2 lower-priority records in Work that also match
+      await adapter.createMemory(
+        makeMemory({
+          id: "work_1",
+          content: "Work note 1 about sqlite",
+          scene: "Work",
+          priority: 70,
+        }),
+      );
+      await adapter.createMemory(
+        makeMemory({
+          id: "work_2",
+          content: "Work note 2 about sqlite",
+          scene: "Work",
+          priority: 60,
+        }),
+      );
+
+      // If allowedScenes were applied after LIMIT 2, this would return 0 rows instead of 2
+      const scoped = await adapter.searchMemories({
+        query: normalizeForSearch("sqlite"),
+        allowedScenes: ["Work"],
+        limit: 2,
+      });
+      expect(scoped.map((r) => r.memory.id).sort()).toEqual([
+        "work_1",
+        "work_2",
+      ]);
+
+      // Strict scene outside allowedScenes must return empty
+      const forbiddenScene = await adapter.searchMemories({
+        query: normalizeForSearch("sqlite"),
+        allowedScenes: ["Work"],
+        scene: "Private",
+        limit: 5,
+      });
+      expect(forbiddenScene).toEqual([]);
+
+      // Empty allowedScenes must fail closed across search, list, and stats
+      expect(
+        await adapter.searchMemories({
+          query: normalizeForSearch("sqlite"),
+          allowedScenes: [],
+          limit: 5,
+        }),
+      ).toEqual([]);
+      expect(
+        await adapter.listMemories({
+          allowedScenes: [],
+          limit: 10,
+          offset: 0,
+        }),
+      ).toEqual({ items: [], total: 0 });
+      expect(await adapter.getMemoryStats([])).toEqual({
+        total: 0,
+        byScene: {},
+        byDevice: {},
+      });
+    });
+
+    it("ranks currentScene > General > other scenes before LIMIT, with higher score and priority first", async () => {
+      await adapter.createMemory(
+        makeMemory({
+          id: "other_high",
+          content: "Architecture note about deployment",
+          scene: "OtherProject",
+          priority: 100,
+        }),
+      );
+      await adapter.createMemory(
+        makeMemory({
+          id: "general_mid",
+          content: "Architecture note about deployment",
+          scene: "General",
+          priority: 80,
+        }),
+      );
+      await adapter.createMemory(
+        makeMemory({
+          id: "curr_low",
+          content: "Architecture note about deployment",
+          scene: "OwnBrain",
+          priority: 50,
+        }),
+      );
+      await adapter.createMemory(
+        makeMemory({
+          id: "curr_high",
+          content: "Architecture note about deployment",
+          scene: "OwnBrain",
+          priority: 95,
+        }),
+      );
+
+      const ranked = await adapter.searchMemories({
+        query: normalizeForSearch("architecture deployment"),
+        allowedScenes: ["*"],
+        currentScene: "OwnBrain",
+        limit: 4,
+      });
+      expect(ranked.map((r) => r.memory.id)).toEqual([
+        "curr_high",
+        "curr_low",
+        "general_mid",
+        "other_high",
+      ]);
+      // Within the same tier, higher priority yields higher score
+      expect(ranked[0]!.score).toBeGreaterThan(ranked[1]!.score);
+
+      // With LIMIT 2, only top tier records should appear
+      const topTwo = await adapter.searchMemories({
+        query: normalizeForSearch("architecture deployment"),
+        allowedScenes: ["*"],
+        currentScene: "OwnBrain",
+        limit: 2,
+      });
+      expect(topTwo.map((r) => r.memory.id)).toEqual(["curr_high", "curr_low"]);
+    });
+
+    it("orders listMemories deterministically by created_at DESC, id ASC and escapes LIKE wildcards in normalizedContains", async () => {
+      await adapter.createMemory(
+        makeMemory({
+          id: "mem_b",
+          content: "Same time B with 50% discount",
+          scene: "Work",
+          type: "fact",
+          device: "laptop",
+          created_at: "2026-12-03T10:00:00.000Z",
+        }),
+      );
+      await adapter.createMemory(
+        makeMemory({
+          id: "mem_a",
+          content: "Same time A with 500 units",
+          scene: "Work",
+          type: "fact",
+          device: "laptop",
+          created_at: "2026-12-03T10:00:00.000Z",
+        }),
+      );
+      await adapter.createMemory(
+        makeMemory({
+          id: "mem_c",
+          content: "Newer entry with user_name field",
+          scene: "Work",
+          type: "decision",
+          device: "pc",
+          created_at: "2026-12-03T12:00:00.000Z",
+        }),
+      );
+      await adapter.createMemory(
+        makeMemory({
+          id: "mem_d",
+          content: "Older entry with userXname field",
+          scene: "Work",
+          type: "decision",
+          device: "pc",
+          created_at: "2026-12-03T08:00:00.000Z",
+        }),
+      );
+
+      // Stable pagination across tie timestamps
+      const page1 = await adapter.listMemories({
+        allowedScenes: ["Work"],
+        limit: 2,
+        offset: 0,
+      });
+      const page2 = await adapter.listMemories({
+        allowedScenes: ["Work"],
+        limit: 2,
+        offset: 2,
+      });
+      expect(page1.total).toBe(4);
+      expect(page1.items.map((m) => m.id)).toEqual(["mem_c", "mem_a"]);
+      expect(page2.items.map((m) => m.id)).toEqual(["mem_b", "mem_d"]);
+
+      // Filter by type and device
+      const filtered = await adapter.listMemories({
+        allowedScenes: ["Work"],
+        type: "decision",
+        device: "pc",
+        limit: 10,
+        offset: 0,
+      });
+      expect(filtered.items.map((m) => m.id)).toEqual(["mem_c", "mem_d"]);
+
+      // normalizedContains must escape % and _ literally
+      const pctMatch = await adapter.listMemories({
+        allowedScenes: ["Work"],
+        normalizedContains: "50%",
+        limit: 10,
+        offset: 0,
+      });
+      expect(pctMatch.items.map((m) => m.id)).toEqual(["mem_b"]);
+      expect(pctMatch.total).toBe(1);
+
+      const underscoreMatch = await adapter.listMemories({
+        allowedScenes: ["Work"],
+        normalizedContains: "user_name",
+        limit: 10,
+        offset: 0,
+      });
+      expect(underscoreMatch.items.map((m) => m.id)).toEqual(["mem_c"]);
+      expect(underscoreMatch.total).toBe(1);
+    });
+
+    it("computes scoped memory stats and clears memories without touching device tokens", async () => {
+      await adapter.createMemory(
+        makeMemory({
+          id: "s1",
+          content: "Work 1",
+          scene: "Work",
+          device: "laptop",
+        }),
+      );
+      await adapter.createMemory(
+        makeMemory({
+          id: "s2",
+          content: "Work 2",
+          scene: "Work",
+          device: null,
+        }),
+      );
+      await adapter.createMemory(
+        makeMemory({
+          id: "s3",
+          content: "Home 1",
+          scene: "Home",
+          device: "pc",
+        }),
+      );
+
+      const token = makeToken({
+        id: "tok_admin",
+        name: "home-admin",
+        allowed_scenes: ["*"],
+        permissions: "admin",
+        expires_at: null,
+      });
+      await adapter.createToken(token);
+
+      expect(await adapter.getMemoryStats(["*"])).toEqual({
+        total: 3,
+        byScene: { Work: 2, Home: 1 },
+        byDevice: { laptop: 1, pc: 1 },
+      });
+
+      expect(await adapter.getMemoryStats(["Work"])).toEqual({
+        total: 2,
+        byScene: { Work: 2 },
+        byDevice: { laptop: 1 },
+      });
+
+      const deletedCount = await adapter.clearMemories();
+      expect(deletedCount).toBe(3);
+      expect(await adapter.getMemoryStats(["*"])).toEqual({
+        total: 0,
+        byScene: {},
+        byDevice: {},
+      });
+      expect(
+        await adapter.searchMemories({
+          query: "work",
+          allowedScenes: ["*"],
+          limit: 5,
+        }),
+      ).toEqual([]);
+
+      // Tokens must remain untouched after clearMemories
+      expect(await adapter.getTokenByHash(token.token_hash)).toEqual(token);
+    });
+
+    it("manages device_tokens lifecycle (create, lookup by hash, list, touch, revoke)", async () => {
+      const tok1 = makeToken({
+        id: "tok_1",
+        name: "lab-pc",
+        allowed_scenes: ["School"],
+        permissions: "read_write",
+        created_at: "2026-12-03T10:00:00.000Z",
+      });
+      const tok2 = makeToken({
+        id: "tok_2",
+        name: "home-admin",
+        allowed_scenes: ["*"],
+        permissions: "admin",
+        expires_at: null,
+        created_at: "2026-12-03T11:00:00.000Z",
+      });
+
+      expect(await adapter.createToken(tok1)).toEqual(tok1);
+      expect(await adapter.createToken(tok2)).toEqual(tok2);
+
+      expect(await adapter.getTokenByHash(tok1.token_hash)).toEqual(tok1);
+      expect(await adapter.getTokenByHash("missing_hash")).toBeNull();
+
+      const listed = await adapter.listTokens();
+      expect(listed.map((t) => t.id)).toEqual(["tok_2", "tok_1"]);
+
+      await adapter.touchTokenLastUsed("tok_1", "2026-12-03T12:00:00.000Z");
+      const touched = await adapter.getTokenByHash(tok1.token_hash);
+      expect(touched?.last_used_at).toBe("2026-12-03T12:00:00.000Z");
+
+      expect(
+        await adapter.revokeToken("tok_1", "2026-12-03T13:00:00.000Z"),
+      ).toBe(true);
+      expect(
+        await adapter.revokeToken("tok_1", "2026-12-03T14:00:00.000Z"),
+      ).toBe(false);
+      expect(
+        await adapter.revokeToken("missing", "2026-12-03T14:00:00.000Z"),
+      ).toBe(false);
+
+      const revoked = await adapter.getTokenByHash(tok1.token_hash);
+      expect(revoked?.revoked_at).toBe("2026-12-03T13:00:00.000Z");
+    });
+  });
+}

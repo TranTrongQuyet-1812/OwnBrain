@@ -1,0 +1,492 @@
+import { mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import {
+  DuplicateMemoryError,
+  type CreateDeviceTokenRecord,
+  type CreateMemoryRecord,
+  type DeviceToken,
+  type ListMemoriesQuery,
+  type ListMemoriesResult,
+  type Memory,
+  type MemorySearchResult,
+  type MemoryStats,
+  type SearchMemoriesQuery,
+  type StorageAdapter,
+  type UpdateMemoryRecord,
+} from "../core/index.js";
+import {
+  buildFtsMatchQuery,
+  buildMemoryFilterClause,
+  buildSceneTierExpression,
+  escapeLikePattern,
+  isDuplicateMemoryConstraintError,
+  mapMemoryRow,
+  mapTokenRow,
+  type SqlParam,
+  type SqlRow,
+} from "./sql-helpers.js";
+import { SCHEMA_STATEMENTS } from "./sql-schema.js";
+
+const MEMORY_COLUMNS =
+  "m.id, m.content, m.type, m.scene, m.priority, m.device, m.client, m.content_normalized, m.content_hash, m.created_at, m.updated_at";
+
+const TOKEN_COLUMNS =
+  "id, name, token_hash, allowed_scenes, permissions, expires_at, revoked_at, last_used_at, created_at";
+
+const INIT_BUSY_MAX_ATTEMPTS = 20;
+
+function isSqliteBusyError(err: unknown): boolean {
+  if (!(err instanceof Error)) {
+    return false;
+  }
+  const errcode = (err as { errcode?: unknown }).errcode;
+  if (errcode === 5 || errcode === 6) {
+    return true;
+  }
+  const msg = err.message.toLowerCase();
+  return (
+    msg.includes("database is locked") ||
+    msg.includes("database table is locked") ||
+    msg.includes("sqlite_busy")
+  );
+}
+
+async function execWithBusyRetry(db: DatabaseSync, sql: string): Promise<void> {
+  for (let attempt = 0; attempt < INIT_BUSY_MAX_ATTEMPTS; attempt++) {
+    try {
+      db.exec(sql);
+      return;
+    } catch (err) {
+      if (!isSqliteBusyError(err) || attempt === INIT_BUSY_MAX_ATTEMPTS - 1) {
+        throw err;
+      }
+      const delayMs = 15 + attempt * 10 + Math.floor(Math.random() * 15);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
+export function getDefaultDbPath(): string {
+  return join(homedir(), ".ownbrain", "brain.db");
+}
+
+export class SQLiteAdapter implements StorageAdapter {
+  readonly driver = "sqlite" as const;
+  private readonly dbPath: string;
+  private db: DatabaseSync | null = null;
+
+  constructor(dbPath: string = getDefaultDbPath()) {
+    this.dbPath = dbPath;
+  }
+
+  private requireDb(): DatabaseSync {
+    if (!this.db) {
+      throw new Error("SQLiteAdapter is not initialized. Call init() first.");
+    }
+    return this.db;
+  }
+
+  async init(): Promise<void> {
+    if (!this.db) {
+      if (this.dbPath !== ":memory:") {
+        mkdirSync(dirname(this.dbPath), { recursive: true, mode: 0o700 });
+      }
+      this.db = new DatabaseSync(this.dbPath);
+    }
+
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    if (this.dbPath !== ":memory:") {
+      // Configure busy_timeout BEFORE switching journal_mode to WAL, and retry
+      // WAL + schema DDL when multiple processes initialize a brand-new DB simultaneously.
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+      await execWithBusyRetry(this.db, "PRAGMA journal_mode = WAL;");
+    }
+
+    for (const statement of SCHEMA_STATEMENTS) {
+      await execWithBusyRetry(this.db, statement);
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.db) {
+      this.db.close();
+      this.db = null;
+    }
+  }
+
+  async createMemory(record: CreateMemoryRecord): Promise<Memory> {
+    const db = this.requireDb();
+    try {
+      db.prepare(
+        `INSERT INTO memories (
+          id, content, type, scene, priority, device, client,
+          content_normalized, content_hash, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        record.id,
+        record.content,
+        record.type,
+        record.scene,
+        record.priority,
+        record.device,
+        record.client,
+        record.content_normalized,
+        record.content_hash,
+        record.created_at,
+        record.updated_at,
+      );
+    } catch (err) {
+      if (isDuplicateMemoryConstraintError(err)) {
+        throw new DuplicateMemoryError(record.scene, record.content_hash);
+      }
+      throw err;
+    }
+    return { ...record };
+  }
+
+  async getMemoryById(id: string): Promise<Memory | null> {
+    const db = this.requireDb();
+    const row = db
+      .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.id = ?`)
+      .get(id) as SqlRow | undefined;
+    return row ? mapMemoryRow(row) : null;
+  }
+
+  async findMemoryByHash(
+    scene: string,
+    contentHash: string,
+  ): Promise<Memory | null> {
+    const db = this.requireDb();
+    const row = db
+      .prepare(
+        `SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.scene = ? AND m.content_hash = ?`,
+      )
+      .get(scene, contentHash) as SqlRow | undefined;
+    return row ? mapMemoryRow(row) : null;
+  }
+
+  async searchMemories(
+    query: SearchMemoriesQuery,
+  ): Promise<MemorySearchResult[]> {
+    const db = this.requireDb();
+    const trimmedQuery = query.query.trim();
+    if (trimmedQuery.length === 0 || query.limit <= 0) {
+      return [];
+    }
+
+    const filter = buildMemoryFilterClause({
+      allowedScenes: query.allowedScenes,
+      scene: query.scene,
+      type: query.type,
+      device: query.device,
+    });
+    if (filter.impossible) {
+      return [];
+    }
+
+    const tier = buildSceneTierExpression(query.currentScene, "m");
+    const ftsQuery = buildFtsMatchQuery(trimmedQuery);
+
+    if (ftsQuery !== null) {
+      const whereClause = filter.sql
+        ? `memories_fts MATCH ? AND ${filter.sql}`
+        : "memories_fts MATCH ?";
+
+      const sql = `
+        SELECT
+          ${MEMORY_COLUMNS},
+          (${tier.sql}) AS scene_tier,
+          (MAX(0.0, -bm25(memories_fts)) + (m.priority / 100.0)) AS score
+        FROM memories_fts
+        JOIN memories m ON m.row_id = memories_fts.rowid
+        WHERE ${whereClause}
+        ORDER BY scene_tier ASC, score DESC, m.created_at DESC, m.id ASC
+        LIMIT ?
+      `;
+
+      const params: SqlParam[] = [
+        ...tier.params,
+        ftsQuery,
+        ...filter.params,
+        query.limit,
+      ];
+
+      try {
+        const rows = db.prepare(sql).all(...params) as SqlRow[];
+        if (rows.length > 0) {
+          return rows.map((row) => ({
+            memory: mapMemoryRow(row),
+            score: Number(row.score),
+          }));
+        }
+      } catch {
+        // Fall through to parameterized LIKE fallback if FTS5 rejects a query.
+      }
+    }
+
+    return this.searchMemoriesFallback(
+      db,
+      trimmedQuery,
+      filter,
+      tier,
+      query.limit,
+    );
+  }
+
+  private searchMemoriesFallback(
+    db: DatabaseSync,
+    trimmedQuery: string,
+    filter: { sql: string; params: SqlParam[] },
+    tier: { sql: string; params: SqlParam[] },
+    limit: number,
+  ): MemorySearchResult[] {
+    const likeCondition = "m.content_normalized LIKE ? ESCAPE '\\'";
+    const whereClause = filter.sql
+      ? `${likeCondition} AND ${filter.sql}`
+      : likeCondition;
+
+    const sql = `
+      SELECT
+        ${MEMORY_COLUMNS},
+        (${tier.sql}) AS scene_tier,
+        (m.priority / 100.0) AS score
+      FROM memories m
+      WHERE ${whereClause}
+      ORDER BY scene_tier ASC, score DESC, m.created_at DESC, m.id ASC
+      LIMIT ?
+    `;
+
+    const params: SqlParam[] = [
+      ...tier.params,
+      `%${escapeLikePattern(trimmedQuery)}%`,
+      ...filter.params,
+      limit,
+    ];
+
+    const rows = db.prepare(sql).all(...params) as SqlRow[];
+    return rows.map((row) => ({
+      memory: mapMemoryRow(row),
+      score: Number(row.score),
+    }));
+  }
+
+  async listMemories(query: ListMemoriesQuery): Promise<ListMemoriesResult> {
+    const db = this.requireDb();
+    const filter = buildMemoryFilterClause({
+      allowedScenes: query.allowedScenes,
+      scene: query.scene,
+      type: query.type,
+      device: query.device,
+      normalizedContains: query.normalizedContains,
+    });
+    if (filter.impossible) {
+      return { items: [], total: 0 };
+    }
+
+    const whereSql = filter.sql ? `WHERE ${filter.sql}` : "";
+    const countRow = db
+      .prepare(`SELECT COUNT(*) AS total FROM memories m ${whereSql}`)
+      .get(...filter.params) as SqlRow;
+
+    const rows = db
+      .prepare(
+        `SELECT ${MEMORY_COLUMNS}
+         FROM memories m
+         ${whereSql}
+         ORDER BY m.created_at DESC, m.id ASC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...filter.params, query.limit, query.offset) as SqlRow[];
+
+    return {
+      items: rows.map(mapMemoryRow),
+      total: Number(countRow.total),
+    };
+  }
+
+  async updateMemory(
+    id: string,
+    patch: UpdateMemoryRecord,
+  ): Promise<Memory | null> {
+    const db = this.requireDb();
+    const existing = await this.getMemoryById(id);
+    if (!existing) {
+      return null;
+    }
+
+    const assignments: string[] = [];
+    const params: SqlParam[] = [];
+
+    if (patch.content !== undefined) {
+      assignments.push(
+        "content = ?",
+        "content_normalized = ?",
+        "content_hash = ?",
+      );
+      params.push(
+        patch.content,
+        patch.content_normalized,
+        patch.content_hash,
+      );
+    }
+    if (patch.type !== undefined) {
+      assignments.push("type = ?");
+      params.push(patch.type);
+    }
+    if (patch.scene !== undefined) {
+      assignments.push("scene = ?");
+      params.push(patch.scene);
+    }
+    if (patch.priority !== undefined) {
+      assignments.push("priority = ?");
+      params.push(patch.priority);
+    }
+
+    assignments.push("updated_at = ?");
+    params.push(patch.updated_at, id);
+
+    try {
+      db.prepare(`UPDATE memories SET ${assignments.join(", ")} WHERE id = ?`).run(
+        ...params,
+      );
+    } catch (err) {
+      if (isDuplicateMemoryConstraintError(err)) {
+        const targetScene = patch.scene ?? existing.scene;
+        const targetHash = patch.content_hash ?? existing.content_hash;
+        throw new DuplicateMemoryError(targetScene, targetHash);
+      }
+      throw err;
+    }
+
+    return this.getMemoryById(id);
+  }
+
+  async deleteMemory(id: string): Promise<boolean> {
+    const db = this.requireDb();
+    const info = db.prepare("DELETE FROM memories WHERE id = ?").run(id);
+    return Number(info.changes) > 0;
+  }
+
+  async clearMemories(): Promise<number> {
+    const db = this.requireDb();
+    const info = db.prepare("DELETE FROM memories").run();
+    return Number(info.changes);
+  }
+
+  async getMemoryStats(allowedScenes: readonly string[]): Promise<MemoryStats> {
+    const db = this.requireDb();
+    const filter = buildMemoryFilterClause({ allowedScenes });
+    if (filter.impossible) {
+      return { total: 0, byScene: {}, byDevice: {} };
+    }
+
+    const whereSql = filter.sql ? `WHERE ${filter.sql}` : "";
+    const sceneRows = db
+      .prepare(
+        `SELECT m.scene AS scene, COUNT(*) AS count
+         FROM memories m
+         ${whereSql}
+         GROUP BY m.scene`,
+      )
+      .all(...filter.params) as SqlRow[];
+
+    const byScene: Record<string, number> = {};
+    let total = 0;
+    for (const row of sceneRows) {
+      const count = Number(row.count);
+      Object.defineProperty(byScene, String(row.scene), {
+        value: count,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+      total += count;
+    }
+
+    const deviceWhereSql = filter.sql
+      ? `WHERE ${filter.sql} AND m.device IS NOT NULL`
+      : "WHERE m.device IS NOT NULL";
+    const deviceRows = db
+      .prepare(
+        `SELECT m.device AS device, COUNT(*) AS count
+         FROM memories m
+         ${deviceWhereSql}
+         GROUP BY m.device`,
+      )
+      .all(...filter.params) as SqlRow[];
+
+    const byDevice: Record<string, number> = {};
+    for (const row of deviceRows) {
+      Object.defineProperty(byDevice, String(row.device), {
+        value: Number(row.count),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+
+    return { total, byScene, byDevice };
+  }
+
+  async createToken(record: CreateDeviceTokenRecord): Promise<DeviceToken> {
+    const db = this.requireDb();
+    db.prepare(
+      `INSERT INTO device_tokens (
+        id, name, token_hash, allowed_scenes, permissions,
+        expires_at, revoked_at, last_used_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      record.id,
+      record.name,
+      record.token_hash,
+      JSON.stringify(record.allowed_scenes),
+      record.permissions,
+      record.expires_at,
+      record.revoked_at,
+      record.last_used_at,
+      record.created_at,
+    );
+    return {
+      ...record,
+      allowed_scenes: [...record.allowed_scenes],
+    };
+  }
+
+  async getTokenByHash(tokenHash: string): Promise<DeviceToken | null> {
+    const db = this.requireDb();
+    const row = db
+      .prepare(`SELECT ${TOKEN_COLUMNS} FROM device_tokens WHERE token_hash = ?`)
+      .get(tokenHash) as SqlRow | undefined;
+    return row ? mapTokenRow(row) : null;
+  }
+
+  async listTokens(): Promise<DeviceToken[]> {
+    const db = this.requireDb();
+    const rows = db
+      .prepare(
+        `SELECT ${TOKEN_COLUMNS} FROM device_tokens ORDER BY created_at DESC, id ASC`,
+      )
+      .all() as SqlRow[];
+    return rows.map(mapTokenRow);
+  }
+
+  async revokeToken(id: string, revokedAt: string): Promise<boolean> {
+    const db = this.requireDb();
+    const info = db
+      .prepare(
+        "UPDATE device_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+      )
+      .run(revokedAt, id);
+    return Number(info.changes) > 0;
+  }
+
+  async touchTokenLastUsed(id: string, usedAt: string): Promise<void> {
+    const db = this.requireDb();
+    db.prepare("UPDATE device_tokens SET last_used_at = ? WHERE id = ?").run(
+      usedAt,
+      id,
+    );
+  }
+}

@@ -1,0 +1,66 @@
+/**
+ * Shared SQLite / Cloudflare D1 schema DDL.
+ * Intentionally excludes SQLite-only PRAGMAs (such as WAL) so Cloudflare D1
+ * can execute the exact same statements in P3-01.
+ *
+ * Uses an explicit `row_id INTEGER PRIMARY KEY` so `VACUUM` can never renumber
+ * rowids referenced by the external-content FTS5 table `memories_fts`.
+ */
+export const SCHEMA_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS memories (
+    row_id INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    content TEXT NOT NULL,
+    type TEXT NOT NULL CHECK (type IN ('fact', 'decision', 'project', 'persona')),
+    scene TEXT NOT NULL,
+    priority INTEGER NOT NULL CHECK (priority >= 1 AND priority <= 100),
+    device TEXT,
+    client TEXT,
+    content_normalized TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(scene, content_hash)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_memories_created_id
+    ON memories(created_at DESC, id ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_memories_scene_created_id
+    ON memories(scene, created_at DESC, id ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_memories_type
+    ON memories(type)`,
+  `CREATE INDEX IF NOT EXISTS idx_memories_device
+    ON memories(device)`,
+  `CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    content_normalized,
+    content='memories',
+    content_rowid='row_id',
+    tokenize='unicode61'
+  )`,
+  `CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts(rowid, content_normalized)
+    VALUES (new.row_id, new.content_normalized);
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, content_normalized)
+    VALUES ('delete', old.row_id, old.content_normalized);
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF content_normalized ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, content_normalized)
+    VALUES ('delete', old.row_id, old.content_normalized);
+    INSERT INTO memories_fts(rowid, content_normalized)
+    VALUES (new.row_id, new.content_normalized);
+  END`,
+  `CREATE TABLE IF NOT EXISTS device_tokens (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    allowed_scenes TEXT NOT NULL,
+    permissions TEXT NOT NULL CHECK (permissions IN ('read', 'read_write', 'admin')),
+    expires_at TEXT,
+    revoked_at TEXT,
+    last_used_at TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_device_tokens_created_id
+    ON device_tokens(created_at DESC, id ASC)`,
+];

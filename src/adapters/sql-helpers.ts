@@ -1,0 +1,171 @@
+import {
+  DEFAULT_SCENE,
+  WILDCARD_SCENE,
+  type DeviceToken,
+  type Memory,
+  type MemoryType,
+  type TokenPermission,
+} from "../core/index.js";
+
+export type SqlParam = string | number | null;
+
+export interface SqlWhereClause {
+  /** True when the scope/filter combination can never match any row (fail-closed). */
+  impossible: boolean;
+  /** Parameterized SQL predicate (without leading WHERE), or empty string if unrestricted. */
+  sql: string;
+  params: SqlParam[];
+}
+
+export interface MemoryFilterOptions {
+  allowedScenes: readonly string[];
+  scene?: string;
+  type?: MemoryType;
+  device?: string;
+  normalizedContains?: string;
+}
+
+const FTS_TOKEN_PATTERN = /[\p{L}\p{N}]+/gu;
+
+/**
+ * Escapes `\`, `%`, and `_` for parameterized `LIKE ? ESCAPE '\'` queries so
+ * wildcards in user input are matched literally.
+ */
+export function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
+/**
+ * Builds a safe FTS5 MATCH expression by extracting Unicode letter/digit tokens,
+ * quoting each token as a literal, and joining them with `OR` so natural-language
+ * multi-word queries match partial overlaps while BM25 ranks higher-overlap rows first.
+ * Quoting neutralizes FTS5 operators (`OR`, `AND`, `NOT`, `NEAR`) and syntax characters.
+ * Returns `null` when no alphanumeric tokens exist (caller should use LIKE fallback).
+ */
+export function buildFtsMatchQuery(normalizedQuery: string): string | null {
+  const tokens = normalizedQuery.match(FTS_TOKEN_PATTERN);
+  if (!tokens || tokens.length === 0) {
+    return null;
+  }
+  return tokens.map((token) => `"${token}"`).join(" OR ");
+}
+
+/**
+ * Builds parameterized SQL predicates enforcing `allowedScenes` and optional
+ * filters directly inside SQL before `LIMIT`/`OFFSET`.
+ */
+export function buildMemoryFilterClause(
+  options: MemoryFilterOptions,
+  tableAlias = "m",
+): SqlWhereClause {
+  const { allowedScenes, scene, type, device, normalizedContains } = options;
+
+  // Fail closed on empty scene scope.
+  if (allowedScenes.length === 0) {
+    return { impossible: true, sql: "", params: [] };
+  }
+
+  const hasWildcard = allowedScenes.includes(WILDCARD_SCENE);
+  if (scene !== undefined && !hasWildcard && !allowedScenes.includes(scene)) {
+    return { impossible: true, sql: "", params: [] };
+  }
+
+  const conditions: string[] = [];
+  const params: SqlParam[] = [];
+
+  if (scene !== undefined) {
+    conditions.push(`${tableAlias}.scene = ?`);
+    params.push(scene);
+  } else if (!hasWildcard) {
+    const placeholders = allowedScenes.map(() => "?").join(", ");
+    conditions.push(`${tableAlias}.scene IN (${placeholders})`);
+    params.push(...allowedScenes);
+  }
+
+  if (type !== undefined) {
+    conditions.push(`${tableAlias}.type = ?`);
+    params.push(type);
+  }
+
+  if (device !== undefined) {
+    conditions.push(`${tableAlias}.device = ?`);
+    params.push(device);
+  }
+
+  if (normalizedContains !== undefined && normalizedContains.length > 0) {
+    conditions.push(`${tableAlias}.content_normalized LIKE ? ESCAPE '\\'`);
+    params.push(`%${escapeLikePattern(normalizedContains)}%`);
+  }
+
+  return {
+    impossible: false,
+    sql: conditions.join(" AND "),
+    params,
+  };
+}
+
+/**
+ * Builds the parameterized `CASE` expression implementing the 3-tier scene
+ * ranking order (`currentScene` -> `General` -> other scenes) inside SQL.
+ */
+export function buildSceneTierExpression(
+  currentScene: string | undefined,
+  tableAlias = "m",
+): { sql: string; params: SqlParam[] } {
+  if (currentScene !== undefined) {
+    return {
+      sql: `CASE WHEN ${tableAlias}.scene = ? THEN 0 WHEN ${tableAlias}.scene = ? THEN 1 ELSE 2 END`,
+      params: [currentScene, DEFAULT_SCENE],
+    };
+  }
+  return {
+    sql: `CASE WHEN ${tableAlias}.scene = ? THEN 1 ELSE 2 END`,
+    params: [DEFAULT_SCENE],
+  };
+}
+
+export type SqlRow = Record<string, unknown>;
+
+export function mapMemoryRow(row: SqlRow): Memory {
+  return {
+    id: String(row.id),
+    content: String(row.content),
+    type: String(row.type) as MemoryType,
+    scene: String(row.scene),
+    priority: Number(row.priority),
+    device: row.device == null ? null : String(row.device),
+    client: row.client == null ? null : String(row.client),
+    content_normalized: String(row.content_normalized),
+    content_hash: String(row.content_hash),
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+export function mapTokenRow(row: SqlRow): DeviceToken {
+  const parsedScenes = JSON.parse(String(row.allowed_scenes)) as unknown;
+  const allowedScenes = Array.isArray(parsedScenes)
+    ? parsedScenes.filter((s): s is string => typeof s === "string")
+    : [];
+
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    token_hash: String(row.token_hash),
+    allowed_scenes: allowedScenes,
+    permissions: String(row.permissions) as TokenPermission,
+    expires_at: row.expires_at == null ? null : String(row.expires_at),
+    revoked_at: row.revoked_at == null ? null : String(row.revoked_at),
+    last_used_at: row.last_used_at == null ? null : String(row.last_used_at),
+    created_at: String(row.created_at),
+  };
+}
+
+export function isDuplicateMemoryConstraintError(err: unknown): boolean {
+  if (!(err instanceof Error)) {
+    return false;
+  }
+  return err.message.includes(
+    "UNIQUE constraint failed: memories.scene, memories.content_hash",
+  );
+}
