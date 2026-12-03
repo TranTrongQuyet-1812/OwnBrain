@@ -2,13 +2,20 @@
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { detectLanguage, formatMessage, getMessages } from "../i18n/index.js";
-import { runTokenCommand, type CliIo } from "./token.js";
+import {
+  checkRuntimeSupport,
+  type RuntimeCheckOptions,
+} from "./runtime-check.js";
+import type { StdioStreams } from "./stdio.js";
+import type { CliIo } from "./token.js";
 
 export interface RunCliOptions {
   io?: CliIo;
   env?: Record<string, string | undefined>;
   now?: () => Date;
   systemLocale?: string;
+  runtimeCheck?: RuntimeCheckOptions;
+  stdioStreams?: StdioStreams;
 }
 
 interface LeadingGlobalOptions {
@@ -94,6 +101,18 @@ export async function runCli(
   );
   const messages = getMessages(lang);
 
+  // Verify Node >=22.16 / >=24 and SQLite FTS5 BEFORE dynamically importing
+  // modules that load `node:sqlite`, so older Node runtimes get a localized error.
+  const runtime = await checkRuntimeSupport(options?.runtimeCheck);
+  if (!runtime.ok) {
+    const template =
+      runtime.reason === "node_version"
+        ? messages.unsupportedNodeVersion
+        : messages.missingSqliteFts5;
+    io.stderr(`${formatMessage(template, { version: runtime.version })}\n`);
+    return 1;
+  }
+
   if (leading.missingOption) {
     io.stderr(
       `${formatMessage(messages.missingRequiredOption, { option: leading.missingOption })}\n`,
@@ -107,7 +126,20 @@ export async function runCli(
     return 0;
   }
 
+  if (command === "stdio") {
+    const { runStdioCommand } = await import("./stdio.js");
+    return runStdioCommand(leading.rest.slice(1), {
+      io,
+      messages,
+      env,
+      now,
+      defaultDbPath: leading.db,
+      stdioStreams: options?.stdioStreams,
+    });
+  }
+
   if (command === "token") {
+    const { runTokenCommand } = await import("./token.js");
     return runTokenCommand(leading.rest.slice(1), {
       io,
       messages,

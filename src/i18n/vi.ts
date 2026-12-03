@@ -5,6 +5,7 @@ export const vi: Messages = {
     "Cách dùng: ownbrain <lệnh> [tùy chọn]",
     "",
     "Các lệnh:",
+    "  stdio          Chạy MCP server qua stdio (chế độ admin cục bộ)",
     "  token create   Tạo token thiết bị mới",
     "  token list     Liệt kê token thiết bị (không in token hay hash)",
     "  token revoke   Thu hồi token thiết bị theo ID",
@@ -14,6 +15,16 @@ export const vi: Messages = {
     "  --lang <en|vi>    Đổi ngôn ngữ hiển thị (mặc định: OWNBRAIN_LANG hoặc ngôn ngữ máy)",
     "  -h, --help        Xem hướng dẫn",
   ].join("\n"),
+  stdioUsage: [
+    "Cách dùng: ownbrain stdio [--db <đường dẫn>] [--lang <en|vi>]",
+    "",
+    "Khởi chạy OwnBrain MCP server qua stdin/stdout (chế độ admin cục bộ).",
+    "stdout chỉ dành cho giao thức MCP JSON-RPC.",
+  ].join("\n"),
+  unsupportedNodeVersion:
+    "Phiên bản Node.js không được hỗ trợ: {version}. OwnBrain cần Node.js 22.16.0+ (nhánh 22.x) hoặc 24.0.0+ có sẵn SQLite FTS5.",
+  missingSqliteFts5:
+    "Môi trường Node.js hiện tại ({version}) không có SQLite FTS5 tích hợp. OwnBrain cần Node.js 22.16.0+ (nhánh 22.x) hoặc 24.0.0+.",
   tokenUsage: [
     "Cách dùng:",
     "  ownbrain token create --name <tên> --scenes <s1,s2> --permissions <read|read_write|admin> [--expires <4h|7d|ISO>] [--db <đường dẫn>]",

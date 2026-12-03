@@ -56,38 +56,121 @@ export const allowedSceneSchema = labelSchema;
 export const allowedScenesSchema = z.array(allowedSceneSchema).min(1).max(100);
 
 export const rememberInputSchema = z.strictObject({
-  content: contentSchema,
-  type: memoryTypeSchema.default("fact"),
-  scene: sceneSchema.default(DEFAULT_SCENE),
-  priority: prioritySchema.default(DEFAULT_PRIORITY),
-  device: labelSchema.optional(),
-  client: labelSchema.optional(),
+  content: contentSchema.describe(
+    "Memory content to store (1-10,000 characters, trimmed NFC; secrets are rejected).",
+  ),
+  type: memoryTypeSchema
+    .default("fact")
+    .describe(
+      "Memory category: fact, decision, project, or persona (default: fact).",
+    ),
+  scene: sceneSchema
+    .default(DEFAULT_SCENE)
+    .describe(
+      'Context scene name (1-100 characters, no control characters, cannot be "*"; default: General).',
+    ),
+  priority: prioritySchema
+    .default(DEFAULT_PRIORITY)
+    .describe("Importance priority integer from 1 to 100 (default: 85)."),
+  device: labelSchema
+    .optional()
+    .describe(
+      "Optional source device label (1-100 characters, no control characters).",
+    ),
+  client: labelSchema
+    .optional()
+    .describe(
+      "Optional MCP client label (1-100 characters, no control characters).",
+    ),
 });
 
 export const recallInputSchema = z.strictObject({
-  query: nfcTextSchema(500),
-  limit: z.number().int().min(1).max(50).default(5),
-  scene: sceneSchema.optional(),
-  current_scene: sceneSchema.optional(),
-  type: memoryTypeSchema.optional(),
-  device: labelSchema.optional(),
+  query: nfcTextSchema(500).describe(
+    "Search query in Vietnamese, English, or mixed text (1-500 characters).",
+  ),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(50)
+    .default(5)
+    .describe("Maximum number of results to return (integer 1-50, default: 5)."),
+  scene: sceneSchema
+    .optional()
+    .describe(
+      'Optional strict scene filter (1-100 characters, no control characters, cannot be "*").',
+    ),
+  current_scene: sceneSchema
+    .optional()
+    .describe(
+      'Optional active scene to boost in ranking without excluding other allowed scenes (1-100 characters, no control characters, cannot be "*").',
+    ),
+  type: memoryTypeSchema
+    .optional()
+    .describe(
+      "Optional memory category filter: fact, decision, project, or persona.",
+    ),
+  device: labelSchema
+    .optional()
+    .describe(
+      "Optional device label filter (1-100 characters, no control characters).",
+    ),
 });
 
 export const listMemoriesInputSchema = z.strictObject({
-  scene: sceneSchema.optional(),
-  type: memoryTypeSchema.optional(),
-  device: labelSchema.optional(),
-  limit: z.number().int().min(1).max(100).default(20),
-  offset: z.number().int().min(0).default(0),
+  scene: sceneSchema
+    .optional()
+    .describe(
+      'Optional scene filter (1-100 characters, no control characters, cannot be "*").',
+    ),
+  type: memoryTypeSchema
+    .optional()
+    .describe(
+      "Optional memory category filter: fact, decision, project, or persona.",
+    ),
+  device: labelSchema
+    .optional()
+    .describe(
+      "Optional device label filter (1-100 characters, no control characters).",
+    ),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(100)
+    .default(20)
+    .describe("Page size (integer 1-100, default: 20)."),
+  offset: z
+    .number()
+    .int()
+    .min(0)
+    .default(0)
+    .describe("Number of records to skip for pagination (integer >= 0, default: 0)."),
 });
 
 export const updateMemoryInputSchema = z
   .strictObject({
-    id: idSchema,
-    content: contentSchema.optional(),
-    type: memoryTypeSchema.optional(),
-    scene: sceneSchema.optional(),
-    priority: prioritySchema.optional(),
+    id: idSchema.describe(
+      "ID of the memory to update (1-128 characters, no control characters).",
+    ),
+    content: contentSchema
+      .optional()
+      .describe(
+        "Replacement memory content (1-10,000 characters, trimmed NFC; secrets are rejected).",
+      ),
+    type: memoryTypeSchema
+      .optional()
+      .describe(
+        "Replacement memory category: fact, decision, project, or persona.",
+      ),
+    scene: sceneSchema
+      .optional()
+      .describe(
+        'Target scene name to move the memory into (1-100 characters, no control characters, cannot be "*").',
+      ),
+    priority: prioritySchema
+      .optional()
+      .describe("Replacement priority integer from 1 to 100."),
   })
   .refine(
     (data) =>
@@ -100,9 +183,25 @@ export const updateMemoryInputSchema = z
 
 export const forgetMemoryInputSchema = z
   .strictObject({
-    id: idSchema.optional(),
-    keyword: nfcTextSchema(200).optional(),
-    limit: z.number().int().min(1).max(50).default(20),
+    id: idSchema
+      .optional()
+      .describe(
+        "Exact memory ID to delete (1-128 characters, no control characters). Provide either id or keyword, not both.",
+      ),
+    keyword: nfcTextSchema(200)
+      .optional()
+      .describe(
+        "Case-insensitive accented keyword to preview matching memories without deleting (1-200 characters). Provide either id or keyword, not both.",
+      ),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(50)
+      .default(20)
+      .describe(
+        "Maximum preview matches to return when searching by keyword (integer 1-50, default: 20).",
+      ),
   })
   .refine(
     (data) => (data.id !== undefined) !== (data.keyword !== undefined),
@@ -113,39 +212,88 @@ export const forgetMemoryInputSchema = z
   );
 
 export const getPersonaInputSchema = z.strictObject({
-  scene: sceneSchema.optional(),
+  scene: sceneSchema
+    .optional()
+    .describe(
+      'Optional scene filter (1-100 characters, no control characters, cannot be "*"). Omit to return deduplicated persona entries across all allowed scenes.',
+    ),
 });
 
 export const memoryStatusInputSchema = z.strictObject({});
 
 // Export returns content in the response and never accepts a server filesystem path.
 export const exportMemoryInputSchema = z.strictObject({
-  format: exportFormatSchema.default("json"),
-  scene: sceneSchema.optional(),
+  format: exportFormatSchema
+    .default("json")
+    .describe("Export format returned inline in the response: json or markdown (default: json)."),
+  scene: sceneSchema
+    .optional()
+    .describe(
+      'Optional scene filter (1-100 characters, no control characters, cannot be "*").',
+    ),
 });
 
 // Strip derived export metadata (such as id or content_hash) so exported JSON can be re-imported directly.
 export const importMemoryItemSchema = z.object({
-  content: contentSchema,
-  type: memoryTypeSchema.default("fact"),
-  scene: sceneSchema.default(DEFAULT_SCENE),
-  priority: prioritySchema.default(DEFAULT_PRIORITY),
-  device: labelSchema.nullable().optional(),
-  client: labelSchema.nullable().optional(),
-  created_at: isoDateTimeSchema.optional(),
-  updated_at: isoDateTimeSchema.optional(),
+  content: contentSchema.describe(
+    "Memory content to import (1-10,000 characters, trimmed NFC; secrets are blocked).",
+  ),
+  type: memoryTypeSchema
+    .default("fact")
+    .describe("Memory category: fact, decision, project, or persona (default: fact)."),
+  scene: sceneSchema
+    .default(DEFAULT_SCENE)
+    .describe(
+      'Context scene name (1-100 characters, no control characters, cannot be "*"; default: General).',
+    ),
+  priority: prioritySchema
+    .default(DEFAULT_PRIORITY)
+    .describe("Importance priority integer from 1 to 100 (default: 85)."),
+  device: labelSchema
+    .nullable()
+    .optional()
+    .describe(
+      "Optional source device label (1-100 characters, no control characters, or null).",
+    ),
+  client: labelSchema
+    .nullable()
+    .optional()
+    .describe(
+      "Optional MCP client label (1-100 characters, no control characters, or null).",
+    ),
+  created_at: isoDateTimeSchema
+    .optional()
+    .describe("Optional ISO-8601 timestamp with timezone offset."),
+  updated_at: isoDateTimeSchema
+    .optional()
+    .describe("Optional ISO-8601 timestamp with timezone offset."),
 });
 
 // Import accepts OwnBrain JSON payloads only (including direct export_memory output)
 // and never accepts a server filesystem path.
 export const importMemoryInputSchema = z.strictObject({
-  version: z.literal(1).optional(),
-  exported_at: isoDateTimeSchema.optional(),
-  memories: z.array(importMemoryItemSchema).min(1).max(5_000),
+  version: z
+    .literal(1)
+    .optional()
+    .describe("Optional OwnBrain export format version (must be 1)."),
+  exported_at: isoDateTimeSchema
+    .optional()
+    .describe("Optional ISO-8601 timestamp with timezone offset from an OwnBrain export."),
+  memories: z
+    .array(importMemoryItemSchema)
+    .min(1)
+    .max(5_000)
+    .describe(
+      "Array of OwnBrain memory objects to import (1-5,000 items; each content 1-10,000 characters, scene/device/client 1-100 characters).",
+    ),
 });
 
 export const clearMemoryInputSchema = z.strictObject({
-  confirm: z.literal(true),
+  confirm: z
+    .literal(true)
+    .describe(
+      "Explicit confirmation flag; must be true to delete all memories (device tokens are preserved).",
+    ),
 });
 
 export const createTokenInputSchema = z

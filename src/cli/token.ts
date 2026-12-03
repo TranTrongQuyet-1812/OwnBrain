@@ -52,7 +52,7 @@ function parseExpiryValue(raw: string, now: Date): string | null {
   return parsedIso.success ? parsedIso.data : null;
 }
 
-function resolveDbPath(
+export function resolveDbPath(
   flagDb: string | undefined,
   defaultDbPath: string | undefined,
   env: Record<string, string | undefined>,

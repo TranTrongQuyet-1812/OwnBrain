@@ -3,6 +3,7 @@ export const en = {
     "Usage: ownbrain <command> [options]",
     "",
     "Commands:",
+    "  stdio          Start MCP server over stdio (local admin mode)",
     "  token create   Create a new device token",
     "  token list     List device tokens (never displays token values or hashes)",
     "  token revoke   Revoke a device token by ID",
@@ -12,6 +13,16 @@ export const en = {
     "  --lang <en|vi>    Override display language (default: OWNBRAIN_LANG or system locale)",
     "  -h, --help        Show help",
   ].join("\n"),
+  stdioUsage: [
+    "Usage: ownbrain stdio [--db <path>] [--lang <en|vi>]",
+    "",
+    "Starts the OwnBrain MCP server over standard input/output (local admin mode).",
+    "Do not print extra output to stdout; it is reserved for MCP JSON-RPC frames.",
+  ].join("\n"),
+  unsupportedNodeVersion:
+    "Unsupported Node.js version: {version}. OwnBrain requires Node.js 22.16.0+ (22.x) or 24.0.0+ with built-in SQLite FTS5 support.",
+  missingSqliteFts5:
+    "Built-in SQLite FTS5 support is unavailable in this Node.js runtime ({version}). OwnBrain requires Node.js 22.16.0+ (22.x) or 24.0.0+.",
   tokenUsage: [
     "Usage:",
     "  ownbrain token create --name <name> --scenes <s1,s2> --permissions <read|read_write|admin> [--expires <4h|7d|ISO>] [--db <path>]",
