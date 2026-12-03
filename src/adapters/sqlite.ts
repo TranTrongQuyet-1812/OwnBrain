@@ -1,10 +1,4 @@
-import {
-  chmodSync,
-  closeSync,
-  constants as fsConstants,
-  mkdirSync,
-  openSync,
-} from "node:fs";
+import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -76,23 +70,49 @@ async function execWithBusyRetry(db: DatabaseSync, sql: string): Promise<void> {
   }
 }
 
-function tightenFilePermissions(filePath: string, createIfMissing: boolean): void {
-  if (process.platform === "win32") {
+export interface PrivateDbFileOps {
+  platform?: NodeJS.Platform;
+  open?: (path: string, flags: string, mode: number) => number;
+  close?: (fd: number) => void;
+  chmod?: (path: string, mode: number) => void;
+}
+
+/**
+ * Ensures the SQLite main DB file has 0600 permissions on POSIX without ever
+ * opening and closing an extra fd on an existing file (closing any fd on POSIX
+ * drops all advisory fcntl locks held by this process on that inode; see
+ * sqlite.org/howtocorrupt §2.2).
+ */
+export function ensurePrivateDbFile(
+  filePath: string,
+  ops?: PrivateDbFileOps,
+): void {
+  const platform = ops?.platform ?? process.platform;
+  if (platform === "win32") {
     return;
   }
-  if (createIfMissing) {
-    // Atomically create the DB file as 0600 before SQLite opens it so there is no
-    // window where the file is world-readable, and also tighten pre-existing files.
-    const fd = openSync(
-      filePath,
-      fsConstants.O_CREAT | fsConstants.O_RDWR,
-      0o600,
-    );
+  const open = ops?.open ?? ((p, f, m) => openSync(p, f, m));
+  const close = ops?.close ?? closeSync;
+  const chmod = ops?.chmod ?? chmodSync;
+
+  try {
+    const fd = open(filePath, "wx", 0o600);
     try {
-      chmodSync(filePath, 0o600);
+      chmod(filePath, 0o600);
     } finally {
-      closeSync(fd);
+      close(fd);
     }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+      chmod(filePath, 0o600);
+      return;
+    }
+    throw err;
+  }
+}
+
+function tightenExistingSidecarFile(filePath: string): void {
+  if (process.platform === "win32") {
     return;
   }
   try {
@@ -128,7 +148,7 @@ export class SQLiteAdapter implements StorageAdapter {
     if (!this.db) {
       if (this.dbPath !== ":memory:") {
         mkdirSync(dirname(this.dbPath), { recursive: true, mode: 0o700 });
-        tightenFilePermissions(this.dbPath, true);
+        ensurePrivateDbFile(this.dbPath);
       }
       this.db = new DatabaseSync(this.dbPath);
     }
@@ -146,8 +166,8 @@ export class SQLiteAdapter implements StorageAdapter {
     }
 
     if (this.dbPath !== ":memory:") {
-      tightenFilePermissions(`${this.dbPath}-wal`, false);
-      tightenFilePermissions(`${this.dbPath}-shm`, false);
+      tightenExistingSidecarFile(`${this.dbPath}-wal`);
+      tightenExistingSidecarFile(`${this.dbPath}-shm`);
     }
   }
 

@@ -13,7 +13,11 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
-import { getDefaultDbPath, SQLiteAdapter } from "../src/adapters/sqlite.js";
+import {
+  ensurePrivateDbFile,
+  getDefaultDbPath,
+  SQLiteAdapter,
+} from "../src/adapters/sqlite.js";
 import { normalizeForSearch } from "../src/core/index.js";
 import { runStorageAdapterContractTests } from "./storage-contract.js";
 
@@ -144,6 +148,43 @@ describe("SQLiteAdapter file persistence and defaults", () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it("uses wx exclusive create for new DB files and never opens/closes an fd on existing files (POSIX fcntl lock safety)", () => {
+    const calls: string[] = [];
+    // Case 1: brand-new file -> opens with "wx" and mode 0o600, then chmods and closes
+    ensurePrivateDbFile("/tmp/new.db", {
+      platform: "linux",
+      open: (p, flags, mode) => {
+        calls.push(`open:${p}:${String(flags)}:${mode.toString(8)}`);
+        return 42;
+      },
+      close: (fd) => calls.push(`close:${fd}`),
+      chmod: (p, mode) => calls.push(`chmod:${p}:${mode.toString(8)}`),
+    });
+    expect(calls).toEqual([
+      "open:/tmp/new.db:wx:600",
+      "chmod:/tmp/new.db:600",
+      "close:42",
+    ]);
+
+    // Case 2: already-existing file -> open("wx") throws EEXIST, must NOT close any fd, only chmod 0600
+    const existingCalls: string[] = [];
+    ensurePrivateDbFile("/tmp/existing.db", {
+      platform: "linux",
+      open: (_p, flags, mode) => {
+        existingCalls.push(`open:${String(flags)}:${mode.toString(8)}`);
+        const err = new Error("file exists") as NodeJS.ErrnoException;
+        err.code = "EEXIST";
+        throw err;
+      },
+      close: (fd) => existingCalls.push(`close:${fd}`),
+      chmod: (p, mode) => existingCalls.push(`chmod:${p}:${mode.toString(8)}`),
+    });
+    expect(existingCalls).toEqual([
+      "open:wx:600",
+      "chmod:/tmp/existing.db:600",
+    ]);
   });
 
   it("handles concurrent first-time init from multiple OS processes without database-is-locked errors", async () => {
