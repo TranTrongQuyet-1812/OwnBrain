@@ -454,6 +454,21 @@ describe("authorization matrix (Q1 and Q2)", () => {
       AuthorizationError,
     );
 
+    // assertSceneAccess must list allowed scenes without echoing the requested scene (prevents secret echo)
+    const fakeGhp = ["ghp", "FakeToken0123456789abcdef0123456789A"].join("_");
+    let sceneErr: unknown;
+    try {
+      assertSceneAccess(workOnly, fakeGhp);
+    } catch (err) {
+      sceneErr = err;
+    }
+    expect(sceneErr).toBeInstanceOf(AuthorizationError);
+    if (sceneErr instanceof AuthorizationError) {
+      expect(sceneErr.code).toBe("FORBIDDEN_SCENE");
+      expect(sceneErr.message).toContain("Work");
+      expect(sceneErr.message).not.toContain(fakeGhp);
+    }
+
     // NFC/NFD equivalence on scene checks
     expect(canAccessScene(multiScene, "Trường".normalize("NFD"))).toBe(true);
     expect(canAccessScene(multiScene, "General")).toBe(true);

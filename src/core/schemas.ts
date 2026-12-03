@@ -136,8 +136,11 @@ export const importMemoryItemSchema = z.object({
   updated_at: isoDateTimeSchema.optional(),
 });
 
-// Import accepts OwnBrain JSON payloads only and never accepts a server filesystem path.
+// Import accepts OwnBrain JSON payloads only (including direct export_memory output)
+// and never accepts a server filesystem path.
 export const importMemoryInputSchema = z.strictObject({
+  version: z.literal(1).optional(),
+  exported_at: isoDateTimeSchema.optional(),
   memories: z.array(importMemoryItemSchema).min(1).max(5_000),
 });
 

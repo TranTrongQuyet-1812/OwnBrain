@@ -100,13 +100,13 @@ function bytesToHex(bytes: Uint8Array): string {
   return hex;
 }
 
-function createMemoryId(): string {
+export function createMemoryId(): string {
   const bytes = new Uint8Array(MEMORY_ID_RANDOM_BYTES);
   crypto.getRandomValues(bytes);
   return `mem_${bytesToHex(bytes)}`;
 }
 
-function canonicalizeAccented(value: string): string {
+export function canonicalizeAccented(value: string): string {
   return value
     .normalize("NFC")
     .replace(WHITESPACE_RUN, " ")

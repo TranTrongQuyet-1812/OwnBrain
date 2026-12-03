@@ -246,6 +246,21 @@ describe("core memory tools (remember, recall, list, update, forget)", () => {
           { query: "duong dan", scene: "Private" },
         ),
       ).rejects.toThrow(AuthorizationError);
+
+      // Requesting a forbidden scene containing a secret must never echo it in the error message
+      const fakeGhp = ["ghp", "FakeToken0123456789abcdef0123456789A"].join("_");
+      let recallSecretErr: unknown;
+      try {
+        await recallTool(
+          { adapter, auth: workReadAuth },
+          { query: "duong dan", scene: fakeGhp },
+        );
+      } catch (err) {
+        recallSecretErr = err;
+      }
+      expect(recallSecretErr).toBeInstanceOf(AuthorizationError);
+      expect((recallSecretErr as Error).message).not.toContain(fakeGhp);
+      expect((recallSecretErr as Error).message).toContain("Work");
     });
   });
 
@@ -285,6 +300,21 @@ describe("core memory tools (remember, recall, list, update, forget)", () => {
           { scene: "Private" },
         ),
       ).rejects.toThrow(AuthorizationError);
+
+      // Requesting a forbidden scene containing a secret must never echo it in the error message
+      const fakeGhp = ["ghp", "FakeToken0123456789abcdef0123456789A"].join("_");
+      let listSecretErr: unknown;
+      try {
+        await listMemoriesTool(
+          { adapter, auth: workReadAuth },
+          { scene: fakeGhp },
+        );
+      } catch (err) {
+        listSecretErr = err;
+      }
+      expect(listSecretErr).toBeInstanceOf(AuthorizationError);
+      expect((listSecretErr as Error).message).not.toContain(fakeGhp);
+      expect((listSecretErr as Error).message).toContain("Work");
     });
   });
 

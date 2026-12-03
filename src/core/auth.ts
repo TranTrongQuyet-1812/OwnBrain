@@ -381,9 +381,10 @@ export function assertSceneAccess(auth: AuthContext, scene: string): void {
     const allowedList = isValidAuthContextScope(auth)
       ? auth.allowedScenes.join(", ")
       : "none";
+    // Never echo the requested scene name so secrets passed in `scene` cannot leak into errors/logs.
     throw new AuthorizationError(
       "FORBIDDEN_SCENE",
-      `Access to scene "${scene}" is forbidden by token scope (allowed scenes: ${allowedList})`,
+      `Access to requested scene is forbidden by token scope (allowed scenes: ${allowedList})`,
     );
   }
 }
