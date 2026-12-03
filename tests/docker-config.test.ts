@@ -34,6 +34,8 @@ describe("P2-02 Docker, Tailscale, and Cloudflare Tunnel packaging", () => {
     expect(compose).toMatch(/127\.0\.0\.1:\$\{OWNBRAIN_PORT:-3777\}:3777/);
     expect(compose).not.toMatch(/^\s*-\s*"?3777:3777"?\s*$/m);
     expect(compose).not.toMatch(/0\.0\.0\.0:3777:3777/);
+    // Never mount .env wholesale via env_file (leaks sidecar secrets like TS_AUTHKEY into ownbrain)
+    expect(compose).not.toMatch(/^\s*env_file:/m);
   });
 
   it("configures Tailscale sidecar and Cloudflare Tunnel compose overlays without public host ports and sets OWNBRAIN_PUBLIC=true for Tunnel", () => {
@@ -42,6 +44,7 @@ describe("P2-02 Docker, Tailscale, and Cloudflare Tunnel packaging", () => {
     expect(tailscaleCompose).toContain("TS_AUTHKEY");
     expect(tailscaleCompose).toContain("network_mode: service:tailscale");
     expect(tailscaleCompose).not.toMatch(/^\s*ports:/m);
+    expect(tailscaleCompose).not.toMatch(/^\s*env_file:/m);
     expect(tailscaleCompose).toContain("OWNBRAIN_PUBLIC");
 
     const tunnelCompose = readRepoFile("docker-compose.tunnel.yml");
@@ -49,6 +52,7 @@ describe("P2-02 Docker, Tailscale, and Cloudflare Tunnel packaging", () => {
     expect(tunnelCompose).toContain("CLOUDFLARE_TUNNEL_TOKEN");
     expect(tunnelCompose).toMatch(/OWNBRAIN_PUBLIC\s*[:=]\s*["']?true["']?/);
     expect(tunnelCompose).not.toMatch(/^\s*ports:/m);
+    expect(tunnelCompose).not.toMatch(/^\s*env_file:/m);
   });
 
   it("provides secret-free .env.example and deployment docs with plain-HTTP and Vietnamese public-exposure warnings", () => {

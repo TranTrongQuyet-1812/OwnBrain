@@ -15,9 +15,6 @@ services:
     image: tailscale/tailscale:stable
     hostname: "${TS_HOSTNAME:-ownbrain}"
     restart: unless-stopped
-    env_file:
-      - path: .env
-        required: false
     environment:
       TS_AUTHKEY: "${TS_AUTHKEY:?Set TS_AUTHKEY in .env}"
       TS_STATE_DIR: "/var/lib/tailscale"
@@ -36,9 +33,6 @@ services:
     network_mode: service:tailscale
     depends_on:
       - tailscale
-    env_file:
-      - path: .env
-        required: false
     environment:
       OWNBRAIN_HOST: "127.0.0.1"
       OWNBRAIN_PORT: "3777"

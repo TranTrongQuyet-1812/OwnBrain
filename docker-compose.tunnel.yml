@@ -19,9 +19,6 @@ services:
       dockerfile: Dockerfile
     image: ownbrain:local
     restart: unless-stopped
-    env_file:
-      - path: .env
-        required: false
     environment:
       OWNBRAIN_HOST: "0.0.0.0"
       OWNBRAIN_PORT: "3777"
@@ -47,9 +44,6 @@ services:
     depends_on:
       - ownbrain
     command: tunnel --no-autoupdate run
-    env_file:
-      - path: .env
-        required: false
     environment:
       TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN:?Set CLOUDFLARE_TUNNEL_TOKEN in .env}"
     networks:

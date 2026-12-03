@@ -14,9 +14,6 @@ services:
       dockerfile: Dockerfile
     image: ownbrain:local
     restart: unless-stopped
-    env_file:
-      - path: .env
-        required: false
     environment:
       OWNBRAIN_HOST: "0.0.0.0"
       OWNBRAIN_PORT: "3777"
