@@ -142,6 +142,17 @@ export async function runCli(
     });
   }
 
+  if (command === "backup") {
+    const { runBackupCommand } = await import("./backup.js");
+    return runBackupCommand(leading.rest.slice(1), {
+      io,
+      messages,
+      env,
+      now,
+      defaultDbPath: leading.db,
+    });
+  }
+
   if (command === "stdio") {
     const { runStdioCommand } = await import("./stdio.js");
     return runStdioCommand(leading.rest.slice(1), {

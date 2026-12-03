@@ -5,6 +5,7 @@ export const en = {
     "Commands:",
     "  start          Start MCP Streamable HTTP server (default: 127.0.0.1:3777)",
     "  stdio          Start MCP server over stdio (local admin mode)",
+    "  backup         Create a WAL-safe SQLite backup and rotate old snapshots",
     "  token create   Create a new device token",
     "  token list     List device tokens (never displays token values or hashes)",
     "  token revoke   Revoke a device token by ID",
@@ -81,6 +82,16 @@ export const en = {
     'No device tokens found. Create one with: ownbrain token create --name "home-pc" --scenes "*" --permissions admin',
   tokenRevokedSuccess: "Revoked device token: {id}",
   tokenRevokeNotFound: "Token not found or already revoked: {id}",
+  backupUsage: [
+    "Usage: ownbrain backup [--db <path>] [--out <dir>] [--keep <N>] [--lang <en|vi>]",
+    "",
+    "Creates a consistent WAL-safe SQLite snapshot and keeps the newest N backups (default: 14).",
+  ].join("\n"),
+  backupSourceNotFound: "Database file not found: {path}",
+  invalidKeepCount: "Invalid --keep value: {keep}. Must be an integer >= 1.",
+  backupCreated: "Backup created: {path} (kept up to {keep} snapshots, removed {pruned} old).",
+  backupPlaintextWarning:
+    "SECURITY NOTICE: Backup files contain plaintext memories. Store them securely (0600 permissions, encrypted off-site storage) and never commit them to git.",
 } as const;
 
 export type MessageKey = keyof typeof en;

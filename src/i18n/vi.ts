@@ -7,6 +7,7 @@ export const vi: Messages = {
     "Các lệnh:",
     "  start          Chạy MCP Streamable HTTP server (mặc định: 127.0.0.1:3777)",
     "  stdio          Chạy MCP server qua stdio (chế độ admin cục bộ)",
+    "  backup         Sao lưu SQLite an toàn khi đang chạy WAL và xoay vòng bản cũ",
     "  token create   Tạo token thiết bị mới",
     "  token list     Liệt kê token thiết bị (không in token hay hash)",
     "  token revoke   Thu hồi token thiết bị theo ID",
@@ -84,4 +85,14 @@ export const vi: Messages = {
   tokenRevokedSuccess: "Đã thu hồi token thiết bị: {id}",
   tokenRevokeNotFound:
     "Không tìm thấy token hoặc token đã bị thu hồi trước đó: {id}",
+  backupUsage: [
+    "Cách dùng: ownbrain backup [--db <đường dẫn>] [--out <thư mục>] [--keep <N>] [--lang <en|vi>]",
+    "",
+    "Tạo bản sao lưu SQLite nhất quán ngay cả khi đang chạy WAL và giữ lại N bản gần nhất (mặc định: 14).",
+  ].join("\n"),
+  backupSourceNotFound: "Không tìm thấy file cơ sở dữ liệu: {path}",
+  invalidKeepCount: "Giá trị --keep không hợp lệ: {keep}. Phải là số nguyên >= 1.",
+  backupCreated: "Đã tạo bản sao lưu: {path} (giữ tối đa {keep} bản, đã dọn {pruned} bản cũ).",
+  backupPlaintextWarning:
+    "LƯU Ý BẢO MẬT: File sao lưu chứa ký ức dạng thô (chưa mã hóa). Hãy cất kỹ (quyền 0600, mã hóa nếu lưu ngoài máy) và tuyệt đối không đưa lên git.",
 };
