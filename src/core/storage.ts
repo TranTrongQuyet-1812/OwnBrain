@@ -162,7 +162,11 @@ export interface StorageAdapter {
     records: readonly CreateMemoryRecord[],
   ): Promise<BatchCreateMemoriesResult>;
   getMemoryById(id: string): Promise<Memory | null>;
+  getMemoriesByIds(ids: readonly string[]): Promise<Memory[]>;
   findMemoryByHash(scene: string, contentHash: string): Promise<Memory | null>;
+  findMemoriesByHashes(
+    pairs: readonly { scene: string; contentHash: string }[],
+  ): Promise<Memory[]>;
   searchMemories(query: SearchMemoriesQuery): Promise<MemorySearchResult[]>;
   listMemories(query: ListMemoriesQuery): Promise<ListMemoriesResult>;
   /** Updates a memory; throws `DuplicateMemoryError` on `UNIQUE(scene, content_hash)` violation. */

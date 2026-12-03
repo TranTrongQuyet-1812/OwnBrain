@@ -1113,27 +1113,109 @@ export function runStorageAdapterContractTests(
       expect(dupOld?.superseded_by).toBe(existingReplacement.id);
     });
 
-    it("applies a minimum similarity threshold (no single-word 'dùng' noise) and truncates long similar_memories suggestions", async () => {
+    it("suggests all 6 replacement pairs within same scene/General, ignores generic filler overlap and other scenes, and truncates long suggestions to <= 300 chars", async () => {
       const ctx = {
         adapter,
         auth: createLocalStdioAuthContext(),
         now: () => new Date("2026-12-04T10:00:00.000Z"),
       };
 
-      // 1. Two completely unrelated notes sharing ONLY the generic word "dùng" -> MUST NOT suggest
+      // 1. All 6 required replacement pairs MUST surface the earlier memory in similar_memories
+      const requiredPairs: ReadonlyArray<readonly [string, string, string]> = [
+        ["Pair1", "database is MySQL", "database is SQLite"],
+        ["Pair2", "Chốt database: MySQL", "Đổi database sang SQLite"],
+        [
+          "Pair3",
+          "Deploy lên Dokploy",
+          "Bỏ Dokploy, chuyển sang Cloudflare Workers",
+        ],
+        ["Pair4", "Server chạy cổng 3000", "Server đổi sang cổng 3777"],
+        ["Pair5", "Dùng npm để cài gói", "Chuyển sang pnpm để cài gói"],
+        ["Pair6", "Tôi thích giao diện sáng", "Tôi thích giao diện tối"],
+      ];
+
+      for (const [scene, oldText, newText] of requiredPairs) {
+        const oldSaved = await rememberTool(ctx, {
+          content: oldText,
+          type: "decision",
+          scene,
+        });
+        const newSaved = await rememberTool(ctx, {
+          content: newText,
+          type: "decision",
+          scene,
+        });
+        expect(
+          newSaved.similar_memories?.some((m) => m.id === oldSaved.id),
+          `Expected "${oldText}" -> "${newText}" to suggest old memory`,
+        ).toBe(true);
+      }
+
+      // 2. Unrelated notes sharing ONLY generic words ("dùng", "dự án", "sửa lỗi") MUST NOT suggest
       await rememberTool(ctx, {
         content: "Tôi dùng bàn phím cơ Keychron gõ code hàng ngày",
         type: "persona",
-        scene: "General",
+        scene: "NoiseCheck",
       });
-      const unrelatedRes = await rememberTool(ctx, {
+      const onlyDung = await rememberTool(ctx, {
         content: "Server production dùng Nginx làm reverse proxy",
         type: "project",
-        scene: "Infra",
+        scene: "NoiseCheck",
       });
-      expect(unrelatedRes.similar_memories).toBeUndefined();
+      expect(onlyDung.similar_memories).toBeUndefined();
 
-      // 2. Very long (>9,000 chars) related memory -> MUST suggest AND truncate content cleanly (<= 300 chars)
+      await rememberTool(ctx, {
+        content: "Dự án thêm chức năng xuất hóa đơn PDF",
+        type: "project",
+        scene: "GenericPhraseCheck",
+      });
+      const onlyDuAn = await rememberTool(ctx, {
+        content: "Dự án tích hợp màn hình đăng nhập",
+        type: "project",
+        scene: "GenericPhraseCheck",
+      });
+      expect(onlyDuAn.similar_memories).toBeUndefined();
+
+      await rememberTool(ctx, {
+        content: "Sửa lỗi hiển thị biểu đồ cột",
+        type: "fact",
+        scene: "BugPhraseCheck",
+      });
+      const onlySuaLoi = await rememberTool(ctx, {
+        content: "Sửa lỗi kết nối Bluetooth tai nghe",
+        type: "fact",
+        scene: "BugPhraseCheck",
+      });
+      expect(onlySuaLoi.similar_memories).toBeUndefined();
+
+      // 3. Same-scene and General ONLY: unrelated other scene MUST NOT be suggested, while General IS suggested
+      await rememberTool(ctx, {
+        content: "Redis cluster uses sentinel mode in OtherApp",
+        type: "decision",
+        scene: "OtherApp",
+      });
+      const diffScene = await rememberTool(ctx, {
+        content: "Redis cluster uses single node in MyApp",
+        type: "decision",
+        scene: "MyApp",
+      });
+      expect(diffScene.similar_memories).toBeUndefined();
+
+      const generalMem = await rememberTool(ctx, {
+        content: "Prefer concise Vietnamese answers in General",
+        type: "persona",
+        scene: "General",
+      });
+      const fromGeneral = await rememberTool(ctx, {
+        content: "Prefer English answers for MyApp documentation",
+        type: "persona",
+        scene: "MyApp",
+      });
+      expect(
+        fromGeneral.similar_memories?.some((m) => m.id === generalMem.id),
+      ).toBe(true);
+
+      // 4. Very long (>9,000 chars) related memory -> MUST suggest AND truncate content cleanly (<= 300 chars)
       const longBody =
         "PostgreSQL connection pool tuning PgBouncer transaction mode notes: " +
         "detail ".repeat(1300);

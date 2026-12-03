@@ -463,6 +463,81 @@ describe("P3-02 Cloudflare Workers entry, wrangler.toml, rate limiting, and safe
         blocked: 0,
       });
       expect(d1QueryCount).toBeLessThanOrEqual(15);
+
+      // 4. Importing 80 superseded pairs (160 items with 80 superseded_by links + external missing refs)
+      //    MUST use batched lookups and stay well under D1's 50-query free-tier limit (NOT 81+ queries!)
+      const supersededBatch: Array<{
+        id: string;
+        content: string;
+        type: "decision";
+        scene: string;
+        superseded_by?: string | null;
+      }> = [];
+      for (let i = 0; i < 80; i++) {
+        supersededBatch.push({
+          id: `pair_old_${i}`,
+          content: `Legacy superseded choice #${i} using MySQL`,
+          type: "decision",
+          scene: "SupBatch",
+          superseded_by: `pair_new_${i}`,
+        });
+        supersededBatch.push({
+          id: `pair_new_${i}`,
+          content: `Current replacement choice #${i} using SQLite`,
+          type: "decision",
+          scene: "SupBatch",
+          superseded_by: null,
+        });
+      }
+      // Also include 5 items pointing to external missing IDs
+      for (let i = 0; i < 5; i++) {
+        supersededBatch.push({
+          id: `ext_old_${i}`,
+          content: `External missing ref item #${i}`,
+          type: "decision",
+          scene: "SupBatch",
+          superseded_by: `missing_external_${i}`,
+        });
+      }
+
+      d1QueryCount = 0;
+      const supRes = await worker.fetch(
+        new Request("https://worker.example.com/api/import", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({
+            version: 1,
+            memories: supersededBatch,
+          }),
+        }),
+        env,
+      );
+      expect(supRes.status).toBe(200);
+      const supImport = (await supRes.json()) as {
+        total: number;
+        imported: number;
+        skipped: number;
+        blocked: number;
+      };
+      expect(supImport).toMatchObject({
+        total: 165,
+        imported: 165,
+        skipped: 0,
+        blocked: 0,
+      });
+      // Batched hash/id lookup + batched insert must take <= 12 D1 queries total (far below 50!)
+      expect(d1QueryCount).toBeLessThanOrEqual(12);
+
+      // Verify active count in SupBatch = 80 active replacements + 5 active missing-ref items = 85
+      const supList = await d1Adapter.listMemories({
+        allowedScenes: ["SupBatch"],
+        limit: 100,
+        offset: 0,
+      });
+      expect(supList.total).toBe(85);
     } finally {
       await rawShim.close();
     }

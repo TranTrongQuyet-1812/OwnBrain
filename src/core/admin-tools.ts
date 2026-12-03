@@ -368,29 +368,57 @@ export async function importMemoryTool(
   }
 
   if (referencedSourceIds.size > 0) {
-    // Check in-batch items that are referenced by some superseded_by link to see if they already exist in DB.
+    // Batch-lookup all referenced in-batch items in a single json_each(?) query
+    // so imports with 80+ superseded pairs stay well under D1's 50-query free-tier limit.
+    const referencedPairs: Array<{ scene: string; contentHash: string }> = [];
+    const pairKeyToSourceIds = new Map<string, string[]>();
     for (const entry of pendingCandidates) {
       if (entry.sourceId && referencedSourceIds.has(entry.sourceId)) {
-        const existingInDb = await ctx.adapter.findMemoryByHash(
-          entry.record.scene,
-          entry.record.content_hash,
-        );
-        if (existingInDb) {
-          sourceIdMap.set(entry.sourceId, existingInDb.id);
+        const pairKey = `${entry.record.scene}\u0000${entry.record.content_hash}`;
+        const list = pairKeyToSourceIds.get(pairKey);
+        if (list) {
+          list.push(entry.sourceId);
+        } else {
+          pairKeyToSourceIds.set(pairKey, [entry.sourceId]);
+          referencedPairs.push({
+            scene: entry.record.scene,
+            contentHash: entry.record.content_hash,
+          });
+        }
+      }
+    }
+
+    if (referencedPairs.length > 0) {
+      const existingMatches =
+        await ctx.adapter.findMemoriesByHashes(referencedPairs);
+      for (const existingInDb of existingMatches) {
+        const pairKey = `${existingInDb.scene}\u0000${existingInDb.content_hash}`;
+        const mappedSources = pairKeyToSourceIds.get(pairKey);
+        if (mappedSources) {
+          for (const sourceId of mappedSources) {
+            sourceIdMap.set(sourceId, existingInDb.id);
+          }
         }
       }
     }
   }
 
-  // External references not present in the batch: verify they exist in DB and are active.
-  const validExternalTargets = new Map<string, string>();
+  // Batch-lookup external references not present in the batch in a single json_each(?) query.
+  const externalRefIdsToCheck: string[] = [];
   for (const refId of referencedSourceIds) {
-    if (sourceIdMap.has(refId) || blockedSourceIds.has(refId)) {
-      continue;
+    if (!sourceIdMap.has(refId) && !blockedSourceIds.has(refId)) {
+      externalRefIdsToCheck.push(refId);
     }
-    const existingRef = await ctx.adapter.getMemoryById(refId);
-    if (existingRef && existingRef.superseded_by === null) {
-      validExternalTargets.set(refId, existingRef.id);
+  }
+  const validExternalTargets = new Map<string, string>();
+  if (externalRefIdsToCheck.length > 0) {
+    const existingExternalRows = await ctx.adapter.getMemoriesByIds(
+      externalRefIdsToCheck,
+    );
+    for (const existingRef of existingExternalRows) {
+      if (existingRef.superseded_by === null) {
+        validExternalTargets.set(existingRef.id, existingRef.id);
+      }
     }
   }
 

@@ -191,6 +191,30 @@ export class D1Adapter implements StorageAdapter {
     return row ? mapMemoryRow(row) : null;
   }
 
+  async getMemoriesByIds(ids: readonly string[]): Promise<Memory[]> {
+    if (ids.length === 0) {
+      return [];
+    }
+    const uniqueIds = Array.from(new Set(ids));
+    const CHUNK_SIZE = 500;
+    const out: Memory[] = [];
+    for (let offset = 0; offset < uniqueIds.length; offset += CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(offset, offset + CHUNK_SIZE);
+      const res = await this.db
+        .prepare(
+          `SELECT ${MEMORY_COLUMNS}
+           FROM memories m
+           WHERE m.id IN (SELECT value FROM json_each(?))`,
+        )
+        .bind(JSON.stringify(chunk))
+        .all<SqlRow>();
+      for (const row of res.results) {
+        out.push(mapMemoryRow(row));
+      }
+    }
+    return out;
+  }
+
   async findMemoryByHash(
     scene: string,
     contentHash: string,
@@ -202,6 +226,42 @@ export class D1Adapter implements StorageAdapter {
       .bind(scene, contentHash)
       .first<SqlRow>();
     return row ? mapMemoryRow(row) : null;
+  }
+
+  async findMemoriesByHashes(
+    pairs: readonly { scene: string; contentHash: string }[],
+  ): Promise<Memory[]> {
+    if (pairs.length === 0) {
+      return [];
+    }
+    const wantedKeys = new Set<string>();
+    const uniqueHashes = new Set<string>();
+    for (const pair of pairs) {
+      wantedKeys.add(`${pair.scene}\u0000${pair.contentHash}`);
+      uniqueHashes.add(pair.contentHash);
+    }
+
+    const hashList = Array.from(uniqueHashes);
+    const CHUNK_SIZE = 500;
+    const out: Memory[] = [];
+    for (let offset = 0; offset < hashList.length; offset += CHUNK_SIZE) {
+      const chunk = hashList.slice(offset, offset + CHUNK_SIZE);
+      const res = await this.db
+        .prepare(
+          `SELECT ${MEMORY_COLUMNS}
+           FROM memories m
+           WHERE m.content_hash IN (SELECT value FROM json_each(?))`,
+        )
+        .bind(JSON.stringify(chunk))
+        .all<SqlRow>();
+      for (const row of res.results) {
+        const mem = mapMemoryRow(row);
+        if (wantedKeys.has(`${mem.scene}\u0000${mem.content_hash}`)) {
+          out.push(mem);
+        }
+      }
+    }
+    return out;
   }
 
   async searchMemories(

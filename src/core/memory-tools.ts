@@ -19,7 +19,12 @@ import {
   type StorageAdapter,
   type UpdateMemoryRecord,
 } from "./storage.js";
-import type { AuthContext, Memory, MemoryType } from "./types.js";
+import {
+  DEFAULT_SCENE,
+  type AuthContext,
+  type Memory,
+  type MemoryType,
+} from "./types.js";
 
 const MEMORY_ID_RANDOM_BYTES = 12;
 const KEYWORD_PREVIEW_PAGE_SIZE = 100;
@@ -73,8 +78,12 @@ export const SIMILAR_MEMORIES_NOTICE =
 const MAX_SIMILAR_SUGGESTIONS = 3;
 const SIMILAR_CONTENT_MAX_LENGTH = 300;
 const SUGGESTION_TOKEN_PATTERN = /[\p{L}\p{N}]+/gu;
-// Extra generic verbs/fillers excluded ONLY when checking write-time suggestion overlap
-// so unrelated notes sharing a single common verb like "dùng" or "use" do not trigger noise.
+// Boilerplate multi-word phrases and generic verbs/fillers excluded ONLY when matching
+// write-time suggestions (never affects `recall`), so real replacement pairs sharing even
+// 1 meaningful word (e.g. "database", "dokploy") are caught while generic boilerplate
+// ("dự án", "sửa lỗi", "dùng") does not cause noise.
+const SUGGESTION_GENERIC_PHRASE_PATTERN =
+  /\b(?:du an|sua loi|fix bug|bug fix|chuyen sang|doi sang|ghi chu)\b/g;
 const SUGGESTION_GENERIC_TOKENS = new Set([
   "dung",
   "su",
@@ -85,6 +94,13 @@ const SUGGESTION_GENERIC_TOKENS = new Set([
   "nen",
   "khong",
   "hay",
+  "len",
+  "xuong",
+  "sang",
+  "bo",
+  "chot",
+  "doi",
+  "chuyen",
   "use",
   "using",
   "used",
@@ -93,10 +109,20 @@ const SUGGESTION_GENERIC_TOKENS = new Set([
   "that",
   "with",
   "from",
+  "into",
+  "fix",
+  "bug",
+  "project",
+  "note",
+  "ghi",
+  "chu",
 ]);
 
 function extractSuggestionTokens(text: string): Set<string> {
-  const prepared = prepareSearchQuery(text);
+  const prepared = prepareSearchQuery(text).replace(
+    SUGGESTION_GENERIC_PHRASE_PATTERN,
+    " ",
+  );
   const rawTokens = prepared.match(SUGGESTION_TOKEN_PATTERN) ?? [];
   const filtered = new Set<string>();
   for (const token of rawTokens) {
@@ -108,31 +134,16 @@ function extractSuggestionTokens(text: string): Set<string> {
   return filtered;
 }
 
-function passesSimilarityThreshold(
+function hasSharedMeaningfulToken(
   newTokens: ReadonlySet<string>,
   candidateTokens: ReadonlySet<string>,
 ): boolean {
-  const minSize = Math.min(newTokens.size, candidateTokens.size);
-  if (minSize === 0) {
-    return false;
-  }
-  let matched = 0;
-  let longestMatch = 0;
   for (const token of newTokens) {
     if (candidateTokens.has(token)) {
-      matched++;
-      if (token.length > longestMatch) {
-        longestMatch = token.length;
-      }
+      return true;
     }
   }
-  if (minSize === 1) {
-    return matched === 1 && longestMatch >= 4;
-  }
-  if (matched < 2) {
-    return false;
-  }
-  return matched >= 3 || matched / minSize >= 0.3;
+  return false;
 }
 
 function truncateSuggestionContent(content: string): string {
@@ -285,25 +296,30 @@ async function findSimilarMemoriesForWrite(
     return [];
   }
 
-  let allowedScenes: readonly string[];
-  try {
-    allowedScenes = resolveAllowedScenes(ctx.auth);
-  } catch {
-    return [];
+  // Restrict write-time suggestions strictly to the same scene plus `General`
+  // (only if the token is permitted to read `General` per Q1).
+  const suggestionScenes: string[] = [];
+  if (canAccessScene(ctx.auth, options.scene)) {
+    suggestionScenes.push(options.scene);
   }
-  if (allowedScenes.length === 0) {
+  if (
+    options.scene !== DEFAULT_SCENE &&
+    canAccessScene(ctx.auth, DEFAULT_SCENE)
+  ) {
+    suggestionScenes.push(DEFAULT_SCENE);
+  }
+  if (suggestionScenes.length === 0) {
     return [];
   }
 
-  const preparedQuery = prepareSearchQuery(options.content);
   const newTokens = extractSuggestionTokens(options.content);
-  if (preparedQuery.length === 0 || newTokens.size === 0) {
+  if (newTokens.size === 0) {
     return [];
   }
 
   const hits = await ctx.adapter.searchMemories({
-    query: preparedQuery,
-    allowedScenes,
+    query: Array.from(newTokens).join(" "),
+    allowedScenes: suggestionScenes,
     currentScene: options.scene,
     includeSuperseded: false,
     limit: 12,
@@ -318,7 +334,7 @@ async function findSimilarMemoriesForWrite(
       continue;
     }
     const candidateTokens = extractSuggestionTokens(hit.memory.content);
-    if (!passesSimilarityThreshold(newTokens, candidateTokens)) {
+    if (!hasSharedMeaningfulToken(newTokens, candidateTokens)) {
       continue;
     }
     suggestions.push({
