@@ -13,6 +13,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     content TEXT NOT NULL,
     type TEXT NOT NULL CHECK (type IN ('fact', 'decision', 'project', 'persona')),
     scene TEXT NOT NULL,
+    scene_key TEXT NOT NULL DEFAULT '',
     priority INTEGER NOT NULL CHECK (priority >= 1 AND priority <= 100),
     device TEXT,
     client TEXT,
@@ -27,12 +28,16 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     ON memories(created_at DESC, id ASC)`,
   `CREATE INDEX IF NOT EXISTS idx_memories_scene_created_id
     ON memories(scene, created_at DESC, id ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_memories_scene_key_created_id
+    ON memories(scene_key, created_at DESC, id ASC)`,
   `CREATE INDEX IF NOT EXISTS idx_memories_type
     ON memories(type)`,
   `CREATE INDEX IF NOT EXISTS idx_memories_device
     ON memories(device)`,
-  `CREATE INDEX IF NOT EXISTS idx_memories_superseded_by
-    ON memories(superseded_by)`,
+  `DROP INDEX IF EXISTS idx_memories_superseded_by`,
+  `CREATE INDEX IF NOT EXISTS idx_memories_superseded_nonnull
+    ON memories(superseded_by)
+    WHERE superseded_by IS NOT NULL`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
     content_normalized,
     content='memories',

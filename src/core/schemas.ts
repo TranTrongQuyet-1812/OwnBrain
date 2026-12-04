@@ -322,9 +322,9 @@ export const importMemoryInputSchema = z.strictObject({
   memories: z
     .array(importMemoryItemSchema)
     .min(1)
-    .max(5_000)
+    .max(20_000)
     .describe(
-      "Array of OwnBrain memory objects to import (1-5,000 items; each content 1-10,000 characters, scene/device/client 1-100 characters).",
+      "Array of OwnBrain memory objects to import (1-20,000 items; each content 1-10,000 characters, scene/device/client 1-100 characters).",
     ),
 });
 
@@ -332,7 +332,12 @@ export const clearMemoryInputSchema = z.strictObject({
   confirm: z
     .literal(true)
     .describe(
-      "Explicit confirmation flag; must be true to delete all memories (device tokens are preserved).",
+      "Explicit confirmation flag; must be true to delete memories (device tokens are preserved).",
+    ),
+  scene: sceneSchema
+    .optional()
+    .describe(
+      'Optional scene name (1-100 characters, case-insensitive, cannot be "*") to clear only that scene instead of all memories.',
     ),
 });
 

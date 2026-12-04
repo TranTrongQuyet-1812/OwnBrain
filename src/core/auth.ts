@@ -1,3 +1,4 @@
+import { canonicalizeScene } from "./normalize.js";
 import { createTokenInputSchema, type CreateTokenInput } from "./schemas.js";
 import { assertNoSecret } from "./secret-guard.js";
 import type { StorageAdapter } from "./storage.js";
@@ -234,7 +235,15 @@ export async function createDeviceToken(
     }
   }
 
-  const uniqueScenes = Array.from(new Set(parsed.allowed_scenes));
+  const seenSceneKeys = new Set<string>();
+  const uniqueScenes: string[] = [];
+  for (const s of parsed.allowed_scenes) {
+    const key = s === WILDCARD_SCENE ? WILDCARD_SCENE : canonicalizeScene(s);
+    if (!seenSceneKeys.has(key)) {
+      seenSceneKeys.add(key);
+      uniqueScenes.push(s);
+    }
+  }
   if (parsed.permissions === "admin" && !isExactAdminWildcardScope(uniqueScenes)) {
     throw new AuthError(
       "INVALID_TOKEN_SCOPE",
@@ -379,9 +388,9 @@ export function canAccessScene(auth: AuthContext, scene: string): boolean {
   if (auth.allowedScenes.includes(WILDCARD_SCENE)) {
     return true;
   }
-  const normalizedTarget = scene.normalize("NFC");
+  const targetKey = canonicalizeScene(scene);
   return auth.allowedScenes.some(
-    (allowed) => allowed.normalize("NFC") === normalizedTarget,
+    (allowed) => canonicalizeScene(allowed) === targetKey,
   );
 }
 

@@ -17,6 +17,7 @@ import { registerWebUiRoutes } from "./web-ui.js";
 import type { Language } from "../i18n/index.js";
 
 export const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const DEFAULT_IMPORT_MAX_BODY_BYTES = 32 * 1024 * 1024; // 32 MiB (admin-only /api/import)
 
 const URL_TOKEN_PARAM_NAMES = new Set([
   "token",
@@ -46,6 +47,7 @@ export interface HttpAppOptions {
   /** Default UI language (`"en"` | `"vi"`). */
   defaultLang?: Language;
   maxBodyBytes?: number;
+  importMaxBodyBytes?: number;
   rateLimiter?: AuthRateLimiter;
   getClientKey?: (c: Context) => string;
   onUnexpectedError?: UnexpectedErrorSink;
@@ -185,6 +187,9 @@ export function createHttpApp(options: HttpAppOptions): Hono {
   const app = new Hono();
   const now = options.now ?? (() => new Date());
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  const importMaxBodyBytes =
+    options.importMaxBodyBytes ??
+    Math.max(maxBodyBytes, DEFAULT_IMPORT_MAX_BODY_BYTES);
   const rateLimiter = options.rateLimiter ?? new InMemoryAuthRateLimiter();
   const getClientKey = options.getClientKey ?? (() => "unknown");
   const onUnexpectedError = options.onUnexpectedError;
@@ -374,6 +379,7 @@ export function createHttpApp(options: HttpAppOptions): Hono {
     allowedOriginSet,
     publicOrigin,
     maxBodyBytes,
+    importMaxBodyBytes,
     rateLimiter,
     getClientKey,
     onUnexpectedError,

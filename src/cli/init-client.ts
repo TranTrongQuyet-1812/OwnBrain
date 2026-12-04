@@ -20,6 +20,7 @@ import {
   type Messages,
   type Language,
 } from "../i18n/index.js";
+import { reportParseArgsError } from "./args-helper.js";
 import type { CliIo } from "./token.js";
 
 export type SupportedClient = "antigravity" | "claude-code" | "cursor";
@@ -218,16 +219,6 @@ function buildConfigJson(
     },
   };
   return `${JSON.stringify(payload, null, 2)}\n`;
-}
-
-function extractUnknownOption(message: string): string | null {
-  const match = /Unknown option ['"]([^'"]+)['"]/i.exec(message);
-  return match?.[1] ?? null;
-}
-
-function extractMissingOptionArg(message: string): string | null {
-  const match = /Option ['"]([^'"]+)['"].*requires an argument/i.exec(message);
-  return match?.[1] ?? null;
 }
 
 const STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
@@ -444,22 +435,7 @@ export async function runInitClientCommand(
     values = parsed.values;
     positionals = parsed.positionals;
   } catch (err) {
-    const raw = err instanceof Error ? err.message : "Invalid arguments";
-    const unknown = extractUnknownOption(raw);
-    const missing = extractMissingOptionArg(raw);
-    if (unknown) {
-      deps.io.stderr(
-        `${formatMessage(deps.messages.unknownOption, { option: unknown })}\n`,
-      );
-    } else if (missing) {
-      deps.io.stderr(
-        `${formatMessage(deps.messages.missingRequiredOption, { option: missing })}\n`,
-      );
-    } else {
-      deps.io.stderr(
-        `${formatMessage(deps.messages.invalidArguments, { detail: raw })}\n`,
-      );
-    }
+    reportParseArgsError(err, deps.io, deps.messages);
     return 1;
   }
 

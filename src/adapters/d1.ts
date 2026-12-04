@@ -1,4 +1,5 @@
 import {
+  canonicalizeScene,
   DuplicateMemoryError,
   type BatchCreateMemoriesResult,
   type CreateDeviceTokenRecord,
@@ -99,15 +100,16 @@ export class D1Adapter implements StorageAdapter {
       await this.db
         .prepare(
           `INSERT INTO memories (
-            id, content, type, scene, priority, device, client,
+            id, content, type, scene, scene_key, priority, device, client,
             content_normalized, content_hash, superseded_by, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .bind(
           record.id,
           record.content,
           record.type,
           record.scene,
+          canonicalizeScene(record.scene),
           record.priority,
           record.device,
           record.client,
@@ -134,13 +136,12 @@ export class D1Adapter implements StorageAdapter {
       return { imported: 0, skipped: 0 };
     }
 
-    // Chunk into 200 inserts per atomic D1 batch() call (1 D1 query per chunk):
-    // 5,000 items (max import_memory size) takes only 25 D1 queries (< 50 free-tier limit).
-    const CHUNK_SIZE = 200;
-    const insertSql = `INSERT OR IGNORE INTO memories (
-      id, content, type, scene, priority, device, client,
-      content_normalized, content_hash, superseded_by, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+    // Pack 7 rows per multi-row INSERT statement (7 * 13 = 91 <= 100 D1 bind-parameter limit),
+    // and bundle up to 1,000 rows (~143 statements) per atomic D1 batch() call (1 D1 query/chunk).
+    // 20,000 items (max import_memory size) takes only 20 D1 queries (< 50 free-tier limit).
+    const CHUNK_SIZE = 1_000;
+    const ROWS_PER_STMT = 7;
+    const rowPlaceholder = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
     let imported = 0;
     let skipped = 0;
@@ -149,26 +150,39 @@ export class D1Adapter implements StorageAdapter {
       const chunk = records.slice(offset, offset + CHUNK_SIZE);
       const statements: D1PreparedStatementLike[] = [
         this.db.prepare("SELECT COUNT(*) AS total FROM memories"),
-        ...chunk.map((record) =>
-          this.db
-            .prepare(insertSql)
-            .bind(
-              record.id,
-              record.content,
-              record.type,
-              record.scene,
-              record.priority,
-              record.device,
-              record.client,
-              record.content_normalized,
-              record.content_hash,
-              record.superseded_by ?? null,
-              record.created_at,
-              record.updated_at,
-            ),
-        ),
-        this.db.prepare("SELECT COUNT(*) AS total FROM memories"),
       ];
+
+      for (let i = 0; i < chunk.length; i += ROWS_PER_STMT) {
+        const group = chunk.slice(i, i + ROWS_PER_STMT);
+        const placeholders = group.map(() => rowPlaceholder).join(", ");
+        const sql = `INSERT OR IGNORE INTO memories (
+          id, content, type, scene, scene_key, priority, device, client,
+          content_normalized, content_hash, superseded_by, created_at, updated_at
+        ) VALUES ${placeholders}`;
+        const params: SqlParam[] = [];
+        for (const record of group) {
+          params.push(
+            record.id,
+            record.content,
+            record.type,
+            record.scene,
+            canonicalizeScene(record.scene),
+            record.priority,
+            record.device,
+            record.client,
+            record.content_normalized,
+            record.content_hash,
+            record.superseded_by ?? null,
+            record.created_at,
+            record.updated_at,
+          );
+        }
+        statements.push(this.db.prepare(sql).bind(...params));
+      }
+
+      statements.push(
+        this.db.prepare("SELECT COUNT(*) AS total FROM memories"),
+      );
 
       const results = await this.db.batch<SqlRow>(statements);
       const beforeTotal = Number(results[0]?.results[0]?.total ?? 0);
@@ -197,17 +211,23 @@ export class D1Adapter implements StorageAdapter {
     }
     const uniqueIds = Array.from(new Set(ids));
     const CHUNK_SIZE = 500;
-    const out: Memory[] = [];
+    const statements: D1PreparedStatementLike[] = [];
     for (let offset = 0; offset < uniqueIds.length; offset += CHUNK_SIZE) {
       const chunk = uniqueIds.slice(offset, offset + CHUNK_SIZE);
-      const res = await this.db
-        .prepare(
-          `SELECT ${MEMORY_COLUMNS}
-           FROM memories m
-           WHERE m.id IN (SELECT value FROM json_each(?))`,
-        )
-        .bind(JSON.stringify(chunk))
-        .all<SqlRow>();
+      statements.push(
+        this.db
+          .prepare(
+            `SELECT ${MEMORY_COLUMNS}
+             FROM memories m
+             WHERE m.id IN (SELECT value FROM json_each(?))`,
+          )
+          .bind(JSON.stringify(chunk)),
+      );
+    }
+    // Execute all lookup chunks in one D1 batch() call (1 D1 query total).
+    const results = await this.db.batch<SqlRow>(statements);
+    const out: Memory[] = [];
+    for (const res of results) {
       for (const row of res.results) {
         out.push(mapMemoryRow(row));
       }
@@ -221,9 +241,9 @@ export class D1Adapter implements StorageAdapter {
   ): Promise<Memory | null> {
     const row = await this.db
       .prepare(
-        `SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.scene = ? AND m.content_hash = ?`,
+        `SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.scene_key = ? AND m.content_hash = ? ORDER BY m.row_id ASC LIMIT 1`,
       )
-      .bind(scene, contentHash)
+      .bind(canonicalizeScene(scene), contentHash)
       .first<SqlRow>();
     return row ? mapMemoryRow(row) : null;
   }
@@ -237,31 +257,56 @@ export class D1Adapter implements StorageAdapter {
     const wantedKeys = new Set<string>();
     const uniqueHashes = new Set<string>();
     for (const pair of pairs) {
-      wantedKeys.add(`${pair.scene}\u0000${pair.contentHash}`);
+      wantedKeys.add(`${canonicalizeScene(pair.scene)}\u0000${pair.contentHash}`);
       uniqueHashes.add(pair.contentHash);
     }
 
     const hashList = Array.from(uniqueHashes);
     const CHUNK_SIZE = 500;
-    const out: Memory[] = [];
+    const statements: D1PreparedStatementLike[] = [];
     for (let offset = 0; offset < hashList.length; offset += CHUNK_SIZE) {
       const chunk = hashList.slice(offset, offset + CHUNK_SIZE);
-      const res = await this.db
-        .prepare(
-          `SELECT ${MEMORY_COLUMNS}
-           FROM memories m
-           WHERE m.content_hash IN (SELECT value FROM json_each(?))`,
-        )
-        .bind(JSON.stringify(chunk))
-        .all<SqlRow>();
+      statements.push(
+        this.db
+          .prepare(
+            `SELECT ${MEMORY_COLUMNS}
+             FROM memories m
+             WHERE m.content_hash IN (SELECT value FROM json_each(?))`,
+          )
+          .bind(JSON.stringify(chunk)),
+      );
+    }
+    // Execute all hash lookup chunks in one D1 batch() call (1 D1 query total).
+    const results = await this.db.batch<SqlRow>(statements);
+    const out: Memory[] = [];
+    for (const res of results) {
       for (const row of res.results) {
         const mem = mapMemoryRow(row);
-        if (wantedKeys.has(`${mem.scene}\u0000${mem.content_hash}`)) {
+        if (wantedKeys.has(`${canonicalizeScene(mem.scene)}\u0000${mem.content_hash}`)) {
           out.push(mem);
         }
       }
     }
     return out;
+  }
+
+  async listDistinctScenes(): Promise<string[]> {
+    const res = await this.db
+      .prepare(
+        "SELECT scene FROM memories GROUP BY scene ORDER BY MIN(row_id) ASC",
+      )
+      .all<SqlRow>();
+    return res.results.map((row) => String(row.scene));
+  }
+
+  async resolveCanonicalScene(scene: string): Promise<string | null> {
+    const row = await this.db
+      .prepare(
+        "SELECT scene FROM memories WHERE scene_key = ? ORDER BY row_id ASC LIMIT 1",
+      )
+      .bind(canonicalizeScene(scene))
+      .first<SqlRow>();
+    return row ? String(row.scene) : null;
   }
 
   async searchMemories(
@@ -316,37 +361,33 @@ export class D1Adapter implements StorageAdapter {
         candidateLimit,
       ];
 
-      try {
-        const sceneFirst = await this.db
-          .prepare(buildQuerySql("scene_tier ASC, score DESC"))
+      const sceneFirst = await this.db
+        .prepare(buildQuerySql("scene_tier ASC, score DESC"))
+        .bind(...params)
+        .all<SqlRow>();
+
+      let rows: SqlRow[] = sceneFirst.results;
+      if (isMultiToken) {
+        const scoreFirst = await this.db
+          .prepare(buildQuerySql("score DESC, scene_tier ASC"))
           .bind(...params)
           .all<SqlRow>();
 
-        let rows: SqlRow[] = sceneFirst.results;
-        if (isMultiToken) {
-          const scoreFirst = await this.db
-            .prepare(buildQuerySql("score DESC, scene_tier ASC"))
-            .bind(...params)
-            .all<SqlRow>();
-
-          const merged = new Map<string, SqlRow>();
-          for (const row of sceneFirst.results) {
-            merged.set(String(row.id), row);
-          }
-          for (const row of scoreFirst.results) {
-            const id = String(row.id);
-            if (!merged.has(id)) {
-              merged.set(id, row);
-            }
-          }
-          rows = Array.from(merged.values());
+        const merged = new Map<string, SqlRow>();
+        for (const row of sceneFirst.results) {
+          merged.set(String(row.id), row);
         }
-
-        if (rows.length > 0) {
-          return rankSearchRows(rows, queryTokens, query.limit);
+        for (const row of scoreFirst.results) {
+          const id = String(row.id);
+          if (!merged.has(id)) {
+            merged.set(id, row);
+          }
         }
-      } catch {
-        // Fall through to parameterized INSTR fallback if FTS5 rejects a query.
+        rows = Array.from(merged.values());
+      }
+
+      if (rows.length > 0) {
+        return rankSearchRows(rows, queryTokens, query.limit);
       }
     }
 
@@ -408,25 +449,26 @@ export class D1Adapter implements StorageAdapter {
     }
 
     const whereSql = filter.sql ? `WHERE ${filter.sql}` : "";
-    const countRow = await this.db
-      .prepare(`SELECT COUNT(*) AS total FROM memories m ${whereSql}`)
-      .bind(...filter.params)
-      .first<SqlRow>();
-
-    const rowsRes = await this.db
-      .prepare(
-        `SELECT ${MEMORY_COLUMNS}
-         FROM memories m
-         ${whereSql}
-         ORDER BY m.created_at DESC, m.id ASC
-         LIMIT ? OFFSET ?`,
-      )
-      .bind(...filter.params, query.limit, query.offset)
-      .all<SqlRow>();
+    // Bundle count + page rows into a single D1 batch() call (1 D1 query per page)
+    // so exporting up to 20,000 memories stays well below D1's 50-query free-tier limit.
+    const [countRes, rowsRes] = await this.db.batch<SqlRow>([
+      this.db
+        .prepare(`SELECT COUNT(*) AS total FROM memories m ${whereSql}`)
+        .bind(...filter.params),
+      this.db
+        .prepare(
+          `SELECT ${MEMORY_COLUMNS}
+           FROM memories m
+           ${whereSql}
+           ORDER BY m.created_at DESC, m.id ASC
+           LIMIT ? OFFSET ?`,
+        )
+        .bind(...filter.params, query.limit, query.offset),
+    ]);
 
     return {
-      items: rowsRes.results.map(mapMemoryRow),
-      total: Number(countRow?.total ?? 0),
+      items: (rowsRes?.results ?? []).map(mapMemoryRow),
+      total: Number(countRes?.results[0]?.total ?? 0),
     };
   }
 
@@ -459,8 +501,8 @@ export class D1Adapter implements StorageAdapter {
       params.push(patch.type);
     }
     if (patch.scene !== undefined) {
-      assignments.push("scene = ?");
-      params.push(patch.scene);
+      assignments.push("scene = ?", "scene_key = ?");
+      params.push(patch.scene, canonicalizeScene(patch.scene));
     }
     if (patch.priority !== undefined) {
       assignments.push("priority = ?");
@@ -512,12 +554,31 @@ export class D1Adapter implements StorageAdapter {
     return (deleteRes?.results.length ?? 0) > 0;
   }
 
-  async clearMemories(): Promise<number> {
+  async clearMemories(scene?: string): Promise<number> {
     // D1's `meta.changes` includes FTS5 trigger shadow-table mutations, so count and delete
     // atomically in a single `batch()` transaction to return exact deleted memory rows.
+    if (scene === undefined) {
+      const [countRes] = await this.db.batch<SqlRow>([
+        this.db.prepare("SELECT COUNT(*) AS total FROM memories"),
+        this.db.prepare("DELETE FROM memories"),
+      ]);
+      return Number(countRes?.results[0]?.total ?? 0);
+    }
+    const targetKey = canonicalizeScene(scene);
     const [countRes] = await this.db.batch<SqlRow>([
-      this.db.prepare("SELECT COUNT(*) AS total FROM memories"),
-      this.db.prepare("DELETE FROM memories"),
+      this.db
+        .prepare("SELECT COUNT(*) AS total FROM memories WHERE scene_key = ?")
+        .bind(targetKey),
+      this.db
+        .prepare(
+          `UPDATE memories
+           SET superseded_by = NULL
+           WHERE superseded_by IN (SELECT id FROM memories WHERE scene_key = ?)`,
+        )
+        .bind(targetKey),
+      this.db
+        .prepare("DELETE FROM memories WHERE scene_key = ?")
+        .bind(targetKey),
     ]);
     return Number(countRes?.results[0]?.total ?? 0);
   }
@@ -529,19 +590,32 @@ export class D1Adapter implements StorageAdapter {
     }
 
     const whereSql = filter.sql ? `WHERE ${filter.sql}` : "";
-    const sceneRes = await this.db
-      .prepare(
-        `SELECT m.scene AS scene, COUNT(*) AS count
-         FROM memories m
-         ${whereSql}
-         GROUP BY m.scene`,
-      )
-      .bind(...filter.params)
-      .all<SqlRow>();
+    const deviceWhereSql = filter.sql
+      ? `WHERE ${filter.sql} AND m.device IS NOT NULL`
+      : "WHERE m.device IS NOT NULL";
+
+    const [sceneRes, deviceRes] = await this.db.batch<SqlRow>([
+      this.db
+        .prepare(
+          `SELECT m.scene AS scene, COUNT(*) AS count
+           FROM memories m
+           ${whereSql}
+           GROUP BY m.scene`,
+        )
+        .bind(...filter.params),
+      this.db
+        .prepare(
+          `SELECT m.device AS device, COUNT(*) AS count
+           FROM memories m
+           ${deviceWhereSql}
+           GROUP BY m.device`,
+        )
+        .bind(...filter.params),
+    ]);
 
     const byScene: Record<string, number> = {};
     let total = 0;
-    for (const row of sceneRes.results) {
+    for (const row of sceneRes?.results ?? []) {
       const count = Number(row.count);
       Object.defineProperty(byScene, String(row.scene), {
         value: count,
@@ -552,21 +626,8 @@ export class D1Adapter implements StorageAdapter {
       total += count;
     }
 
-    const deviceWhereSql = filter.sql
-      ? `WHERE ${filter.sql} AND m.device IS NOT NULL`
-      : "WHERE m.device IS NOT NULL";
-    const deviceRes = await this.db
-      .prepare(
-        `SELECT m.device AS device, COUNT(*) AS count
-         FROM memories m
-         ${deviceWhereSql}
-         GROUP BY m.device`,
-      )
-      .bind(...filter.params)
-      .all<SqlRow>();
-
     const byDevice: Record<string, number> = {};
-    for (const row of deviceRes.results) {
+    for (const row of deviceRes?.results ?? []) {
       Object.defineProperty(byDevice, String(row.device), {
         value: Number(row.count),
         enumerable: true,

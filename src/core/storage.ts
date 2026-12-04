@@ -167,13 +167,17 @@ export interface StorageAdapter {
   findMemoriesByHashes(
     pairs: readonly { scene: string; contentHash: string }[],
   ): Promise<Memory[]>;
+  /** Lists distinct stored scene spellings ordered by earliest occurrence. */
+  listDistinctScenes(): Promise<string[]>;
+  /** Returns the existing stored spelling matching `scene` case-insensitively, or `null`. */
+  resolveCanonicalScene(scene: string): Promise<string | null>;
   searchMemories(query: SearchMemoriesQuery): Promise<MemorySearchResult[]>;
   listMemories(query: ListMemoriesQuery): Promise<ListMemoriesResult>;
   /** Updates a memory; throws `DuplicateMemoryError` on `UNIQUE(scene, content_hash)` violation. */
   updateMemory(id: string, patch: UpdateMemoryRecord): Promise<Memory | null>;
   deleteMemory(id: string): Promise<boolean>;
-  /** Deletes all memories without modifying `device_tokens`. */
-  clearMemories(): Promise<number>;
+  /** Deletes all memories (or only those matching `scene` case-insensitively) without modifying `device_tokens`. */
+  clearMemories(scene?: string): Promise<number>;
   /** Returns counts scoped to `allowedScenes` (`"*"` = all, `[]` = all zeroes). */
   getMemoryStats(allowedScenes: readonly string[]): Promise<MemoryStats>;
 

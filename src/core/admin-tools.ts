@@ -11,7 +11,7 @@ import {
   type MemoryView,
   type ToolExecutionContext,
 } from "./memory-tools.js";
-import { normalizeForSearch } from "./normalize.js";
+import { canonicalizeScene, normalizeForSearch } from "./normalize.js";
 import {
   clearMemoryInputSchema,
   exportMemoryInputSchema,
@@ -21,10 +21,15 @@ import {
 } from "./schemas.js";
 import { assertNoSecret, checkSecret } from "./secret-guard.js";
 import type { CreateMemoryRecord } from "./storage.js";
-import type { ExportFormat, Memory, StorageDriver } from "./types.js";
+import {
+  DEFAULT_SCENE,
+  type ExportFormat,
+  type Memory,
+  type StorageDriver,
+} from "./types.js";
 
 export const EXPORT_FORMAT_VERSION = 1 as const;
-const EXPORT_PAGE_SIZE = 200;
+const EXPORT_PAGE_SIZE = 1_000;
 
 export interface GetPersonaResult {
   items: MemoryView[];
@@ -289,6 +294,20 @@ export async function importMemoryTool(
   const input = importMemoryInputSchema.parse(rawInput);
 
   const nowIso = (ctx.now ?? (() => new Date()))().toISOString();
+
+  // Fetch existing scene spellings ONCE (1 single query total, zero per-item queries on D1)
+  // so imported items reuse existing scene casing and map `general` -> `General`.
+  const existingScenes = await ctx.adapter.listDistinctScenes();
+  const canonicalSceneByKey = new Map<string, string>([
+    [canonicalizeScene(DEFAULT_SCENE), DEFAULT_SCENE],
+  ]);
+  for (const existingScene of existingScenes) {
+    const key = canonicalizeScene(existingScene);
+    if (!canonicalSceneByKey.has(key)) {
+      canonicalSceneByKey.set(key, existingScene);
+    }
+  }
+
   let inBatchSkipped = 0;
   let blocked = 0;
   const blockedItems: ImportBlockedItem[] = [];
@@ -316,8 +335,15 @@ export async function importMemoryTool(
 
     assertSceneAccess(ctx.auth, item.scene);
 
+    const sceneKey = canonicalizeScene(item.scene);
+    let resolvedScene = canonicalSceneByKey.get(sceneKey);
+    if (resolvedScene === undefined) {
+      resolvedScene = item.scene;
+      canonicalSceneByKey.set(sceneKey, resolvedScene);
+    }
+
     const contentHash = await computeContentHash(item.content);
-    const dedupKey = `${item.scene}\u0000${contentHash}`;
+    const dedupKey = `${sceneKey}\u0000${contentHash}`;
     const existingWinnerId = seenKeys.get(dedupKey);
     if (existingWinnerId !== undefined) {
       inBatchSkipped++;
@@ -341,7 +367,7 @@ export async function importMemoryTool(
         id: newId,
         content: item.content,
         type: item.type,
-        scene: item.scene,
+        scene: resolvedScene,
         priority: item.priority,
         device: item.device ?? null,
         client: item.client ?? null,
@@ -374,7 +400,7 @@ export async function importMemoryTool(
     const pairKeyToSourceIds = new Map<string, string[]>();
     for (const entry of pendingCandidates) {
       if (entry.sourceId && referencedSourceIds.has(entry.sourceId)) {
-        const pairKey = `${entry.record.scene}\u0000${entry.record.content_hash}`;
+        const pairKey = `${canonicalizeScene(entry.record.scene)}\u0000${entry.record.content_hash}`;
         const list = pairKeyToSourceIds.get(pairKey);
         if (list) {
           list.push(entry.sourceId);
@@ -392,7 +418,7 @@ export async function importMemoryTool(
       const existingMatches =
         await ctx.adapter.findMemoriesByHashes(referencedPairs);
       for (const existingInDb of existingMatches) {
-        const pairKey = `${existingInDb.scene}\u0000${existingInDb.content_hash}`;
+        const pairKey = `${canonicalizeScene(existingInDb.scene)}\u0000${existingInDb.content_hash}`;
         const mappedSources = pairKeyToSourceIds.get(pairKey);
         if (mappedSources) {
           for (const sourceId of mappedSources) {
@@ -476,8 +502,11 @@ export async function clearMemoryTool(
   rawInput: unknown,
 ): Promise<ClearMemoryResult> {
   assertToolPermission(ctx.auth, "clear_memory");
-  clearMemoryInputSchema.parse(rawInput);
+  const input = clearMemoryInputSchema.parse(rawInput);
+  if (input.scene !== undefined) {
+    assertNoSecret(input.scene);
+  }
 
-  const deleted = await ctx.adapter.clearMemories();
+  const deleted = await ctx.adapter.clearMemories(input.scene);
   return { cleared: true, deleted };
 }

@@ -287,7 +287,8 @@ describe("MCP tool registration, schema descriptions, and safety hints", () => {
       expect(getPropDesc("forget_memory", "keyword")).toContain("200");
       expect(getPropDesc("get_persona", "scene")).toContain("100");
       expect(getPropDesc("export_memory", "scene")).toContain("100");
-      expect(getPropDesc("import_memory", "memories")).toContain("5,000");
+      expect(getPropDesc("clear_memory", "scene")).toContain("100");
+      expect(getPropDesc("import_memory", "memories")).toContain("20,000");
 
       // Every parameter across all 10 tools must have a non-empty description
       for (const tool of tools) {

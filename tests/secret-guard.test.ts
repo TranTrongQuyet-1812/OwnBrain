@@ -444,6 +444,13 @@ describe("Secret Guard", () => {
       "password = os.environ['DB_PASS']",
       'client_secret: config.get("oauth.secret")',
       "access_token: expires_in=3600",
+      // P4-03 Item 2 safe prose checks
+      "token hết hạn sau 1 giờ",
+      "đặt DB_PASSWORD trong .env",
+      "Đặt CLOUDFLARE_TUNNEL_TOKEN=<your-tunnel-token> trong file .env",
+      "Tailscale dùng key prefix tskey-auth để nối node vào Tailnet",
+      "Tham gia kênh Discord tại https://discord.com/channels/123456789012345678/987654321098765432",
+      "Biến môi trường npm_package_version dùng trong script build",
     ];
 
     for (const sample of allowedSamples) {
@@ -452,6 +459,97 @@ describe("Secret Guard", () => {
         allowed: true,
       });
       expect(() => assertNoSecret(sample)).not.toThrow();
+    }
+  });
+
+  it("blocks Tailscale keys, Cloudflare Tunnel tokens (standalone and env assignment), npm tokens, and Discord webhook URLs without echoing them (P4-03 Item 2)", () => {
+    const fakeTailscaleAuth = [
+      "tskey",
+      "auth",
+      "kFakeNode1234CNTRL",
+      "AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+    ].join("-");
+    const fakeTailscaleApi = [
+      "tskey",
+      "api",
+      "kFakeApi9876CNTRL",
+      "0123456789abcdefghijKLMNOP",
+    ].join("-");
+    const fakeCfTunnel = [
+      "eyJhIjoi",
+      "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYiLCJ0IjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAwIiwicyI6IkZha2VTZWNyZXQ5ODc2NTQzMjEwIn0=",
+    ].join("");
+    const fakeNpmToken = [
+      "npm",
+      "FakeGranularToken0123456789abcdefXYZ12",
+    ].join("_");
+    const fakeDiscordWebhook = [
+      "https://discord.com/api/webhooks/123456789012345678/",
+      "FakeDiscordWebhookSecretToken_0123456789abcdefGHIJKLMNOPQRSTUVWX",
+    ].join("");
+    const fakeDiscordAppWebhook = [
+      "https://discordapp.com/api/v10/webhooks/123456789012345678/",
+      "FakeDiscordWebhookSecretToken_0123456789abcdefGHIJKLMNOPQRSTUVWX",
+    ].join("");
+
+    const cases: Array<{ label: string; content: string; secret: string; rule: string }> = [
+      {
+        label: "Tailscale auth key",
+        content: `TS_AUTHKEY=${fakeTailscaleAuth}`,
+        secret: fakeTailscaleAuth,
+        rule: "tailscale_key",
+      },
+      {
+        label: "Tailscale API key",
+        content: `Dùng khóa Tailscale ${fakeTailscaleApi} cho máy ảo`,
+        secret: fakeTailscaleApi,
+        rule: "tailscale_key",
+      },
+      {
+        label: "Cloudflare Tunnel token standalone",
+        content: `Run cloudflared --token ${fakeCfTunnel}`,
+        secret: fakeCfTunnel,
+        rule: "cloudflare_tunnel_token",
+      },
+      {
+        label: "Cloudflare Tunnel token env assignment",
+        content: `CLOUDFLARE_TUNNEL_TOKEN=${fakeCfTunnel}`,
+        secret: fakeCfTunnel,
+        rule: "cloudflare_tunnel_token",
+      },
+      {
+        label: "Generic CLOUDFLARE_TUNNEL_TOKEN assignment",
+        content: `CLOUDFLARE_TUNNEL_TOKEN=${FAKE_LONG_SECRET_VAL}`,
+        secret: FAKE_LONG_SECRET_VAL,
+        rule: "generic_secret_assignment",
+      },
+      {
+        label: "npm token",
+        content: `Publish with ${fakeNpmToken}`,
+        secret: fakeNpmToken,
+        rule: "npm_token",
+      },
+      {
+        label: "Discord webhook URL",
+        content: `Alert webhook: ${fakeDiscordWebhook}`,
+        secret: fakeDiscordWebhook,
+        rule: "discord_webhook_url",
+      },
+      {
+        label: "Discordapp versioned webhook URL",
+        content: `Notify ${fakeDiscordAppWebhook}`,
+        secret: fakeDiscordAppWebhook,
+        rule: "discord_webhook_url",
+      },
+    ];
+
+    for (const c of cases) {
+      const res = checkSecret(c.content);
+      expect(res.allowed, `Expected blocked for ${c.label}`).toBe(false);
+      if (!res.allowed) {
+        expect(res.rule, `Unexpected rule for ${c.label}`).toBe(c.rule);
+        expect(res.reason).not.toContain(c.secret);
+      }
     }
   });
 

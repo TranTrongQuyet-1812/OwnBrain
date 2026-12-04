@@ -107,6 +107,9 @@ export const DASHBOARD_APP_JS = `"use strict";
       toastSignedOut: "Signed out.",
       errUnauthorized: "Invalid, expired, or revoked token.",
       errRateLimit: "Too many failed attempts. Please wait and try again.",
+      errNetwork: "Cannot reach OwnBrain server. Check that the server is running and try again.",
+      errSessionExpired: "Your session has expired. Please sign in again.",
+      errSessionExpiredDraft: "Your session has expired. Your unsaved draft is preserved — sign in again to continue.",
       errInvalidJson: "Selected file is not valid JSON.",
       importSummary: "Imported: {imported} | Skipped duplicates: {skipped} | Blocked by Secret Guard: {blocked}",
       expiresPrefix: "Expires: ",
@@ -213,6 +216,9 @@ export const DASHBOARD_APP_JS = `"use strict";
       toastSignedOut: "Đã đăng xuất.",
       errUnauthorized: "Token không hợp lệ, đã hết hạn hoặc bị thu hồi.",
       errRateLimit: "Thử sai quá nhiều lần. Vui lòng chờ một lúc rồi thử lại.",
+      errNetwork: "Không kết nối được tới máy chủ OwnBrain. Hãy kiểm tra server đang chạy rồi thử lại.",
+      errSessionExpired: "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
+      errSessionExpiredDraft: "Phiên đăng nhập đã hết hạn. Nội dung đang soạn đã được giữ lại — hãy đăng nhập lại để tiếp tục.",
       errInvalidJson: "File đã chọn không phải JSON hợp lệ.",
       importSummary: "Đã nhập: {imported} | Bỏ qua trùng: {skipped} | Secret Guard chặn: {blocked}",
       expiresPrefix: "Hết hạn: ",
@@ -240,10 +246,12 @@ export const DASHBOARD_APP_JS = `"use strict";
     query: "",
     offset: 0,
     total: 0,
+    loadSeq: 0,
     searchTimer: null,
     toastTimer: null,
     confirmAction: null,
-    lastCreatedMemoryId: null
+    lastCreatedMemoryId: null,
+    pendingDraft: null
   };
 
   function $(id) {
@@ -340,6 +348,32 @@ export const DASHBOARD_APP_JS = `"use strict";
     });
   }
 
+  function clearRevealedToken() {
+    $("token-reveal-value").textContent = "";
+    $("token-reveal").hidden = true;
+  }
+
+  function handleSessionExpired() {
+    clearRevealedToken();
+    if ($("editor-dialog").open) {
+      state.pendingDraft = {
+        id: $("edit-id").value,
+        content: $("edit-content").value,
+        scene: $("edit-scene").value,
+        type: $("edit-type").value,
+        priority: $("edit-priority").value
+      };
+      closeEditor();
+    }
+    closeConfirm();
+    showLoginView();
+    var errEl = $("login-error");
+    errEl.textContent = state.pendingDraft
+      ? t("errSessionExpiredDraft")
+      : t("errSessionExpired");
+    errEl.hidden = false;
+  }
+
   function apiFetch(path, options) {
     var opts = options ? Object.assign({}, options) : {};
     var headers = Object.assign({}, opts.headers || {});
@@ -352,15 +386,29 @@ export const DASHBOARD_APP_JS = `"use strict";
     }
     opts.headers = headers;
     opts.credentials = "same-origin";
-    return fetch(path, opts).then(function (res) {
-      return res.text().then(function (txt) {
-        var data = null;
-        try {
-          data = txt ? JSON.parse(txt) : null;
-        } catch (_) {}
-        return { ok: res.ok, status: res.status, data: data };
+    var isAuthEndpoint = path.indexOf("/api/auth/") === 0;
+    return fetch(path, opts)
+      .then(function (res) {
+        return res.text().then(function (txt) {
+          var data = null;
+          try {
+            data = txt ? JSON.parse(txt) : null;
+          } catch (_) {}
+          if (res.status === 401 && !isAuthEndpoint) {
+            handleSessionExpired();
+            return { ok: false, status: 401, sessionExpired: true, data: data };
+          }
+          return { ok: res.ok, status: res.status, data: data };
+        });
+      })
+      .catch(function () {
+        return {
+          ok: false,
+          status: 0,
+          networkError: true,
+          data: { error: t("errNetwork") }
+        };
       });
-    });
   }
 
   function showLoginView() {
@@ -399,6 +447,12 @@ export const DASHBOARD_APP_JS = `"use strict";
     loadStatus().then(function () {
       loadMemories();
     });
+
+    if (state.pendingDraft) {
+      var draft = state.pendingDraft;
+      state.pendingDraft = null;
+      restoreEditorDraft(draft);
+    }
   }
 
   function setActiveTab(tab) {
@@ -441,11 +495,7 @@ export const DASHBOARD_APP_JS = `"use strict";
 
   function loadStatus() {
     return apiFetch("/api/status").then(function (res) {
-      if (res.status === 401) {
-        showLoginView();
-        return;
-      }
-      if (!res.ok || !res.data) return;
+      if (res.sessionExpired || !res.ok || !res.data) return;
       state.stats = res.data;
       $("meta-driver").textContent = res.data.driver || "—";
       renderSidebar();
@@ -541,9 +591,9 @@ export const DASHBOARD_APP_JS = `"use strict";
       endpoint = "/api/memories?" + params.toString();
     }
 
+    var reqSeq = ++state.loadSeq;
     return apiFetch(endpoint).then(function (res) {
-      if (res.status === 401) {
-        showLoginView();
+      if (reqSeq !== state.loadSeq || res.sessionExpired) {
         return;
       }
       if (!res.ok || !res.data) {
@@ -557,6 +607,18 @@ export const DASHBOARD_APP_JS = `"use strict";
   }
 
   function renderMemories(items, isSearch) {
+    if (!isSearch && items.length === 0 && state.offset > 0) {
+      var nextOffset =
+        state.total > 0
+          ? Math.floor((state.total - 1) / PAGE_SIZE) * PAGE_SIZE
+          : Math.max(0, state.offset - PAGE_SIZE);
+      if (nextOffset !== state.offset) {
+        state.offset = nextOffset;
+        loadMemories();
+        return;
+      }
+    }
+
     var list = $("memory-list");
     clearChildren(list);
 
@@ -712,6 +774,23 @@ export const DASHBOARD_APP_JS = `"use strict";
     $("edit-content").focus();
   }
 
+  function restoreEditorDraft(draft) {
+    state.lastCreatedMemoryId = null;
+    $("editor-error").hidden = true;
+    $("similar-panel").hidden = true;
+    clearChildren($("similar-list"));
+    $("btn-editor-save").hidden = false;
+    $("btn-editor-cancel").textContent = t("cancel");
+    $("editor-title").textContent = draft.id ? t("editMemoryTitle") : t("newMemoryTitle");
+    $("edit-id").value = draft.id || "";
+    $("edit-content").value = draft.content || "";
+    $("edit-scene").value = draft.scene || "General";
+    $("edit-type").value = draft.type || "fact";
+    $("edit-priority").value = draft.priority || "85";
+    $("editor-dialog").showModal();
+    $("edit-content").focus();
+  }
+
   function closeEditor() {
     if ($("editor-dialog").open) {
       $("editor-dialog").close();
@@ -740,6 +819,10 @@ export const DASHBOARD_APP_JS = `"use strict";
             method: "PATCH",
             body: JSON.stringify({ superseded_by: newId })
           }).then(function (res) {
+            if (res.sessionExpired) {
+              btn.disabled = false;
+              return;
+            }
             if (!res.ok) {
               btn.disabled = false;
               showToast((res.data && res.data.error) || "Error");
@@ -766,6 +849,7 @@ export const DASHBOARD_APP_JS = `"use strict";
       method: "PATCH",
       body: JSON.stringify({ superseded_by: null })
     }).then(function (res) {
+      if (res.sessionExpired) return;
       if (!res.ok) {
         showToast((res.data && res.data.error) || "Error");
         return;
@@ -779,6 +863,7 @@ export const DASHBOARD_APP_JS = `"use strict";
     apiFetch("/api/memories/" + encodeURIComponent(id), {
       method: "DELETE"
     }).then(function (res) {
+      if (res.sessionExpired) return;
       if (!res.ok) {
         showToast((res.data && res.data.error) || "Error");
         return;
@@ -813,11 +898,7 @@ export const DASHBOARD_APP_JS = `"use strict";
   function loadTokens() {
     if (!isAdmin()) return;
     apiFetch("/api/tokens").then(function (res) {
-      if (res.status === 401) {
-        showLoginView();
-        return;
-      }
-      if (!res.ok || !res.data) return;
+      if (res.sessionExpired || !res.ok || !res.data) return;
       renderTokens(res.data.items || []);
     });
   }
@@ -898,10 +979,7 @@ export const DASHBOARD_APP_JS = `"use strict";
               apiFetch("/api/tokens/" + encodeURIComponent(tok.id), {
                 method: "DELETE"
               }).then(function (r) {
-                if (r.status === 401) {
-                  showLoginView();
-                  return;
-                }
+                if (r.sessionExpired) return;
                 if (!r.ok) {
                   showToast((r.data && r.data.error) || "Error");
                   return;
@@ -927,10 +1005,7 @@ export const DASHBOARD_APP_JS = `"use strict";
     if (sc) params.set("scene", sc);
 
     apiFetch("/api/export?" + params.toString()).then(function (res) {
-      if (res.status === 401) {
-        showLoginView();
-        return;
-      }
+      if (res.sessionExpired) return;
       if (!res.ok || !res.data) {
         showToast((res.data && res.data.error) || "Export failed");
         return;
@@ -1006,11 +1081,12 @@ export const DASHBOARD_APP_JS = `"use strict";
       });
     });
 
-    // Logout
+    // Logout — wipe revealed token and reload so zero sensitive DOM/state lingers on shared machines
     $("btn-logout").addEventListener("click", function () {
+      state.pendingDraft = null;
+      clearRevealedToken();
       apiFetch("/api/auth/logout", { method: "POST" }).then(function () {
-        showLoginView();
-        showToast(t("toastSignedOut"));
+        window.location.reload();
       });
     });
 
@@ -1098,9 +1174,7 @@ export const DASHBOARD_APP_JS = `"use strict";
 
       req.then(function (res) {
         $("btn-editor-save").disabled = false;
-        if (res.status === 401) {
-          closeEditor();
-          showLoginView();
+        if (res.sessionExpired) {
           return;
         }
         if (!res.ok || !res.data) {
@@ -1189,6 +1263,7 @@ export const DASHBOARD_APP_JS = `"use strict";
         method: "POST",
         body: JSON.stringify(body)
       }).then(function (res) {
+        if (res.sessionExpired) return;
         if (!res.ok || !res.data) {
           errEl.textContent = (res.data && res.data.error) || "Failed to create token";
           errEl.hidden = false;
@@ -1211,10 +1286,7 @@ export const DASHBOARD_APP_JS = `"use strict";
       }
     });
 
-    $("btn-dismiss-token").addEventListener("click", function () {
-      $("token-reveal-value").textContent = "";
-      $("token-reveal").hidden = true;
-    });
+    $("btn-dismiss-token").addEventListener("click", clearRevealedToken);
 
     $("btn-refresh-tokens").addEventListener("click", loadTokens);
 
@@ -1247,6 +1319,7 @@ export const DASHBOARD_APP_JS = `"use strict";
           method: "POST",
           body: JSON.stringify(parsed)
         }).then(function (res) {
+          if (res.sessionExpired) return;
           if (!res.ok || !res.data) {
             resultBox.textContent = (res.data && res.data.error) || "Import failed";
             resultBox.hidden = false;
@@ -1278,6 +1351,7 @@ export const DASHBOARD_APP_JS = `"use strict";
           method: "POST",
           body: JSON.stringify({ confirm: true })
         }).then(function (res) {
+          if (res.sessionExpired) return;
           if (!res.ok || !res.data) {
             showToast((res.data && res.data.error) || "Clear failed");
             return;

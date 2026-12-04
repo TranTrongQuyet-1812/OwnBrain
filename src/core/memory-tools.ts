@@ -5,7 +5,11 @@ import {
   canAccessScene,
   resolveAllowedScenes,
 } from "./auth.js";
-import { normalizeForSearch, prepareSearchQuery } from "./normalize.js";
+import {
+  canonicalizeScene,
+  normalizeForSearch,
+  prepareSearchQuery,
+} from "./normalize.js";
 import {
   forgetMemoryInputSchema,
   listMemoriesInputSchema,
@@ -278,6 +282,18 @@ function buildExcerpt(content: string, accentedNeedle: string): string {
   return `${prefix}${compact.slice(start, end)}${suffix}`;
 }
 
+async function resolveWritableScene(
+  adapter: StorageAdapter,
+  inputScene: string,
+): Promise<string> {
+  const key = canonicalizeScene(inputScene);
+  if (key === canonicalizeScene(DEFAULT_SCENE)) {
+    return DEFAULT_SCENE;
+  }
+  const existing = await adapter.resolveCanonicalScene(inputScene);
+  return existing ?? inputScene.normalize("NFC").trim();
+}
+
 async function findSimilarMemoriesForWrite(
   ctx: ToolExecutionContext,
   options: {
@@ -303,7 +319,7 @@ async function findSimilarMemoriesForWrite(
     suggestionScenes.push(options.scene);
   }
   if (
-    options.scene !== DEFAULT_SCENE &&
+    canonicalizeScene(options.scene) !== canonicalizeScene(DEFAULT_SCENE) &&
     canAccessScene(ctx.auth, DEFAULT_SCENE)
   ) {
     suggestionScenes.push(DEFAULT_SCENE);
@@ -378,9 +394,10 @@ export async function rememberTool(
     supersededTarget = candidate;
   }
 
+  const canonicalScene = await resolveWritableScene(ctx.adapter, input.scene);
   const nowIso = (ctx.now ?? (() => new Date()))().toISOString();
   const contentHash = await computeContentHash(input.content);
-  const existing = await ctx.adapter.findMemoryByHash(input.scene, contentHash);
+  const existing = await ctx.adapter.findMemoryByHash(canonicalScene, contentHash);
   if (existing) {
     if (existing.superseded_by !== null) {
       // Re-recording content identical to a previously superseded memory reactivates it
@@ -436,7 +453,7 @@ export async function rememberTool(
     id: createMemoryId(),
     content: input.content,
     type: input.type,
-    scene: input.scene,
+    scene: canonicalScene,
     priority: input.priority,
     device: input.device ?? null,
     client: input.client ?? null,
@@ -476,7 +493,7 @@ export async function rememberTool(
     // Handle concurrent duplicate insert race cleanly by returning the winning record.
     if (err instanceof DuplicateMemoryError) {
       const winner = await ctx.adapter.findMemoryByHash(
-        input.scene,
+        canonicalScene,
         contentHash,
       );
       if (winner) {
@@ -569,8 +586,12 @@ export async function updateMemoryTool(
     throw new MemoryNotFoundError();
   }
 
-  if (input.scene !== undefined && input.scene !== existing.scene) {
-    assertSceneMoveAccess(ctx.auth, existing.scene, input.scene);
+  let resolvedNewScene: string | undefined;
+  if (input.scene !== undefined) {
+    if (canonicalizeScene(input.scene) !== canonicalizeScene(existing.scene)) {
+      assertSceneMoveAccess(ctx.auth, existing.scene, input.scene);
+    }
+    resolvedNewScene = await resolveWritableScene(ctx.adapter, input.scene);
   }
 
   // Marking superseded_by requires write access to an ACTIVE replacement memory;
@@ -588,7 +609,7 @@ export async function updateMemoryTool(
     }
   }
 
-  const targetScene = input.scene ?? existing.scene;
+  const targetScene = resolvedNewScene ?? existing.scene;
   const nextContentHash =
     input.content !== undefined
       ? await computeContentHash(input.content)
@@ -610,14 +631,14 @@ export async function updateMemoryTool(
           content_normalized: normalizeForSearch(input.content),
           content_hash: nextContentHash,
           type: input.type,
-          scene: input.scene,
+          scene: resolvedNewScene,
           priority: input.priority,
           superseded_by: input.superseded_by,
           updated_at: nowIso,
         }
       : {
           type: input.type,
-          scene: input.scene,
+          scene: resolvedNewScene,
           priority: input.priority,
           superseded_by: input.superseded_by,
           updated_at: nowIso,

@@ -2,6 +2,7 @@ import type { Context, Hono } from "hono";
 import { ZodError } from "zod";
 import {
   assertTokenManagementPermission,
+  assertToolPermission,
   authenticateToken,
   AuthError,
   AuthorizationError,
@@ -44,6 +45,7 @@ export interface RestApiDeps {
   allowedOriginSet: ReadonlySet<string>;
   publicOrigin: string | null;
   maxBodyBytes: number;
+  importMaxBodyBytes?: number;
   rateLimiter: AuthRateLimiter;
   getClientKey: (c: Context) => string;
   onUnexpectedError?: UnexpectedErrorSink;
@@ -231,11 +233,9 @@ export function registerRestApiRoutes(app: Hono, deps: RestApiDeps): void {
   const readJsonBody = async (
     c: Context,
     corsOrigin: string | null,
+    limitBytes = deps.maxBodyBytes,
   ): Promise<{ ok: true; data: unknown } | { ok: false; response: Response }> => {
-    const bodyResult = await deps.readBoundedBodyText(
-      c.req.raw,
-      deps.maxBodyBytes,
-    );
+    const bodyResult = await deps.readBoundedBodyText(c.req.raw, limitBytes);
     if (!bodyResult.ok) {
       return {
         ok: false,
@@ -772,11 +772,16 @@ export function registerRestApiRoutes(app: Hono, deps: RestApiDeps): void {
     }),
   );
 
-  // POST /api/import — admin-only JSON bulk import
+  // POST /api/import — admin-only JSON bulk import (checks admin permission BEFORE reading large body)
   app.post(
     "/api/import",
     withRestHandler(async (c, principal, corsOrigin) => {
-      const bodyCheck = await readJsonBody(c, corsOrigin);
+      assertToolPermission(principal.auth, "import_memory");
+      const bodyCheck = await readJsonBody(
+        c,
+        corsOrigin,
+        deps.importMaxBodyBytes ?? deps.maxBodyBytes,
+      );
       if (!bodyCheck.ok) {
         return bodyCheck.response;
       }

@@ -1,5 +1,9 @@
 export type SecretRuleId =
   | "ownbrain_token"
+  | "tailscale_key"
+  | "cloudflare_tunnel_token"
+  | "npm_token"
+  | "discord_webhook_url"
   | "openai_style_key"
   | "github_classic_token"
   | "github_fine_grained_pat"
@@ -48,6 +52,10 @@ const INVISIBLE_CHAR_PATTERN = /[\u200B-\u200D\u2060\uFEFF\u00AD]/g;
 interface DirectSecretRule {
   id:
     | "ownbrain_token"
+    | "tailscale_key"
+    | "cloudflare_tunnel_token"
+    | "npm_token"
+    | "discord_webhook_url"
     | "private_key_block"
     | "github_fine_grained_pat"
     | "github_classic_token"
@@ -64,6 +72,28 @@ const DIRECT_SECRET_RULES: readonly DirectSecretRule[] = [
     id: "ownbrain_token",
     pattern: /(?<![A-Za-z0-9])ob_[A-Za-z0-9_-]{43}(?![A-Za-z0-9]|_[A-Za-z0-9])/,
     reason: "Blocked: content appears to contain an OwnBrain device token",
+  },
+  {
+    id: "tailscale_key",
+    pattern: /(?<![A-Za-z0-9_-])tskey-[a-z]{2,16}-[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])/,
+    reason: "Blocked: content appears to contain a Tailscale key",
+  },
+  {
+    id: "cloudflare_tunnel_token",
+    pattern:
+      /(?<![A-Za-z0-9+/_-])eyJhIjoi[A-Za-z0-9+/_-]{40,}={0,2}(?![A-Za-z0-9+/_=-])/,
+    reason: "Blocked: content appears to contain a Cloudflare Tunnel token",
+  },
+  {
+    id: "npm_token",
+    pattern: /(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])/,
+    reason: "Blocked: content appears to contain an npm access token",
+  },
+  {
+    id: "discord_webhook_url",
+    pattern:
+      /https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/\d{15,22}\/[A-Za-z0-9_-]{30,}/i,
+    reason: "Blocked: content appears to contain a Discord webhook URL",
   },
   {
     id: "private_key_block",
@@ -117,7 +147,7 @@ const BEARER_HEADER_PATTERN =
   /\bauthorization["'`*_]{0,2}[ \t]*[:=][ \t]*["']?bearer[ \t]+([^\s"',;)\]}]{16,})/gi;
 
 const GENERIC_SECRET_ASSIGNMENT_PATTERN =
-  /(?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_]{0,32}(?:api[_-]?key|client[_-]?secret|jwt[_-]?secret|secret[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|private[_-]?key|signing[_-]?secret|webhook[_-]?secret))["'`*_]{0,2}(?:[ \t]*(?:=>|[:=])[ \t]*(?:\r?\n[ \t]*)?|[ \t]+(?:is|là|la)[ \t]+)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"',;{}][^\s,;{}]*))/giu;
+  /(?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_]{0,32}(?:api[_-]?key|client[_-]?secret|jwt[_-]?secret|secret[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|tunnel[_-]?token|service[_-]?token|api[_-]?token|private[_-]?key|signing[_-]?secret|webhook[_-]?secret))["'`*_]{0,2}(?:[ \t]*(?:=>|[:=])[ \t]*(?:\r?\n[ \t]*)?|[ \t]+(?:is|là|la)[ \t]+)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"',;{}][^\s,;{}]*))/giu;
 
 // Broader keywords ("api key", "token", "secret") require a stricter value shape
 // (length >= 16 containing both letters and digits) to avoid blocking prose.

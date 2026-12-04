@@ -36,8 +36,8 @@ import { logUnexpectedError, type UnexpectedErrorSink } from "./error-log.js";
 export const OWNBRAIN_SERVER_NAME = "ownbrain";
 export const OWNBRAIN_SERVER_VERSION = "0.1.0";
 
-// Allows full 5,000-item imports while bounding deeply nested malformed payloads.
-const MAX_TOOL_INPUT_ELEMENTS = 100_000;
+// Allows full 20,000-item imports while bounding deeply nested malformed payloads.
+const MAX_TOOL_INPUT_ELEMENTS = 300_000;
 
 export interface OwnBrainMcpServerOptions {
   onUnexpectedError?: UnexpectedErrorSink;

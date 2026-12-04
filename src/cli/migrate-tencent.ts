@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import { getDefaultDbPath, SQLiteAdapter } from "../adapters/sqlite.js";
 import {
+  canonicalizeScene,
   checkSecret,
   computeContentHash,
   createMemoryId,
@@ -15,6 +16,7 @@ import {
   type MemoryType,
 } from "../core/index.js";
 import { formatMessage, type Messages } from "../i18n/index.js";
+import { reportParseArgsError } from "./args-helper.js";
 import type { CliIo } from "./token.js";
 
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/g;
@@ -231,10 +233,14 @@ function parseIsoOrNull(raw: unknown): string | null {
   return date.toISOString();
 }
 
-function loadExistingTargetHashesReadOnly(targetDbPath: string): Set<string> {
-  const existing = new Set<string>();
+function loadExistingTargetReadOnly(targetDbPath: string): {
+  hashes: Set<string>;
+  scenes: string[];
+} {
+  const hashes = new Set<string>();
+  const scenes: string[] = [];
   if (!existsSync(targetDbPath)) {
-    return existing;
+    return { hashes, scenes };
   }
   const db = new DatabaseSync(targetDbPath, { readOnly: true });
   try {
@@ -244,20 +250,25 @@ function loadExistingTargetHashesReadOnly(targetDbPath: string): Set<string> {
       )
       .get();
     if (!hasTable) {
-      return existing;
+      return { hashes, scenes };
     }
     const rows = db
-      .prepare("SELECT scene, content_hash FROM memories")
+      .prepare("SELECT scene, content_hash FROM memories ORDER BY row_id ASC")
       .all() as Array<{ scene?: unknown; content_hash?: unknown }>;
+    const seenSceneNames = new Set<string>();
     for (const row of rows) {
       if (
         typeof row.scene === "string" &&
         typeof row.content_hash === "string"
       ) {
-        existing.add(`${row.scene}\u0000${row.content_hash}`);
+        hashes.add(`${canonicalizeScene(row.scene)}\u0000${row.content_hash}`);
+        if (!seenSceneNames.has(row.scene)) {
+          seenSceneNames.add(row.scene);
+          scenes.push(row.scene);
+        }
       }
     }
-    return existing;
+    return { hashes, scenes };
   } finally {
     db.close();
   }
@@ -316,13 +327,27 @@ export async function migrateTencentDatabase(
 
   const rows = readLegacyL1Rows(sourcePath);
 
-  const seenKeys = options.dryRun
-    ? loadExistingTargetHashesReadOnly(targetDbPath)
-    : new Set<string>();
+  const preloaded = options.dryRun
+    ? loadExistingTargetReadOnly(targetDbPath)
+    : { hashes: new Set<string>(), scenes: [] as string[] };
+  const seenKeys = preloaded.hashes;
 
   const adapter = options.dryRun ? null : new SQLiteAdapter(targetDbPath);
   if (adapter) {
     await adapter.init();
+  }
+
+  const canonicalSceneByKey = new Map<string, string>([
+    [canonicalizeScene(DEFAULT_SCENE), DEFAULT_SCENE],
+  ]);
+  const existingScenes = adapter
+    ? await adapter.listDistinctScenes()
+    : preloaded.scenes;
+  for (const existingScene of existingScenes) {
+    const key = canonicalizeScene(existingScene);
+    if (!canonicalSceneByKey.has(key)) {
+      canonicalSceneByKey.set(key, existingScene);
+    }
   }
 
   const sceneStatsMap = new Map<string, MigrateSceneStat>();
@@ -368,16 +393,16 @@ export async function migrateTencentDatabase(
           : `row_${i + 1}`;
       const baseScene = mapLegacyScene(row.scene_name);
       const mappedScene = options.sceneMap?.get(baseScene);
-      const scene = mappedScene ?? baseScene;
+      const rawScene = mappedScene ?? baseScene;
       if (mappedScene !== undefined && mappedScene !== baseScene) {
         remappedScenes++;
       }
 
       // Check Secret Guard on scene BEFORE recording it in scene stats or blocked list
       // so secret-like scene names are ALWAYS masked and never printed.
-      const sceneVerdict = checkSecret(scene);
+      const sceneVerdict = checkSecret(rawScene);
       if (!sceneVerdict.allowed) {
-        const maskedScene = getRedactedSceneLabel(scene);
+        const maskedScene = getRedactedSceneLabel(rawScene);
         const sceneStat = getSceneStat(maskedScene);
         sceneStat.total++;
         sceneStat.blocked++;
@@ -388,6 +413,13 @@ export async function migrateTencentDatabase(
           reason: sceneVerdict.reason,
         });
         continue;
+      }
+
+      const sceneKey = canonicalizeScene(rawScene);
+      let scene = canonicalSceneByKey.get(sceneKey);
+      if (scene === undefined) {
+        scene = rawScene;
+        canonicalSceneByKey.set(sceneKey, scene);
       }
 
       const sceneStat = getSceneStat(scene);
@@ -422,7 +454,7 @@ export async function migrateTencentDatabase(
       }
 
       const contentHash = await computeContentHash(content);
-      const dedupKey = `${scene}\u0000${contentHash}`;
+      const dedupKey = `${sceneKey}\u0000${contentHash}`;
 
       let isDuplicate = seenKeys.has(dedupKey);
       if (!isDuplicate && adapter) {
@@ -509,16 +541,6 @@ export async function migrateTencentDatabase(
   };
 }
 
-function extractUnknownOption(message: string): string | null {
-  const match = /Unknown option ['"]([^'"]+)['"]/i.exec(message);
-  return match?.[1] ?? null;
-}
-
-function extractMissingOptionArg(message: string): string | null {
-  const match = /Option ['"]([^'"]+)['"].*requires an argument/i.exec(message);
-  return match?.[1] ?? null;
-}
-
 export async function runMigrateTencentCommand(
   args: string[],
   deps: MigrateTencentCommandDeps,
@@ -548,22 +570,7 @@ export async function runMigrateTencentCommand(
     values = parsed.values;
     positionals = parsed.positionals;
   } catch (err) {
-    const raw = err instanceof Error ? err.message : "Invalid arguments";
-    const unknown = extractUnknownOption(raw);
-    const missing = extractMissingOptionArg(raw);
-    if (unknown) {
-      deps.io.stderr(
-        `${formatMessage(deps.messages.unknownOption, { option: unknown })}\n`,
-      );
-    } else if (missing) {
-      deps.io.stderr(
-        `${formatMessage(deps.messages.missingRequiredOption, { option: missing })}\n`,
-      );
-    } else {
-      deps.io.stderr(
-        `${formatMessage(deps.messages.invalidArguments, { detail: raw })}\n`,
-      );
-    }
+    reportParseArgsError(err, deps.io, deps.messages);
     return 1;
   }
 

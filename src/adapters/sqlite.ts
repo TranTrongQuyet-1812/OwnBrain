@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  canonicalizeScene,
   DuplicateMemoryError,
   type BatchCreateMemoriesResult,
   type CreateDeviceTokenRecord,
@@ -170,7 +171,7 @@ export class SQLiteAdapter implements StorageAdapter {
     for (let i = 0; i < SCHEMA_STATEMENTS.length; i++) {
       await execWithBusyRetry(this.db, SCHEMA_STATEMENTS[i]!);
       if (i === 0) {
-        // Auto-upgrade pre-P2-07 SQLite databases in-place without data loss before indexing superseded_by.
+        // Auto-upgrade legacy SQLite databases in-place without data loss before indexing.
         const cols = this.db
           .prepare("PRAGMA table_info(memories)")
           .all() as SqlRow[];
@@ -179,6 +180,27 @@ export class SQLiteAdapter implements StorageAdapter {
             this.db,
             "ALTER TABLE memories ADD COLUMN superseded_by TEXT DEFAULT NULL;",
           );
+        }
+        if (!cols.some((col) => String(col.name) === "scene_key")) {
+          await execWithBusyRetry(
+            this.db,
+            "ALTER TABLE memories ADD COLUMN scene_key TEXT NOT NULL DEFAULT '';",
+          );
+        }
+        // Backfill exact Unicode lowercase scene_key in JS (SQLite LOWER() is ASCII-only).
+        const missingScenes = this.db
+          .prepare(
+            "SELECT DISTINCT scene FROM memories WHERE scene_key = '' OR scene_key IS NULL",
+          )
+          .all() as SqlRow[];
+        if (missingScenes.length > 0) {
+          const backfillStmt = this.db.prepare(
+            "UPDATE memories SET scene_key = ? WHERE scene = ? AND (scene_key = '' OR scene_key IS NULL)",
+          );
+          for (const row of missingScenes) {
+            const rawScene = String(row.scene);
+            backfillStmt.run(canonicalizeScene(rawScene), rawScene);
+          }
         }
       }
     }
@@ -202,14 +224,15 @@ export class SQLiteAdapter implements StorageAdapter {
     try {
       db.prepare(
         `INSERT INTO memories (
-          id, content, type, scene, priority, device, client,
+          id, content, type, scene, scene_key, priority, device, client,
           content_normalized, content_hash, superseded_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         record.id,
         record.content,
         record.type,
         record.scene,
+        canonicalizeScene(record.scene),
         record.priority,
         record.device,
         record.client,
@@ -237,9 +260,9 @@ export class SQLiteAdapter implements StorageAdapter {
     const db = this.requireDb();
     const stmt = db.prepare(
       `INSERT OR IGNORE INTO memories (
-        id, content, type, scene, priority, device, client,
+        id, content, type, scene, scene_key, priority, device, client,
         content_normalized, content_hash, superseded_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
 
     let imported = 0;
@@ -252,6 +275,7 @@ export class SQLiteAdapter implements StorageAdapter {
           record.content,
           record.type,
           record.scene,
+          canonicalizeScene(record.scene),
           record.priority,
           record.device,
           record.client,
@@ -313,9 +337,9 @@ export class SQLiteAdapter implements StorageAdapter {
     const db = this.requireDb();
     const row = db
       .prepare(
-        `SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.scene = ? AND m.content_hash = ?`,
+        `SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.scene_key = ? AND m.content_hash = ? ORDER BY m.row_id ASC LIMIT 1`,
       )
-      .get(scene, contentHash) as SqlRow | undefined;
+      .get(canonicalizeScene(scene), contentHash) as SqlRow | undefined;
     return row ? mapMemoryRow(row) : null;
   }
 
@@ -329,7 +353,7 @@ export class SQLiteAdapter implements StorageAdapter {
     const wantedKeys = new Set<string>();
     const uniqueHashes = new Set<string>();
     for (const pair of pairs) {
-      wantedKeys.add(`${pair.scene}\u0000${pair.contentHash}`);
+      wantedKeys.add(`${canonicalizeScene(pair.scene)}\u0000${pair.contentHash}`);
       uniqueHashes.add(pair.contentHash);
     }
 
@@ -346,12 +370,32 @@ export class SQLiteAdapter implements StorageAdapter {
       const rows = stmt.all(JSON.stringify(chunk)) as SqlRow[];
       for (const row of rows) {
         const mem = mapMemoryRow(row);
-        if (wantedKeys.has(`${mem.scene}\u0000${mem.content_hash}`)) {
+        if (wantedKeys.has(`${canonicalizeScene(mem.scene)}\u0000${mem.content_hash}`)) {
           out.push(mem);
         }
       }
     }
     return out;
+  }
+
+  async listDistinctScenes(): Promise<string[]> {
+    const db = this.requireDb();
+    const rows = db
+      .prepare(
+        "SELECT scene FROM memories GROUP BY scene ORDER BY MIN(row_id) ASC",
+      )
+      .all() as SqlRow[];
+    return rows.map((row) => String(row.scene));
+  }
+
+  async resolveCanonicalScene(scene: string): Promise<string | null> {
+    const db = this.requireDb();
+    const row = db
+      .prepare(
+        "SELECT scene FROM memories WHERE scene_key = ? ORDER BY row_id ASC LIMIT 1",
+      )
+      .get(canonicalizeScene(scene)) as SqlRow | undefined;
+    return row ? String(row.scene) : null;
   }
 
   async searchMemories(
@@ -412,34 +456,30 @@ export class SQLiteAdapter implements StorageAdapter {
         candidateLimit,
       ];
 
-      try {
-        const sceneFirstRows = db
-          .prepare(buildQuerySql("scene_tier ASC, score DESC"))
+      const sceneFirstRows = db
+        .prepare(buildQuerySql("scene_tier ASC, score DESC"))
+        .all(...params) as SqlRow[];
+
+      let rows: SqlRow[] = sceneFirstRows;
+      if (isMultiToken) {
+        const scoreFirstRows = db
+          .prepare(buildQuerySql("score DESC, scene_tier ASC"))
           .all(...params) as SqlRow[];
-
-        let rows: SqlRow[] = sceneFirstRows;
-        if (isMultiToken) {
-          const scoreFirstRows = db
-            .prepare(buildQuerySql("score DESC, scene_tier ASC"))
-            .all(...params) as SqlRow[];
-          const merged = new Map<string, SqlRow>();
-          for (const row of sceneFirstRows) {
-            merged.set(String(row.id), row);
-          }
-          for (const row of scoreFirstRows) {
-            const id = String(row.id);
-            if (!merged.has(id)) {
-              merged.set(id, row);
-            }
-          }
-          rows = Array.from(merged.values());
+        const merged = new Map<string, SqlRow>();
+        for (const row of sceneFirstRows) {
+          merged.set(String(row.id), row);
         }
-
-        if (rows.length > 0) {
-          return rankSearchRows(rows, queryTokens, query.limit);
+        for (const row of scoreFirstRows) {
+          const id = String(row.id);
+          if (!merged.has(id)) {
+            merged.set(id, row);
+          }
         }
-      } catch {
-        // Fall through to parameterized INSTR fallback if FTS5 rejects a query.
+        rows = Array.from(merged.values());
+      }
+
+      if (rows.length > 0) {
+        return rankSearchRows(rows, queryTokens, query.limit);
       }
     }
 
@@ -554,8 +594,8 @@ export class SQLiteAdapter implements StorageAdapter {
       params.push(patch.type);
     }
     if (patch.scene !== undefined) {
-      assignments.push("scene = ?");
-      params.push(patch.scene);
+      assignments.push("scene = ?", "scene_key = ?");
+      params.push(patch.scene, canonicalizeScene(patch.scene));
     }
     if (patch.priority !== undefined) {
       assignments.push("priority = ?");
@@ -612,10 +652,33 @@ export class SQLiteAdapter implements StorageAdapter {
     }
   }
 
-  async clearMemories(): Promise<number> {
+  async clearMemories(scene?: string): Promise<number> {
     const db = this.requireDb();
-    const info = db.prepare("DELETE FROM memories").run();
-    return Number(info.changes);
+    if (scene === undefined) {
+      const info = db.prepare("DELETE FROM memories").run();
+      return Number(info.changes);
+    }
+    const targetKey = canonicalizeScene(scene);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare(
+        `UPDATE memories
+         SET superseded_by = NULL
+         WHERE superseded_by IN (SELECT id FROM memories WHERE scene_key = ?)`,
+      ).run(targetKey);
+      const info = db
+        .prepare("DELETE FROM memories WHERE scene_key = ?")
+        .run(targetKey);
+      db.exec("COMMIT");
+      return Number(info.changes);
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure.
+      }
+      throw err;
+    }
   }
 
   async getMemoryStats(allowedScenes: readonly string[]): Promise<MemoryStats> {

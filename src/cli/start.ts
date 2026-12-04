@@ -5,6 +5,7 @@ import { SQLiteAdapter } from "../adapters/sqlite.js";
 import { formatMessage, type Language, type Messages } from "../i18n/index.js";
 import { createHttpApp } from "../server/http-app.js";
 import { InMemoryAuthRateLimiter } from "../server/rate-limit.js";
+import { reportParseArgsError } from "./args-helper.js";
 import { resolveDbPath, type CliIo } from "./token.js";
 
 export const DEFAULT_HTTP_HOST = "127.0.0.1";
@@ -24,16 +25,6 @@ export interface StartCommandDeps {
   defaultDbPath?: string;
   signal?: AbortSignal;
   onHttpServerStarted?: (info: HttpServerStartedInfo) => void;
-}
-
-function extractUnknownOption(message: string): string | null {
-  const match = /Unknown option ['"]([^'"]+)['"]/i.exec(message);
-  return match?.[1] ?? null;
-}
-
-function extractMissingOptionArg(message: string): string | null {
-  const match = /Option ['"]([^'"]+)['"].*requires an argument/i.exec(message);
-  return match?.[1] ?? null;
 }
 
 function parsePort(raw: string | undefined): number | null {
@@ -116,22 +107,7 @@ export async function runStartCommand(
     values = parsed.values;
     positionals = parsed.positionals;
   } catch (err) {
-    const raw = err instanceof Error ? err.message : "Invalid arguments";
-    const unknown = extractUnknownOption(raw);
-    const missing = extractMissingOptionArg(raw);
-    if (unknown) {
-      deps.io.stderr(
-        `${formatMessage(deps.messages.unknownOption, { option: unknown })}\n`,
-      );
-    } else if (missing) {
-      deps.io.stderr(
-        `${formatMessage(deps.messages.missingRequiredOption, { option: missing })}\n`,
-      );
-    } else {
-      deps.io.stderr(
-        `${formatMessage(deps.messages.invalidArguments, { detail: raw })}\n`,
-      );
-    }
+    reportParseArgsError(err, deps.io, deps.messages);
     return 1;
   }
 

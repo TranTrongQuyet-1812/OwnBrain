@@ -1,4 +1,5 @@
 import {
+  canonicalizeScene,
   DEFAULT_SCENE,
   WILDCARD_SCENE,
   type DeviceToken,
@@ -109,27 +110,37 @@ export function buildMemoryFilterClause(
   }
 
   const hasWildcard = allowedScenes.includes(WILDCARD_SCENE);
-  if (scene !== undefined && !hasWildcard && !allowedScenes.includes(scene)) {
+  const allowedSceneKeys = hasWildcard
+    ? []
+    : Array.from(new Set(allowedScenes.map(canonicalizeScene)));
+  const requestedSceneKey =
+    scene !== undefined ? canonicalizeScene(scene) : undefined;
+
+  if (
+    requestedSceneKey !== undefined &&
+    !hasWildcard &&
+    !allowedSceneKeys.includes(requestedSceneKey)
+  ) {
     return { impossible: true, sql: "", params: [] };
   }
 
   const conditions: string[] = [];
   const params: SqlParam[] = [];
 
-  if (scene !== undefined) {
-    conditions.push(`${tableAlias}.scene = ?`);
-    params.push(scene);
+  if (requestedSceneKey !== undefined) {
+    conditions.push(`${tableAlias}.scene_key = ?`);
+    params.push(requestedSceneKey);
   } else if (!hasWildcard) {
-    if (allowedScenes.length === 1) {
-      conditions.push(`${tableAlias}.scene = ?`);
-      params.push(allowedScenes[0]!);
+    if (allowedSceneKeys.length === 1) {
+      conditions.push(`${tableAlias}.scene_key = ?`);
+      params.push(allowedSceneKeys[0]!);
     } else {
-      // Pass all allowed scenes as a single JSON array parameter via `json_each(?)`
+      // Pass all allowed scene keys as a single JSON array parameter via `json_each(?)`
       // so tokens with up to 100 scenes stay well under Cloudflare D1's 100-bind-parameter limit.
       conditions.push(
-        `${tableAlias}.scene IN (SELECT value FROM json_each(?))`,
+        `${tableAlias}.scene_key IN (SELECT value FROM json_each(?))`,
       );
-      params.push(JSON.stringify(allowedScenes));
+      params.push(JSON.stringify(allowedSceneKeys));
     }
   }
 
@@ -169,15 +180,16 @@ export function buildSceneTierExpression(
   currentScene: string | undefined,
   tableAlias = "m",
 ): { sql: string; params: SqlParam[] } {
+  const defaultKey = canonicalizeScene(DEFAULT_SCENE);
   if (currentScene !== undefined) {
     return {
-      sql: `CASE WHEN ${tableAlias}.scene = ? THEN 0 WHEN ${tableAlias}.scene = ? THEN 1 ELSE 2 END`,
-      params: [currentScene, DEFAULT_SCENE],
+      sql: `CASE WHEN ${tableAlias}.scene_key = ? THEN 0 WHEN ${tableAlias}.scene_key = ? THEN 1 ELSE 2 END`,
+      params: [canonicalizeScene(currentScene), defaultKey],
     };
   }
   return {
-    sql: `CASE WHEN ${tableAlias}.scene = ? THEN 1 ELSE 2 END`,
-    params: [DEFAULT_SCENE],
+    sql: `CASE WHEN ${tableAlias}.scene_key = ? THEN 1 ELSE 2 END`,
+    params: [defaultKey],
   };
 }
 

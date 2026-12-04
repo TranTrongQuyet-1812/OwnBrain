@@ -85,6 +85,15 @@ const ENGLISH_ONLY_STOPWORDS = new Set([
 ]);
 
 /**
+ * Canonical Unicode case-insensitive scene key (`NFC` + trimmed + lowercase).
+ * Handles both ASCII (`OwnBrain` === `ownbrain`) and Vietnamese (`Dự Án` === `dự án`)
+ * consistently across SQLite and Cloudflare D1 (SQLite `COLLATE NOCASE` is ASCII-only).
+ */
+export function canonicalizeScene(scene: string): string {
+  return scene.replace(INVISIBLE_FORMAT_CHARS, "").normalize("NFC").trim().toLowerCase();
+}
+
+/**
  * Normalizes both stored memory content (`content_normalized`) and search
  * queries so accented and unaccented Vietnamese/Latin text match identically.
  *

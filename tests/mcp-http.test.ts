@@ -382,11 +382,13 @@ describe("MCP Streamable HTTP app (auth, scope, origin, rate-limit, size limit, 
       getMemoriesByIds: (ids) => adapter.getMemoriesByIds(ids),
       findMemoryByHash: (s, h) => adapter.findMemoryByHash(s, h),
       findMemoriesByHashes: (p) => adapter.findMemoriesByHashes(p),
+      listDistinctScenes: () => adapter.listDistinctScenes(),
+      resolveCanonicalScene: (s) => adapter.resolveCanonicalScene(s),
       searchMemories: (q) => adapter.searchMemories(q),
       listMemories: (q) => adapter.listMemories(q),
       updateMemory: (id, p) => adapter.updateMemory(id, p),
       deleteMemory: (id) => adapter.deleteMemory(id),
-      clearMemories: () => adapter.clearMemories(),
+      clearMemories: (s) => adapter.clearMemories(s),
       getMemoryStats: async () => {
         const err = new Error(`Crash while reading ${sensitiveDetail}`) as Error & {
           code?: string;

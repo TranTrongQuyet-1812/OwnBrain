@@ -5,6 +5,7 @@ import { SQLiteAdapter } from "../adapters/sqlite.js";
 import { createLocalStdioAuthContext } from "../core/index.js";
 import { formatMessage, type Messages } from "../i18n/index.js";
 import { createOwnBrainMcpServer } from "../server/mcp-server.js";
+import { reportParseArgsError } from "./args-helper.js";
 import { resolveDbPath, type CliIo } from "./token.js";
 
 export interface StdioStreams {
@@ -19,16 +20,6 @@ export interface StdioCommandDeps {
   now: () => Date;
   defaultDbPath?: string;
   stdioStreams?: StdioStreams;
-}
-
-function extractUnknownOption(message: string): string | null {
-  const match = /Unknown option ['"]([^'"]+)['"]/i.exec(message);
-  return match?.[1] ?? null;
-}
-
-function extractMissingOptionArg(message: string): string | null {
-  const match = /Option ['"]([^'"]+)['"].*requires an argument/i.exec(message);
-  return match?.[1] ?? null;
 }
 
 export async function runStdioCommand(
@@ -52,22 +43,7 @@ export async function runStdioCommand(
     values = parsed.values;
     positionals = parsed.positionals;
   } catch (err) {
-    const raw = err instanceof Error ? err.message : "Invalid arguments";
-    const unknown = extractUnknownOption(raw);
-    const missing = extractMissingOptionArg(raw);
-    if (unknown) {
-      deps.io.stderr(
-        `${formatMessage(deps.messages.unknownOption, { option: unknown })}\n`,
-      );
-    } else if (missing) {
-      deps.io.stderr(
-        `${formatMessage(deps.messages.missingRequiredOption, { option: missing })}\n`,
-      );
-    } else {
-      deps.io.stderr(
-        `${formatMessage(deps.messages.invalidArguments, { detail: raw })}\n`,
-      );
-    }
+    reportParseArgsError(err, deps.io, deps.messages);
     return 1;
   }
 
