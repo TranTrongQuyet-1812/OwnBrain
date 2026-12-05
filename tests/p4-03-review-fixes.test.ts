@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -678,6 +678,224 @@ describe("P4-03 Item 11: Case-insensitive scene names (ASCII + Vietnamese)", () 
       });
       expect(migRes.imported).toBe(2);
       expect(migRes.scenes.map((s) => s.scene).sort()).toEqual(["General", "OwnBrain"]);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("backfills Vietnamese scene_key on local D1 after migrations 0001..0004 with 0 extra queries on steady-state init", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "ownbrain-p403-d1-mig4-"));
+    const configPath = join(tempDir, "wrangler.toml");
+    writeFileSync(
+      configPath,
+      [
+        'name = "ownbrain-p403-d1-mig4-test"',
+        'compatibility_date = "2026-10-05"',
+        "",
+        "[[d1_databases]]",
+        'binding = "DB"',
+        'database_name = "ownbrain-p403-mig4-local"',
+        'database_id = "00000000-0000-0000-0000-000000000000"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const proxy = await getPlatformProxy<{ DB: D1DatabaseLike }>({
+      configPath,
+      persist: { path: join(tempDir, ".wrangler-state") },
+    });
+
+    const splitSqlStatements = (sql: string): string[] => {
+      // Split SQL migration file into executable statements while keeping BEGIN...END trigger bodies intact.
+      const cleaned = sql
+        .split(/\r?\n/)
+        .filter((line) => !line.trimStart().startsWith("--"))
+        .join("\n");
+      const out: string[] = [];
+      let current = "";
+      let inTrigger = false;
+      for (const line of cleaned.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        if (/^CREATE\s+TRIGGER\b/i.test(trimmed)) {
+          inTrigger = true;
+        }
+        current += (current ? "\n" : "") + line;
+        if (inTrigger) {
+          if (/^END\s*;$/i.test(trimmed)) {
+            out.push(current.replace(/;\s*$/, "").trim());
+            current = "";
+            inTrigger = false;
+          }
+        } else if (trimmed.endsWith(";")) {
+          out.push(current.replace(/;\s*$/, "").trim());
+          current = "";
+        }
+      }
+      if (current.trim().length > 0) {
+        out.push(current.replace(/;\s*$/, "").trim());
+      }
+      return out;
+    };
+
+    const runMigration = async (fileName: string) => {
+      const sql = readFileSync(join(process.cwd(), "migrations", fileName), "utf8");
+      const stmts = splitSqlStatements(sql);
+      await proxy.env.DB.batch(stmts.map((s) => proxy.env.DB.prepare(s)));
+    };
+
+    try {
+      // 1. Apply migrations 0001..0003 (pre-scene_key D1 database)
+      await runMigration("0001_initial.sql");
+      await runMigration("0002_web_sessions.sql");
+      await runMigration("0003_superseded_by.sql");
+
+      // 2. Insert a Vietnamese uppercase scene record (`Dự Án`)
+      const content = "Kế hoạch triển khai Dự Án trên Cloudflare D1";
+      const normalized = normalizeForSearch(content);
+      const hash = await computeContentHash(content);
+      const ts = "2026-12-04T00:00:00.000Z";
+      await proxy.env.DB.prepare(
+        `INSERT INTO memories (id, content, type, scene, priority, device, client, content_normalized, content_hash, superseded_by, created_at, updated_at)
+         VALUES (?, ?, 'fact', ?, 85, NULL, NULL, ?, ?, NULL, ?, ?)`,
+      )
+        .bind("mem_vi_legacy_d1", content, "Dự Án", normalized, hash, ts, ts)
+        .run();
+
+      // 3. Apply migration 0004 (SQLite LOWER('Dự Án') leaves uppercase 'Á' -> 'dự Án')
+      await runMigration("0004_partial_superseded_and_scene_key.sql");
+
+      // 4. Call D1Adapter.init() -> must Unicode-backfill 'Dự Án' -> 'dự án'
+      const counter = createCountingD1(proxy.env.DB);
+      const adapter = new D1Adapter(counter.db);
+      counter.reset();
+      await adapter.init();
+      const upgradeInitQueries = counter.getCount();
+      expect(upgradeInitQueries).toBe(2); // 1 batch (DDL + SELECT DISTINCT) + 1 batch (UPDATE)
+
+      // 5. Filtering & searching by `'dự án'` MUST find the migrated `'Dự Án'` record
+      const listed = await adapter.listMemories({
+        allowedScenes: ["dự án"],
+        scene: "dự án",
+        limit: 10,
+        offset: 0,
+      });
+      expect(listed.total).toBe(1);
+      expect(listed.items[0]?.id).toBe("mem_vi_legacy_d1");
+      expect(listed.items[0]?.scene).toBe("Dự Án");
+
+      const searched = await adapter.searchMemories({
+        query: normalizeForSearch("triển khai cloudflare"),
+        allowedScenes: ["dự án"],
+        scene: "dự án",
+        limit: 10,
+      });
+      expect(searched.map((h) => h.memory.id)).toEqual(["mem_vi_legacy_d1"]);
+
+      // 6. Steady-state D1Adapter.init() on already-clean DB MUST take only 1 D1 query (0 extra)
+      counter.reset();
+      await adapter.init();
+      expect(counter.getCount()).toBe(1);
+    } finally {
+      await proxy.dispose();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("prevents duplicate import when legacy DB has two scene spellings or lowercase 'general', and remaps superseded_by to existing DB ID", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "ownbrain-p403-imp-legacy-"));
+    const dbPath = join(tempDir, "legacy-variants.db");
+
+    try {
+      const adapter = new SQLiteAdapter(dbPath);
+      await adapter.init();
+      await adapter.close();
+
+      // Seed legacy DB directly with:
+      // 1) Two spellings of the same scene (`LegacyMix` + `legacymix`)
+      // 2) Lowercase `general`
+      const ts = "2026-12-04T00:00:00.000Z";
+      const contentA = "Legacy mix entry A";
+      const contentB = "Legacy mix entry B";
+      const contentGen = "Legacy lowercase general entry";
+      const hashA = await computeContentHash(contentA);
+      const hashB = await computeContentHash(contentB);
+      const hashGen = await computeContentHash(contentGen);
+
+      const raw = new DatabaseSync(dbPath);
+      try {
+        const ins = raw.prepare(
+          `INSERT INTO memories (id, content, type, scene, scene_key, priority, content_normalized, content_hash, created_at, updated_at)
+           VALUES (?, ?, 'fact', ?, ?, 85, ?, ?, ?, ?)`,
+        );
+        ins.run("mem_mix_a", contentA, "LegacyMix", "legacymix", normalizeForSearch(contentA), hashA, ts, ts);
+        ins.run("mem_mix_b", contentB, "legacymix", "legacymix", normalizeForSearch(contentB), hashB, ts, ts);
+        ins.run("mem_gen_low", contentGen, "general", "general", normalizeForSearch(contentGen), hashGen, ts, ts);
+      } finally {
+        raw.close();
+      }
+
+      const reopened = new SQLiteAdapter(dbPath);
+      await reopened.init();
+      try {
+        const adminAuth = createLocalStdioAuthContext();
+
+        // Case 1: Re-importing item B under `legacymix` MUST skip (not duplicate into `LegacyMix`)
+        // AND remap an imported superseded memory referencing item B's sourceId -> `mem_mix_b`!
+        const impMix = await importMemoryTool(
+          { adapter: reopened, auth: adminAuth },
+          {
+            memories: [
+              { id: "src_b", content: contentB, scene: "legacymix" },
+              {
+                id: "src_old_for_b",
+                content: "Older note replaced by B",
+                scene: "legacymix",
+                superseded_by: "src_b",
+              },
+            ],
+          },
+        );
+        expect(impMix.total).toBe(2);
+        expect(impMix.imported).toBe(1);
+        expect(impMix.skipped).toBe(1);
+
+        const allMix = await reopened.listMemories({
+          allowedScenes: ["*"],
+          scene: "legacymix",
+          includeSuperseded: true,
+          limit: 20,
+          offset: 0,
+        });
+        expect(allMix.total).toBe(3); // A, B (not duplicated!), and Older note
+        const olderRec = allMix.items.find((m) => m.content === "Older note replaced by B");
+        expect(olderRec?.superseded_by).toBe("mem_mix_b");
+
+        // Case 2: Re-importing item under lowercase `general` (or `General`) MUST skip (not duplicate into `General`)
+        const impGen = await importMemoryTool(
+          { adapter: reopened, auth: adminAuth },
+          {
+            memories: [
+              { content: contentGen, scene: "general" },
+              { content: contentGen, scene: "General" },
+            ],
+          },
+        );
+        expect(impGen.total).toBe(2);
+        expect(impGen.imported).toBe(0);
+        expect(impGen.skipped).toBe(2);
+
+        const allGen = await reopened.listMemories({
+          allowedScenes: ["*"],
+          scene: "General",
+          includeSuperseded: true,
+          limit: 20,
+          offset: 0,
+        });
+        expect(allGen.total).toBe(1);
+      } finally {
+        await reopened.close();
+      }
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

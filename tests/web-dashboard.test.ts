@@ -552,6 +552,46 @@ describe("P3-04 Web Dashboard (vanilla HTML/CSS/JS, strict CSP, XSS-safe renderi
     expect(vmEnv.getReloadCount()).toBe(0);
   });
 
+  it("P4-03 Item 7 (review): does NOT reopen editor draft when re-signing in with a read-only token", async () => {
+    const adminSession = {
+      authenticated: true,
+      csrf_token: "csrf_1",
+      token: { id: "tok_1", name: "admin", permissions: "admin", allowed_scenes: ["*"] },
+    };
+    const readOnlySession = {
+      authenticated: true,
+      csrf_token: "csrf_2",
+      token: { id: "tok_ro", name: "viewer", permissions: "read", allowed_scenes: ["General"] },
+    };
+    let expired = false;
+    const vmEnv = bootDashboardVm((path, opts) => {
+      const method = String((opts?.method as string) ?? "GET").toUpperCase();
+      if (path === "/api/auth/session") return mockResponse(200, adminSession);
+      if (path === "/api/auth/login" && method === "POST") {
+        expired = false;
+        return mockResponse(200, readOnlySession);
+      }
+      if (expired) return mockResponse(401, { error: "Unauthorized" });
+      if (path === "/api/status") return mockResponse(200, { driver: "sqlite", total: 0, by_scene: {}, by_device: {} });
+      if (path.startsWith("/api/memories")) return mockResponse(200, { items: [], total: 0 });
+      return mockResponse(200, { ok: true });
+    }, "en");
+    await vmEnv.flush();
+
+    vmEnv.el("btn-new-memory").click();
+    vmEnv.el("edit-content").value = "Draft from admin session";
+    expired = true;
+    vmEnv.el("editor-form").dispatch("submit");
+    await vmEnv.flush();
+    expect(vmEnv.el("login-view").hidden).toBe(false);
+
+    // Sign back in with a read-only token -> editor dialog MUST stay closed
+    vmEnv.el("login-token").value = "ob_readonly_relogin";
+    vmEnv.el("login-form").dispatch("submit");
+    await vmEnv.flush();
+    expect(vmEnv.el("editor-dialog").open).toBe(false);
+  });
+
   it("P4-03 Item 8: discards out-of-order stale search responses", async () => {
     const adminSession = {
       authenticated: true,

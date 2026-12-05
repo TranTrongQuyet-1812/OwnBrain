@@ -83,11 +83,36 @@ export class D1Adapter implements StorageAdapter {
   }
 
   async init(): Promise<void> {
-    // Execute all DDL statements in a single D1 batch() call (1 query instead of 11+)
-    // so isolate cold starts consume minimal budget under D1's 50-query free-tier limit.
-    await this.db.batch(
-      SCHEMA_STATEMENTS.map((statement) => this.db.prepare(statement)),
-    );
+    // Execute all DDL statements + a distinct scene_key audit in a single D1 batch() call
+    // (0 extra queries on a clean or already-canonical DB under D1's 50-query free-tier limit).
+    const statements = [
+      ...SCHEMA_STATEMENTS.map((statement) => this.db.prepare(statement)),
+      this.db.prepare("SELECT DISTINCT scene, scene_key FROM memories"),
+    ];
+    const batchResults = await this.db.batch(statements);
+    const sceneRows = batchResults[batchResults.length - 1]?.results ?? [];
+
+    // SQLite's LOWER() in migrations/0004 only lowercases ASCII (e.g. 'Dự Án' -> 'dự Án').
+    // Backfill any mismatched Unicode scene_key in one extra batch() call.
+    const updates = new Map<string, string>();
+    for (const row of sceneRows) {
+      const scene = String(row.scene ?? "");
+      const storedKey = String(row.scene_key ?? "");
+      const expectedKey = canonicalizeScene(scene);
+      if (storedKey !== expectedKey) {
+        updates.set(scene, expectedKey);
+      }
+    }
+
+    if (updates.size > 0) {
+      await this.db.batch(
+        Array.from(updates.entries(), ([scene, sceneKey]) =>
+          this.db
+            .prepare("UPDATE memories SET scene_key = ? WHERE scene = ?")
+            .bind(sceneKey, scene),
+        ),
+      );
+    }
   }
 
   async close(): Promise<void> {

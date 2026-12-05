@@ -451,7 +451,9 @@ export const DASHBOARD_APP_JS = `"use strict";
     if (state.pendingDraft) {
       var draft = state.pendingDraft;
       state.pendingDraft = null;
-      restoreEditorDraft(draft);
+      if (canWrite()) {
+        restoreEditorDraft(draft);
+      }
     }
   }
 

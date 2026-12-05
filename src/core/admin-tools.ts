@@ -301,10 +301,16 @@ export async function importMemoryTool(
   const canonicalSceneByKey = new Map<string, string>([
     [canonicalizeScene(DEFAULT_SCENE), DEFAULT_SCENE],
   ]);
+  const legacyVariantSceneKeys = new Set<string>();
   for (const existingScene of existingScenes) {
     const key = canonicalizeScene(existingScene);
-    if (!canonicalSceneByKey.has(key)) {
+    const canonical = canonicalSceneByKey.get(key);
+    if (canonical === undefined) {
       canonicalSceneByKey.set(key, existingScene);
+    } else if (existingScene !== canonical) {
+      // Legacy DB contains >= 2 spellings for this scene_key or lowercase `general`
+      // alongside canonical `General`.
+      legacyVariantSceneKeys.add(key);
     }
   }
 
@@ -379,6 +385,63 @@ export async function importMemoryTool(
       },
       rawSupersededBy: item.superseded_by ?? null,
     });
+  }
+
+  // For legacy DBs that hold another spelling for a scene_key (e.g. >= 2 spellings or
+  // lowercase `general`), DB-level UNIQUE(scene, content_hash) cannot catch cross-spelling
+  // duplicates on INSERT OR IGNORE. Pre-check only candidates in those legacy scene keys in
+  // one findMemoriesByHashes() call (0 extra queries on clean DBs).
+  if (legacyVariantSceneKeys.size > 0 && pendingCandidates.length > 0) {
+    const variantPairs: Array<{ scene: string; contentHash: string }> = [];
+    for (const entry of pendingCandidates) {
+      if (legacyVariantSceneKeys.has(canonicalizeScene(entry.record.scene))) {
+        variantPairs.push({
+          scene: entry.record.scene,
+          contentHash: entry.record.content_hash,
+        });
+      }
+    }
+
+    if (variantPairs.length > 0) {
+      const existingMatches = await ctx.adapter.findMemoriesByHashes(variantPairs);
+      if (existingMatches.length > 0) {
+        const existingMatchByKey = new Map<string, Memory>();
+        for (const match of existingMatches) {
+          const dedupKey = `${canonicalizeScene(match.scene)}\u0000${match.content_hash}`;
+          const prev = existingMatchByKey.get(dedupKey);
+          if (!prev || (prev.superseded_by !== null && match.superseded_by === null)) {
+            existingMatchByKey.set(dedupKey, match);
+          }
+        }
+
+        const remappedNewIds = new Map<string, string>();
+        const filteredCandidates: typeof pendingCandidates = [];
+        for (const entry of pendingCandidates) {
+          const dedupKey = `${canonicalizeScene(entry.record.scene)}\u0000${entry.record.content_hash}`;
+          const existingMatch = existingMatchByKey.get(dedupKey);
+          if (existingMatch !== undefined) {
+            inBatchSkipped++;
+            remappedNewIds.set(entry.record.id, existingMatch.id);
+            if (entry.sourceId) {
+              sourceIdMap.set(entry.sourceId, existingMatch.id);
+            }
+          } else {
+            filteredCandidates.push(entry);
+          }
+        }
+
+        if (remappedNewIds.size > 0) {
+          for (const [srcId, mappedId] of sourceIdMap.entries()) {
+            const existingDbId = remappedNewIds.get(mappedId);
+            if (existingDbId !== undefined) {
+              sourceIdMap.set(srcId, existingDbId);
+            }
+          }
+          pendingCandidates.length = 0;
+          pendingCandidates.push(...filteredCandidates);
+        }
+      }
+    }
   }
 
   // Resolve superseded_by targets safely (zero extra queries when no superseded_by links exist):
