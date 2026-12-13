@@ -1,21 +1,18 @@
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { SQLiteAdapter } from "../adapters/sqlite.js";
 import {
   computeSnapshotFingerprint,
-  exportMemoryTool,
   restoreFileSchema,
-  type AuthContext,
   type ExportMemoryResult,
 } from "../core/index.js";
 import { formatMessage, type Messages } from "../i18n/index.js";
@@ -25,6 +22,10 @@ import {
   normalizeServerUrl,
   type RemoteClientConfig,
 } from "./http-client.js";
+import {
+  areSameFilePath,
+  readOwnBrainSqliteReadOnly,
+} from "./sqlite-readonly.js";
 import { resolveDbPath, type CliIo } from "./token.js";
 
 export interface ExportCommandDeps {
@@ -34,40 +35,6 @@ export interface ExportCommandDeps {
   now: () => Date;
   defaultDbPath?: string;
   fetchImpl?: typeof fetch;
-}
-
-const LOCAL_ADMIN_AUTH: AuthContext = {
-  tokenId: "cli-local",
-  name: "cli-local",
-  allowedScenes: ["*"],
-  permissions: "admin",
-  isLocalStdio: true,
-};
-
-function writeFileAtomically0600(outPath: string, content: string): void {
-  const parentDir = dirname(outPath);
-  const parentExisted = existsSync(parentDir);
-  mkdirSync(parentDir, { recursive: true, mode: 0o700 });
-  if (!parentExisted && process.platform !== "win32") {
-    chmodSync(parentDir, 0o700);
-  }
-
-  // Stage inside a private 0700 directory on the same filesystem so no other local user
-  // can read plaintext memories at any point before chmod 0600 + atomic rename.
-  const stageDir = mkdtempSync(join(parentDir, ".ownbrain-exp-"));
-  const stagedPath = join(stageDir, "export.json");
-  try {
-    if (process.platform !== "win32") {
-      chmodSync(stageDir, 0o700);
-    }
-    writeFileSync(stagedPath, content, { encoding: "utf8", mode: 0o600 });
-    if (process.platform !== "win32") {
-      chmodSync(stagedPath, 0o600);
-    }
-    renameSync(stagedPath, outPath);
-  } finally {
-    rmSync(stageDir, { recursive: true, force: true });
-  }
 }
 
 export async function runExportCommand(
@@ -128,6 +95,28 @@ export async function runExportCommand(
     return 1;
   }
 
+  const outPath = resolve(rawOut.trim());
+
+  // Check path safety BEFORE opening or creating anything on disk:
+  // 1) Never allow exporting onto the source SQLite database (including default/env/relative/symlink paths).
+  // 2) Refuse overwriting any pre-existing output file by default so a good snapshot is never clobbered.
+  let localDbPath: string | null = null;
+  if (!rawUrl) {
+    localDbPath = resolveDbPath(explicitDb, deps.defaultDbPath, deps.env);
+    if (areSameFilePath(localDbPath, outPath)) {
+      io.stderr(
+        `${formatMessage(messages.exportSameAsSourceDb, { path: outPath })}\n`,
+      );
+      return 1;
+    }
+  }
+  if (existsSync(outPath)) {
+    io.stderr(
+      `${formatMessage(messages.exportOutputExists, { path: outPath })}\n`,
+    );
+    return 1;
+  }
+
   let exportResult: ExportMemoryResult;
   try {
     if (rawUrl) {
@@ -145,27 +134,37 @@ export async function runExportCommand(
       };
       exportResult = await fetchRemoteExport(clientConfig, scene);
     } else {
-      const dbPath = resolveDbPath(
-        explicitDb,
-        deps.defaultDbPath,
-        deps.env,
-      );
+      const dbPath = localDbPath!;
       if (!existsSync(dbPath)) {
         io.stderr(
           `${formatMessage(messages.backupSourceNotFound, { path: dbPath })}\n`,
         );
         return 1;
       }
-      const adapter = new SQLiteAdapter(dbPath);
-      await adapter.init();
-      try {
-        exportResult = await exportMemoryTool(
-          { adapter, auth: LOCAL_ADMIN_AUTH, now: deps.now },
-          { format: "json", ...(scene ? { scene } : {}) },
-        );
-      } finally {
-        await adapter.close();
-      }
+      // Strictly read-only: NEVER creates tables, alters schema, or touches source DB bytes.
+      const records = readOwnBrainSqliteReadOnly(dbPath, { scene });
+      const exportedAt = deps.now().toISOString();
+      const payload = {
+        version: 1,
+        exported_at: exportedAt,
+        memories: records.map((m) => ({
+          id: m.id,
+          content: m.content,
+          type: m.type,
+          scene: m.scene,
+          priority: m.priority,
+          device: m.device,
+          client: m.client,
+          superseded_by: m.superseded_by,
+          created_at: m.created_at,
+          updated_at: m.updated_at,
+        })),
+      };
+      exportResult = {
+        format: "json",
+        count: records.length,
+        content: JSON.stringify(payload, null, 2),
+      };
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -173,25 +172,41 @@ export async function runExportCommand(
     return 1;
   }
 
-  const outPath = resolve(rawOut.trim());
-  try {
-    writeFileAtomically0600(outPath, exportResult.content);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    io.stderr(`${formatMessage(messages.exportFailed, { detail })}\n`);
-    return 1;
+  // Stage in a private 0700 temp dir, verify read-back integrity on the STAGED file FIRST,
+  // and only then publish via atomic no-overwrite hard-link (`linkSync`) so failures NEVER
+  // create a broken output file or clobber any pre-existing file.
+  const parentDir = dirname(outPath);
+  const parentExisted = existsSync(parentDir);
+  mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  if (!parentExisted && process.platform !== "win32") {
+    chmodSync(parentDir, 0o700);
   }
 
-  // Read back and verify written JSON file integrity before reporting success
+  const stageDir = mkdtempSync(join(parentDir, ".ownbrain-exp-"));
+  const stagedPath = join(stageDir, "export.json");
   let readBackParsed: ReturnType<typeof restoreFileSchema.parse>;
   let snapshotHash: string;
   let activeCount: number;
   let supersededCount: number;
   let danglingCrossSceneLinks = 0;
+
   try {
-    const writtenText = readFileSync(outPath, "utf8");
+    if (process.platform !== "win32") {
+      chmodSync(stageDir, 0o700);
+    }
+    writeFileSync(stagedPath, exportResult.content, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    if (process.platform !== "win32") {
+      chmodSync(stagedPath, 0o600);
+    }
+
+    // Read back and verify staged JSON BEFORE publishing to `outPath`.
+    const writtenText = readFileSync(stagedPath, "utf8");
     const jsonObj: unknown = JSON.parse(writtenText);
     readBackParsed = restoreFileSchema.parse(jsonObj);
+
     const idSet = new Set<string>();
     for (const item of readBackParsed.memories) {
       if (item.id) {
@@ -203,7 +218,7 @@ export async function runExportCommand(
         danglingCrossSceneLinks++;
       }
     }
-    const fallbackNow = deps.now().toISOString();
+    const fallbackNow = readBackParsed.exported_at ?? deps.now().toISOString();
     const fp = await computeSnapshotFingerprint(
       readBackParsed.memories.map((m) => ({
         id: m.id,
@@ -222,10 +237,25 @@ export async function runExportCommand(
     snapshotHash = fp.snapshot_hash;
     activeCount = fp.active;
     supersededCount = fp.superseded;
+
+    // Atomic publish that fails with EEXIST if `outPath` appeared concurrently.
+    linkSync(stagedPath, outPath);
   } catch (err) {
+    const code =
+      err && typeof err === "object" && "code" in err
+        ? String((err as { code?: unknown }).code)
+        : "";
+    if (code === "EEXIST") {
+      io.stderr(
+        `${formatMessage(messages.exportOutputExists, { path: outPath })}\n`,
+      );
+      return 1;
+    }
     const detail = err instanceof Error ? err.message : String(err);
     io.stderr(`${formatMessage(messages.exportVerifyFailed, { detail })}\n`);
     return 1;
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
   }
 
   io.stdout(

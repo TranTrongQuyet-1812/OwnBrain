@@ -169,6 +169,10 @@ export const en = {
   ].join("\n"),
   exportMutuallyExclusiveTarget:
     "Specify either local --db or remote --url, not both.",
+  exportSameAsSourceDb:
+    "Refused: --out ({path}) points to the same file as the source SQLite database. Choose a different output path.",
+  exportOutputExists:
+    "Refused: output file already exists ({path}). Choose a new path to avoid overwriting an existing backup.",
   remoteTokenRequired:
     "Remote --url requires an admin token via --token or OWNBRAIN_TOKEN.",
   exportFailed: "Export failed: {detail}",
@@ -207,8 +211,10 @@ export const en = {
     "Aborted restore session {id}. Partial restored memories were cleared, device tokens were preserved, and target is unlocked.",
   restoreVerifyMismatch:
     "Target verification failed while locked: {reasons}. Resume `ownbrain restore <file.json>` or run `ownbrain restore abort --confirm`.",
+  restoreScopeFullStore: "full store",
+  restoreScopeScene: 'scene "{scene}"',
   restoreCompleteSourceVerified:
-    "Restore complete and target unlocked ({total} memories, snapshot_hash: {hash}). Target matches export file, and source A was verified unchanged at {checkedAt} (source A was not modified).",
+    "Restore complete and target unlocked ({total} memories, snapshot_hash: {hash}). Target matches export file, and source A ({scope}) was verified unchanged at {checkedAt} (source A was not modified).",
   restoreCompleteStandalone:
     "Restore complete and target unlocked ({total} memories, snapshot_hash: {hash}). Target matches export file (standalone restore without live source A verification).",
   restoreLockedSourceChanged:

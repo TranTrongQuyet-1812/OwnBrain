@@ -5,12 +5,13 @@ import { SQLiteAdapter } from "../adapters/sqlite.js";
 import {
   abortRestoreTool,
   applyRestoreChunkTool,
+  assertRestoreScopeMatches,
   completeRestoreTool,
+  computeSnapshotFingerprint,
   getRestoreStatusTool,
   prepareRestorePlan,
   RestoreFileInvalidError,
   runRestoreFlow,
-  snapshotFingerprintTool,
   startRestoreTool,
   verifyRestoreTool,
   type AuthContext,
@@ -25,6 +26,7 @@ import {
   normalizeServerUrl,
   type RemoteClientConfig,
 } from "./http-client.js";
+import { readOwnBrainSqliteReadOnly } from "./sqlite-readonly.js";
 import { resolveDbPath, type CliIo } from "./token.js";
 
 export interface RestoreCommandDeps {
@@ -58,19 +60,20 @@ function createLocalRestoreTransport(
     abort: (sessionId) =>
       abortRestoreTool(ctx, {
         confirm: true,
-        ...(sessionId ? { session_id: sessionId } : {}),
+        session_id: sessionId,
       }),
   };
 }
 
-function createLocalSourceFingerprintTransport(
-  adapter: SQLiteAdapter,
-  now: () => Date,
+function createLocalReadOnlySourceFingerprintTransport(
+  dbPath: string,
 ): SourceFingerprintTransport {
-  const ctx = { adapter, auth: LOCAL_ADMIN_AUTH, now };
   return {
-    getFingerprint: (scene) =>
-      snapshotFingerprintTool(ctx, scene ? { scene } : {}),
+    getFingerprint: async (scene) => {
+      // Strictly read-only inspection: NEVER runs SQLiteAdapter.init() or alters schema on source DB!
+      const records = readOwnBrainSqliteReadOnly(dbPath, { scene });
+      return computeSnapshotFingerprint(records, scene ?? null);
+    },
   };
 }
 
@@ -174,22 +177,10 @@ async function resolveSourceTransport(
   }
   if (opts.sourceDb) {
     const dbPath = resolve(opts.sourceDb.trim());
-    // Never create an empty DB file when checking a missing source path; report unreachable instead.
-    if (!existsSync(dbPath)) {
-      return {
-        transport: {
-          getFingerprint: async () => {
-            throw new Error(`Source database not found: ${dbPath}`);
-          },
-        },
-        close: async () => {},
-      };
-    }
-    const adapter = new SQLiteAdapter(dbPath);
-    await adapter.init();
+    // Never create or mutate a source SQLite file; read strictly read-only when checking fingerprint.
     return {
-      transport: createLocalSourceFingerprintTransport(adapter, deps.now),
-      close: () => adapter.close(),
+      transport: createLocalReadOnlySourceFingerprintTransport(dbPath),
+      close: async () => {},
     };
   }
   return null;
@@ -386,6 +377,11 @@ export async function runRestoreCommand(
         return 1;
       }
 
+      // Reject any attempt to narrow or widen the session's persisted source verification scope.
+      if (sourceScene !== undefined) {
+        assertRestoreScopeMatches(session.source_scope_scene, sourceScene);
+      }
+
       if (standalone) {
         const done = await target.transport.complete({
           session_id: session.id,
@@ -429,10 +425,11 @@ export async function runRestoreCommand(
         return 0;
       }
 
+      // Strictly query the persisted session scope (null = full store), NEVER an overridden CLI flag.
       let sourceFp;
       try {
         sourceFp = await source.transport.getFingerprint(
-          sourceScene ?? session.source_scope_scene ?? undefined,
+          session.source_scope_scene ?? undefined,
         );
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
@@ -456,10 +453,17 @@ export async function runRestoreCommand(
         session_id: session.id,
         source_verified: true,
       });
+      const scopeLabel =
+        session.source_scope_scene === null
+          ? messages.restoreScopeFullStore
+          : formatMessage(messages.restoreScopeScene, {
+              scene: session.source_scope_scene,
+            });
       io.stdout(
         `${formatMessage(messages.restoreCompleteSourceVerified, {
           total: done.total_items,
           hash: done.snapshot_hash,
+          scope: scopeLabel,
           checkedAt: deps.now().toISOString(),
         })}\n`,
       );
@@ -561,19 +565,27 @@ export async function runRestoreCommand(
       deps,
     );
 
+    const requestedScope =
+      sourceScene !== undefined ? sourceScene : source ? null : undefined;
     const outcome = await runRestoreFlow({
       plan,
       target: target.transport,
       source: source?.transport,
       allowStandaloneUnlock: standalone,
-      sourceScopeScene: sourceScene ?? null,
+      sourceScopeScene: requestedScope,
     });
 
     if (outcome.status === "completed_source_verified") {
+      const verifiedScope = outcome.sourceSnapshot?.scope_scene ?? null;
+      const scopeLabel =
+        verifiedScope === null
+          ? messages.restoreScopeFullStore
+          : formatMessage(messages.restoreScopeScene, { scene: verifiedScope });
       io.stdout(
         `${formatMessage(messages.restoreCompleteSourceVerified, {
           total: outcome.totalItems,
           hash: outcome.targetSnapshotHash,
+          scope: scopeLabel,
           checkedAt: deps.now().toISOString(),
         })}\n`,
       );

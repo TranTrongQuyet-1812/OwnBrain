@@ -82,6 +82,8 @@ export const restoreStartInputSchema = z.strictObject({
   expected_manifest_hash: z.string().regex(SHA256_HEX_PATTERN),
   require_source_check: z.boolean().default(false),
   source_scope_scene: sceneSchema.nullable().optional(),
+  /** Stable default timestamp persisted as `started_at` on fresh session creation so files omitting timestamps resume deterministically. */
+  fallback_timestamp: isoDateTimeSchema.optional(),
 });
 
 export const restoreChunkInputSchema = z.strictObject({
@@ -102,7 +104,7 @@ export const restoreCompleteInputSchema = z.strictObject({
 });
 
 export const restoreAbortInputSchema = z.strictObject({
-  session_id: z.string().min(1).max(128).optional(),
+  session_id: z.string().min(1).max(128),
   confirm: z.literal(true),
 });
 
@@ -129,6 +131,12 @@ export interface RestorePlan {
   orderedItems: RestoreChunkPayloadItem[];
   batches: RestorePreparedBatch[];
   byScene: Record<string, number>;
+  /** True when at least one item in the raw file omitted `created_at` or `updated_at` and relied on `fallbackTimestamp`. */
+  hasOmittedTimestamps: boolean;
+  /** The ISO timestamp used for omitted `created_at`/`updated_at` fields when preparing this plan. */
+  fallbackTimestamp: string;
+  /** Original parsed JSON object retained so resume can re-materialize timestamps/batches from session state. */
+  rawJson: unknown;
 }
 
 export interface RestoreVerificationResult {
@@ -295,14 +303,39 @@ export function sliceRestoreBatches(
   orderedItems: readonly RestoreChunkPayloadItem[],
   batchSize: number,
   maxBatchBytes: number,
+  sourceIndices?: readonly number[],
 ): RestorePreparedBatch[] {
   const encoder = new TextEncoder();
+  const oversizedErrors: string[] = [];
+  const itemByteSizes: number[] = [];
+
+  for (let i = 0; i < orderedItems.length; i++) {
+    const item = orderedItems[i]!;
+    const itemBytes = encoder.encode(JSON.stringify(item)).byteLength;
+    itemByteSizes.push(itemBytes);
+    const minSingleBatchBytes = 2 + itemBytes; // "[<item>]"
+    if (minSingleBatchBytes > maxBatchBytes) {
+      const idxLabel = sourceIndices ? sourceIndices[i]! : i;
+      oversizedErrors.push(
+        `Index ${idxLabel}: serialized record size (${minSingleBatchBytes} bytes) exceeds maxBatchBytes (${maxBatchBytes} bytes); increase --max-batch-bytes to at least ${minSingleBatchBytes}`,
+      );
+    }
+  }
+
+  if (oversizedErrors.length > 0) {
+    throw new RestoreFileInvalidError(
+      `Restore file contains ${oversizedErrors.length} record(s) exceeding maxBatchBytes (${maxBatchBytes} bytes)`,
+      oversizedErrors.slice(0, 20),
+    );
+  }
+
   const batches: RestorePreparedBatch[] = [];
   let current: RestoreChunkPayloadItem[] = [];
   let currentBytes = 2; // "[]"
 
-  for (const item of orderedItems) {
-    const itemBytes = encoder.encode(JSON.stringify(item)).byteLength;
+  for (let i = 0; i < orderedItems.length; i++) {
+    const item = orderedItems[i]!;
+    const itemBytes = itemByteSizes[i]!;
     const addedBytes = current.length === 0 ? itemBytes : itemBytes + 1; // comma
     if (
       current.length > 0 &&
@@ -506,16 +539,21 @@ export async function prepareRestorePlan(
     );
   }
 
-  // Build normalized items & compute BOTH file_fingerprint (exact source order) and expected_manifest_hash
+  // Build normalized items & compute clock-independent file_fingerprint + expected_manifest_hash
   const fileCanonicalLines: string[] = [];
   const preparedItems: RestoreChunkPayloadItem[] = [];
   const fingerprintInputs: SnapshotFingerprintRecordInput[] = [];
+  const effectiveDefaultTimestamp = parsed.exported_at ?? fallbackIso;
+  let hasOmittedTimestamps = false;
 
   for (let i = 0; i < parsed.memories.length; i++) {
     const item = parsed.memories[i]!;
     const scene = normalizedScenes[i]!;
     const contentHash = contentHashes[i]!;
-    const createdAt = item.created_at ?? fallbackIso;
+    if (!item.created_at && !parsed.exported_at) {
+      hasOmittedTimestamps = true;
+    }
+    const createdAt = item.created_at ?? effectiveDefaultTimestamp;
     const updatedAt = item.updated_at ?? createdAt;
     const targetIdx = targetIndexOf[i]!;
 
@@ -558,6 +596,8 @@ export async function prepareRestorePlan(
           : null,
     });
 
+    // Strictly clock-independent: hashes raw file fields (null when timestamps omitted)
+    // so resuming the same file later always matches the active session's file_fingerprint.
     fileCanonicalLines.push(
       JSON.stringify([
         i,
@@ -569,8 +609,9 @@ export async function prepareRestorePlan(
         item.device ?? null,
         item.client ?? null,
         item.superseded_by ?? null,
-        createdAt,
-        updatedAt,
+        item.created_at ?? null,
+        item.updated_at ?? null,
+        parsed.exported_at ?? null,
       ]),
     );
   }
@@ -590,7 +631,12 @@ export async function prepareRestorePlan(
     },
   );
   const orderedItems = orderedIndices.map((idx) => preparedItems[idx]!);
-  const batches = sliceRestoreBatches(orderedItems, batchSize, maxBatchBytes);
+  const batches = sliceRestoreBatches(
+    orderedItems,
+    batchSize,
+    maxBatchBytes,
+    orderedIndices,
+  );
 
   return {
     fileFingerprint,
@@ -603,6 +649,9 @@ export async function prepareRestorePlan(
     orderedItems,
     batches,
     byScene: manifest.by_scene,
+    hasOmittedTimestamps,
+    fallbackTimestamp: effectiveDefaultTimestamp,
+    rawJson,
   };
 }
 
@@ -715,6 +764,34 @@ export async function getRestoreStatusTool(
   };
 }
 
+function scopesMatch(
+  stored: string | null,
+  requested: string | null,
+): boolean {
+  if (stored === null && requested === null) {
+    return true;
+  }
+  if (stored === null || requested === null) {
+    return false;
+  }
+  return canonicalizeScene(stored) === canonicalizeScene(requested);
+}
+
+export function assertRestoreScopeMatches(
+  storedScope: string | null,
+  requestedScope: string | null,
+): void {
+  if (!scopesMatch(storedScope, requestedScope)) {
+    const storedLabel = storedScope === null ? "full store" : `scene "${storedScope}"`;
+    const requestedLabel =
+      requestedScope === null ? "full store" : `scene "${requestedScope}"`;
+    throw new RestoreConflictError(
+      "RESTORE_SOURCE_SCOPE_MISMATCH",
+      `Active restore session is locked to source verification scope ${storedLabel} and cannot be changed to ${requestedLabel}. Keep the original scope, or explicitly run finalize --standalone / abort --confirm.`,
+    );
+  }
+}
+
 export async function startRestoreTool(
   ctx: ToolExecutionContext,
   rawInput: unknown,
@@ -725,7 +802,7 @@ export async function startRestoreTool(
     assertNoSecret(input.source_scope_scene);
   }
 
-  const nowIso = (ctx.now ?? (() => new Date()))().toISOString();
+  const nowIso = input.fallback_timestamp ?? (ctx.now ?? (() => new Date()))().toISOString();
   const res = await ctx.adapter.startOrResumeRestoreSession({
     id: createRestoreSessionId(),
     file_fingerprint: input.file_fingerprint,
@@ -740,6 +817,14 @@ export async function startRestoreTool(
     source_scope_scene: input.source_scope_scene ?? null,
     now_iso: nowIso,
   });
+
+  // Never allow a resumed session to silently narrow or widen its persisted source verification scope.
+  if (res.resumed && input.source_scope_scene !== undefined) {
+    assertRestoreScopeMatches(
+      res.session.source_scope_scene,
+      input.source_scope_scene,
+    );
+  }
 
   return {
     session: res.session,
@@ -888,20 +973,8 @@ export async function abortRestoreTool(
   assertToolPermission(ctx.auth, "import_memory");
   const input = restoreAbortInputSchema.parse(rawInput);
 
-  let targetSessionId = input.session_id;
-  if (!targetSessionId) {
-    const active = await ctx.adapter.getActiveRestoreSession();
-    if (!active) {
-      throw new RestoreConflictError(
-        "RESTORE_SESSION_NOT_ACTIVE",
-        "No active restore session to abort",
-      );
-    }
-    targetSessionId = active.session.id;
-  }
-
   const nowIso = (ctx.now ?? (() => new Date()))().toISOString();
-  const aborted = await ctx.adapter.abortRestoreSession(targetSessionId, nowIso);
+  const aborted = await ctx.adapter.abortRestoreSession(input.session_id, nowIso);
   if (!aborted) {
     throw new RestoreConflictError(
       "RESTORE_SESSION_NOT_ACTIVE",
@@ -909,7 +982,7 @@ export async function abortRestoreTool(
     );
   }
 
-  return { aborted: true, session_id: targetSessionId };
+  return { aborted: true, session_id: input.session_id };
 }
 
 /**
@@ -1024,21 +1097,32 @@ export async function runRestoreFlow(
     expected_links_count: plan.expectedLinksCount,
     expected_manifest_hash: plan.expectedManifestHash,
     require_source_check: Boolean(source),
-    source_scope_scene: options.sourceScopeScene ?? null,
+    ...(options.sourceScopeScene !== undefined
+      ? { source_scope_scene: options.sourceScopeScene }
+      : {}),
+    fallback_timestamp: plan.fallbackTimestamp,
   });
 
   const session = startRes.session;
-  // On resume, always re-slice using the session's persisted (batch_size, max_batch_bytes)
-  // so changing CLI --batch-size across retries never shifts batch boundaries.
-  const batches =
-    session.batch_size === plan.batchSize &&
-    session.max_batch_bytes === plan.maxBatchBytes
-      ? plan.batches
-      : sliceRestoreBatches(
-          plan.orderedItems,
-          session.batch_size,
-          session.max_batch_bytes,
-        );
+  if (startRes.resumed && options.sourceScopeScene !== undefined) {
+    assertRestoreScopeMatches(session.source_scope_scene, options.sourceScopeScene);
+  }
+
+  // On resume, adopt the session's persisted (batch_size, max_batch_bytes, started_at) so
+  // changing CLI flags or wall-clock time for omitted timestamps never shifts batch boundaries or hashes.
+  const effectivePlan =
+    startRes.resumed &&
+    (session.batch_size !== plan.batchSize ||
+      session.max_batch_bytes !== plan.maxBatchBytes ||
+      (plan.hasOmittedTimestamps && session.started_at !== plan.fallbackTimestamp))
+      ? await prepareRestorePlan(plan.rawJson, {
+          batchSize: session.batch_size,
+          maxBatchBytes: session.max_batch_bytes,
+          fallbackNowIso: session.started_at,
+        })
+      : plan;
+
+  const batches = effectivePlan.batches;
 
   if (batches.length !== session.total_batches) {
     throw new RestoreConflictError(
@@ -1054,7 +1138,7 @@ export async function runRestoreFlow(
     const batch = batches[idx]!;
     const chunkRes = await target.applyChunk({
       session_id: session.id,
-      file_fingerprint: plan.fileFingerprint,
+      file_fingerprint: effectivePlan.fileFingerprint,
       batch_index: idx,
       records: batch.records,
     });
@@ -1077,7 +1161,7 @@ export async function runRestoreFlow(
     );
   }
 
-  // Step 5: Check source A while B is STILL locked (if session requires source check or source was passed).
+  // Step 5: Check source A while B is STILL locked (using strictly the session's persisted scope).
   const needsSourceCheck = session.require_source_check || Boolean(source);
   if (needsSourceCheck) {
     if (!source) {
@@ -1130,7 +1214,7 @@ export async function runRestoreFlow(
       };
     }
 
-    if (sourceSnap.snapshot_hash !== plan.expectedManifestHash) {
+    if (sourceSnap.snapshot_hash !== session.expected_manifest_hash) {
       return {
         status: "locked_source_changed",
         sessionId: session.id,

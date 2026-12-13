@@ -141,7 +141,8 @@ async function requestJson<T>(
       code === "RESTORE_SESSION_NOT_ACTIVE" ||
       code === "RESTORE_DEPENDENCY_MISSING" ||
       code === "RESTORE_VERIFICATION_FAILED" ||
-      code === "RESTORE_SOURCE_CHECK_REQUIRED"
+      code === "RESTORE_SOURCE_CHECK_REQUIRED" ||
+      code === "RESTORE_SOURCE_SCOPE_MISMATCH"
     ) {
       throw new RestoreConflictError(code, message);
     }
@@ -203,7 +204,7 @@ export function createRemoteRestoreTransport(
     abort: (sessionId) =>
       requestJson<RestoreAbortResult>(config, "POST", "/api/restore/abort", {
         confirm: true,
-        ...(sessionId ? { session_id: sessionId } : {}),
+        session_id: sessionId,
       }),
   };
 }

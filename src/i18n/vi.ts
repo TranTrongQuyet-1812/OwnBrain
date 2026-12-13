@@ -172,6 +172,10 @@ export const vi: Messages = {
   ].join("\n"),
   exportMutuallyExclusiveTarget:
     "Chỉ chọn một trong hai: --db (cục bộ) hoặc --url (từ xa), không dùng đồng thời.",
+  exportSameAsSourceDb:
+    "Từ chối: đường dẫn --out ({path}) trùng với chính file SQLite nguồn. Hãy chọn đường dẫn file xuất khác.",
+  exportOutputExists:
+    "Từ chối: file đích đã tồn tại ({path}). Hãy chọn đường dẫn mới để tránh ghi đè bản sao lưu sẵn có.",
   remoteTokenRequired:
     "Dùng --url yêu cầu token admin qua --token hoặc biến môi trường OWNBRAIN_TOKEN.",
   exportFailed: "Xuất dữ liệu thất bại: {detail}",
@@ -210,8 +214,10 @@ export const vi: Messages = {
     "Đã hủy phiên phục hồi {id}. Đã dọn ký ức phục hồi dở dang, giữ nguyên token thiết bị và mở khóa kho đích.",
   restoreVerifyMismatch:
     "Đối chiếu kho đích thất bại khi đang khóa: {reasons}. Hãy chạy tiếp `ownbrain restore <file.json>` hoặc hủy bằng `ownbrain restore abort --confirm`.",
+  restoreScopeFullStore: "toàn kho",
+  restoreScopeScene: 'scene "{scene}"',
   restoreCompleteSourceVerified:
-    "Phục hồi hoàn tất và đã mở khóa kho đích ({total} ký ức, snapshot_hash: {hash}). Kho đích khớp file xuất và nguồn A được xác nhận không đổi lúc {checkedAt} (không tác động nguồn A).",
+    "Phục hồi hoàn tất và đã mở khóa kho đích ({total} ký ức, snapshot_hash: {hash}). Kho đích khớp file xuất và nguồn A ({scope}) được xác nhận không đổi lúc {checkedAt} (không tác động nguồn A).",
   restoreCompleteStandalone:
     "Phục hồi hoàn tất và đã mở khóa kho đích ({total} ký ức, snapshot_hash: {hash}). Kho đích khớp file xuất (phục hồi độc lập từ file, không đối chiếu nguồn A trực tiếp).",
   restoreLockedSourceChanged:

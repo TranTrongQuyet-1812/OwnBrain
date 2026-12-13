@@ -80,7 +80,8 @@ export type RestoreConflictCode =
   | "RESTORE_SESSION_NOT_ACTIVE"
   | "RESTORE_DEPENDENCY_MISSING"
   | "RESTORE_VERIFICATION_FAILED"
-  | "RESTORE_SOURCE_CHECK_REQUIRED";
+  | "RESTORE_SOURCE_CHECK_REQUIRED"
+  | "RESTORE_SOURCE_SCOPE_MISMATCH";
 
 export class RestoreConflictError extends Error {
   readonly code: RestoreConflictCode;

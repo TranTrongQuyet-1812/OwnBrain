@@ -400,7 +400,10 @@ describe("P4-04 Q11 Restore v1 on local Cloudflare D1 (workerd) — concurrency,
       batch_index: 0,
       records: plan.batches[0]!.records,
     });
-    // Stale abort with old sessionId MUST NOT affect session 2
+    // Stale abort with missing session_id OR old sessionId MUST NOT affect session 2 on D1
+    await expect(
+      abortRestoreTool(ctx, { confirm: true }),
+    ).rejects.toThrow();
     await expect(
       abortRestoreTool(ctx, { confirm: true, session_id: sessionId }),
     ).rejects.toMatchObject({ code: "RESTORE_SESSION_NOT_ACTIVE" });
