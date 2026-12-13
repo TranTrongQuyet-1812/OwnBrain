@@ -118,6 +118,7 @@ export const DASHBOARD_APP_JS = `"use strict";
       lastUsedPrefix: "Last used: ",
       emptyTokens: "No device tokens found.",
       duplicateNotice: "Identical memory already exists in this scene.",
+      restoreInProgressBanner: "Restore in progress: normal memory access is temporarily locked until the restore finishes or is aborted via CLI (ownbrain restore status / ownbrain restore <file.json> / ownbrain restore abort --confirm).",
       doneBtn: "Done"
     },
     vi: {
@@ -227,6 +228,7 @@ export const DASHBOARD_APP_JS = `"use strict";
       lastUsedPrefix: "Dùng gần nhất: ",
       emptyTokens: "Chưa có token thiết bị nào.",
       duplicateNotice: "Ký ức giống hệt đã tồn tại trong scene này.",
+      restoreInProgressBanner: "Đang có phiên phục hồi dữ liệu: mọi thao tác đọc/ghi ký ức bình thường đang tạm khóa cho tới khi phiên hoàn tất hoặc bị hủy qua CLI (ownbrain restore status / ownbrain restore <file.json> / ownbrain restore abort --confirm).",
       doneBtn: "Xong"
     }
   };
@@ -251,7 +253,8 @@ export const DASHBOARD_APP_JS = `"use strict";
     toastTimer: null,
     confirmAction: null,
     lastCreatedMemoryId: null,
-    pendingDraft: null
+    pendingDraft: null,
+    restoreInProgress: false
   };
 
   function $(id) {
@@ -296,6 +299,7 @@ export const DASHBOARD_APP_JS = `"use strict";
     } catch (_) {}
     applyTranslations();
     if (state.session) {
+      renderRestoreBanner();
       renderSidebar();
       if (state.activeTab === "memories") loadMemories();
       if (state.activeTab === "tokens") loadTokens();
@@ -398,6 +402,10 @@ export const DASHBOARD_APP_JS = `"use strict";
             handleSessionExpired();
             return { ok: false, status: 401, sessionExpired: true, data: data };
           }
+          if (res.status === 503 && data && data.code === "RESTORE_IN_PROGRESS") {
+            state.restoreInProgress = true;
+            renderRestoreBanner();
+          }
           return { ok: res.ok, status: res.status, data: data };
         });
       })
@@ -411,9 +419,24 @@ export const DASHBOARD_APP_JS = `"use strict";
       });
   }
 
+  function renderRestoreBanner() {
+    var banner = $("restore-banner");
+    var textEl = $("restore-banner-text");
+    if (!banner || !textEl) return;
+    if (state.restoreInProgress) {
+      textEl.textContent = t("restoreInProgressBanner");
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+      textEl.textContent = "";
+    }
+  }
+
   function showLoginView() {
     state.session = null;
     state.csrfToken = null;
+    state.restoreInProgress = false;
+    renderRestoreBanner();
     $("login-view").hidden = false;
     $("app-view").hidden = true;
     $("main-nav").hidden = true;
@@ -499,6 +522,8 @@ export const DASHBOARD_APP_JS = `"use strict";
     return apiFetch("/api/status").then(function (res) {
       if (res.sessionExpired || !res.ok || !res.data) return;
       state.stats = res.data;
+      state.restoreInProgress = Boolean(res.data.restore_in_progress);
+      renderRestoreBanner();
       $("meta-driver").textContent = res.data.driver || "—";
       renderSidebar();
     });

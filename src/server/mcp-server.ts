@@ -26,6 +26,10 @@ import {
   recallTool,
   rememberInputSchema,
   rememberTool,
+  RestoreConflictError,
+  RestoreFileInvalidError,
+  RestoreInProgressError,
+  RestoreTargetNotEmptyError,
   SecretDetectedError,
   updateMemoryInputSchema,
   updateMemoryTool,
@@ -65,7 +69,11 @@ function toSafeToolError(
     err instanceof DuplicateMemoryError ||
     err instanceof ExportConflictError ||
     err instanceof MemoryNotFoundError ||
-    err instanceof InvalidSupersedeError
+    err instanceof InvalidSupersedeError ||
+    err instanceof RestoreInProgressError ||
+    err instanceof RestoreTargetNotEmptyError ||
+    err instanceof RestoreConflictError ||
+    err instanceof RestoreFileInvalidError
   ) {
     return {
       isError: true,

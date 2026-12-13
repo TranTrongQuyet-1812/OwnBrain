@@ -17,15 +17,18 @@ let proxy: PlatformProxy<LocalD1Env>;
 async function resetLocalD1(db: D1DatabaseLike): Promise<void> {
   const tables = await db
     .prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('memories', 'device_tokens')",
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('memories', 'device_tokens', 'web_sessions', 'restore_sessions')",
     )
     .all();
   for (const row of tables.results) {
     const name = String(row.name);
-    if (name === "memories") {
-      await db.prepare("DELETE FROM memories").run();
-    } else if (name === "device_tokens") {
-      await db.prepare("DELETE FROM device_tokens").run();
+    if (
+      name === "memories" ||
+      name === "device_tokens" ||
+      name === "web_sessions" ||
+      name === "restore_sessions"
+    ) {
+      await db.prepare(`DELETE FROM ${name}`).run();
     }
   }
 }

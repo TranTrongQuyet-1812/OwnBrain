@@ -74,3 +74,43 @@ export interface AuthContext {
   allowedScenes: readonly string[];
   isLocalStdio: boolean;
 }
+
+export const RESTORE_SESSION_STATUSES = [
+  "in_progress",
+  "completed",
+  "aborted",
+] as const;
+export type RestoreSessionStatus = (typeof RESTORE_SESSION_STATUSES)[number];
+
+export interface RestoreSession {
+  id: string;
+  file_fingerprint: string;
+  status: RestoreSessionStatus;
+  batch_size: number;
+  max_batch_bytes: number;
+  total_items: number;
+  total_batches: number;
+  next_batch_index: number;
+  expected_active_count: number;
+  expected_links_count: number;
+  expected_manifest_hash: string;
+  require_source_check: boolean;
+  source_scope_scene: string | null;
+  started_at: string;
+  updated_at: string;
+  finished_at: string | null;
+}
+
+export interface RestoreTargetRef {
+  scene: string;
+  content_hash: string;
+}
+
+export interface SnapshotFingerprint {
+  snapshot_hash: string;
+  total: number;
+  active: number;
+  superseded: number;
+  scope_scene: string | null;
+  by_scene: Record<string, number>;
+}

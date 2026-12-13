@@ -20,6 +20,7 @@ export interface RunCliOptions {
   stdioStreams?: StdioStreams;
   signal?: AbortSignal;
   onHttpServerStarted?: (info: HttpServerStartedInfo) => void;
+  fetchImpl?: typeof fetch;
 }
 
 interface LeadingGlobalOptions {
@@ -164,6 +165,30 @@ export async function runCli(
       env,
       now,
       defaultDbPath: leading.db,
+    });
+  }
+
+  if (command === "export") {
+    const { runExportCommand } = await import("./export.js");
+    return runExportCommand(leading.rest.slice(1), {
+      io,
+      messages,
+      env,
+      now,
+      defaultDbPath: leading.db,
+      fetchImpl: options?.fetchImpl,
+    });
+  }
+
+  if (command === "restore") {
+    const { runRestoreCommand } = await import("./restore.js");
+    return runRestoreCommand(leading.rest.slice(1), {
+      io,
+      messages,
+      env,
+      now,
+      defaultDbPath: leading.db,
+      fetchImpl: options?.fetchImpl,
     });
   }
 

@@ -6,6 +6,8 @@ export const en = {
     "  start          Start MCP Streamable HTTP server (default: 127.0.0.1:3777)",
     "  stdio          Start MCP server over stdio (local admin mode)",
     "  backup         Create a WAL-safe SQLite backup and rotate old snapshots",
+    "  export         Export memories to a verified 0600 JSON file (local SQLite or remote HTTP/D1)",
+    "  restore        Restore an OwnBrain JSON export into an empty store with lock, resume & verify",
     "  init-client    Generate MCP config for Antigravity, Claude Code, or Cursor",
     "  migrate-tencent Migrate legacy Tencent Memory vectors.db into OwnBrain",
     "  token create   Create a new device token",
@@ -159,6 +161,63 @@ export const en = {
     "Blocked record IDs (never imported; content omitted for safety):",
   migrateTencentSameSourceTarget:
     "Refusing to migrate: target database ({path}) points to the same file as the source database. Choose a separate target path with --db or OWNBRAIN_DB_PATH.",
+  exportUsage: [
+    "Usage: ownbrain export --out <file.json> [--db <path> | --url <url> --token <token>] [--scene <scene>] [--lang <en|vi>]",
+    "",
+    "Exports memories from local SQLite or a remote OwnBrain server (HTTP/Workers D1) to a verified 0600 JSON file.",
+    "You may set OWNBRAIN_TOKEN instead of passing --token on the command line.",
+  ].join("\n"),
+  exportMutuallyExclusiveTarget:
+    "Specify either local --db or remote --url, not both.",
+  remoteTokenRequired:
+    "Remote --url requires an admin token via --token or OWNBRAIN_TOKEN.",
+  exportFailed: "Export failed: {detail}",
+  exportVerifyFailed:
+    "Exported file failed read-back integrity check: {detail}",
+  exportComplete:
+    "Export complete: {path} (total: {total}, active: {active}, superseded: {superseded}, snapshot_hash: {hash}).",
+  exportCrossSceneLinkWarning:
+    "Warning: {count} superseded_by link(s) point to memories outside this --scene export; full restore requires the target records to be present in the file.",
+  exportPlaintextWarning:
+    "SECURITY NOTICE: Export files contain plaintext memories. Keep 0600 permissions, encrypt off-site copies, and never commit them to git.",
+  restoreUsage: [
+    "Usage:",
+    "  ownbrain restore <file.json> [--db <path> | --url <url> --token <token>] [--source-db <path> | --source-url <url> --source-token <token>] [--source-scene <scene>] [--batch-size <N>] [--max-batch-bytes <N>] [--standalone]",
+    "  ownbrain restore status [--db <path> | --url <url> --token <token>]",
+    "  ownbrain restore finalize [--standalone | --source-db <path> | --source-url <url> --source-token <token>] [--db <path> | --url <url> --token <token>]",
+    "  ownbrain restore abort --confirm [--db <path> | --url <url> --token <token>]",
+    "",
+    "Restores a validated OwnBrain JSON export into an empty target store with atomic locking, chunk resume, and post-restore verification.",
+    "Tokens may be passed via OWNBRAIN_TOKEN (target) and OWNBRAIN_SOURCE_TOKEN (source). Source A is never modified or stopped.",
+  ].join("\n"),
+  restoreMutuallyExclusiveSource:
+    "Specify either --source-db or --source-url, not both.",
+  restoreSourceTokenRequired:
+    "--source-url requires a source admin token via --source-token or OWNBRAIN_SOURCE_TOKEN.",
+  restoreFileNotFound: "Restore file not found: {path}",
+  restoreInvalidJson: "Restore file is not valid JSON: {detail}",
+  restorePrecheckFailedHeader:
+    "Restore aborted BEFORE locking target — export file failed pre-check:",
+  restoreStatusNone: "No active restore session on target store.",
+  restoreStatusActive:
+    "Active restore session {id}: batch {next}/{totalBatches} (total items: {totalItems}, batch_size: {batchSize}, max_batch_bytes: {maxBatchBytes}, require_source_check: {requireSourceCheck}, updated_at: {updatedAt}). Target is LOCKED for normal access.",
+  restoreAbortNeedsConfirm:
+    "Refused: pass --confirm to abort the active restore session and discard partial memories (device tokens are preserved).",
+  restoreAborted:
+    "Aborted restore session {id}. Partial restored memories were cleared, device tokens were preserved, and target is unlocked.",
+  restoreVerifyMismatch:
+    "Target verification failed while locked: {reasons}. Resume `ownbrain restore <file.json>` or run `ownbrain restore abort --confirm`.",
+  restoreCompleteSourceVerified:
+    "Restore complete and target unlocked ({total} memories, snapshot_hash: {hash}). Target matches export file, and source A was verified unchanged at {checkedAt} (source A was not modified).",
+  restoreCompleteStandalone:
+    "Restore complete and target unlocked ({total} memories, snapshot_hash: {hash}). Target matches export file (standalone restore without live source A verification).",
+  restoreLockedSourceChanged:
+    "Target matches export file, but target remains LOCKED because source A changed after export (expected: {expected}, source actual: {actual}). Next step: run `ownbrain restore abort --confirm` and re-export from source A, OR run `ownbrain restore finalize --standalone` to explicitly accept this snapshot.",
+  restoreLockedSourceUnreachable:
+    "Target matches export file, but target remains LOCKED because source A could not be reached ({detail}). Retry `ownbrain restore finalize --source-...` once source A is reachable, run `ownbrain restore finalize --standalone`, or run `ownbrain restore abort --confirm`.",
+  restoreLockedSourceRequired:
+    "Target matches export file, but target remains LOCKED because this restore session requires source A verification. Pass `--source-db`/`--source-url` with `ownbrain restore finalize`, pass `--standalone` to explicitly accept the file snapshot without source verification, or run `ownbrain restore abort --confirm`.",
+  restoreFailed: "Restore failed: {detail}",
 } as const;
 
 export type MessageKey = keyof typeof en;

@@ -40,6 +40,17 @@ export function renderDashboardHtml(options: DashboardHtmlOptions): string {
     </div>
   </div>
 
+  <div id="restore-banner" class="public-banner" role="alert" hidden>
+    <div class="public-banner-inner">
+      <svg class="icon icon-warn" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M12 3 2.5 20h19L12 3Zm0 6v5m0 3.5h.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <div class="public-banner-copy">
+        <p id="restore-banner-text"></p>
+      </div>
+    </div>
+  </div>
+
   <header class="topbar">
     <div class="topbar-left">
       <button id="btn-mobile-filters" class="btn-icon mobile-only" type="button" aria-expanded="false" aria-controls="sidebar" aria-label="Toggle filters" hidden>

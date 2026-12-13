@@ -1,11 +1,16 @@
 import {
   canonicalizeScene,
   DEFAULT_SCENE,
+  RestoreConflictError,
   WILDCARD_SCENE,
+  type CreateMemoryRecord,
   type DeviceToken,
   type Memory,
   type MemorySearchResult,
   type MemoryType,
+  type RestoreChunkRecordInput,
+  type RestoreSession,
+  type RestoreSessionStatus,
   type TokenPermission,
   type WebSession,
 } from "../core/index.js";
@@ -422,6 +427,99 @@ export function mapTokenRow(row: SqlRow): DeviceToken {
   };
 }
 
+export const RESTORE_SESSION_COLUMNS =
+  "id, file_fingerprint, status, batch_size, max_batch_bytes, total_items, total_batches, next_batch_index, expected_active_count, expected_links_count, expected_manifest_hash, require_source_check, source_scope_scene, started_at, updated_at, finished_at";
+
+export const ACTIVE_RESTORE_CHECK_SQL =
+  "SELECT id FROM restore_sessions WHERE status = 'in_progress' LIMIT 1";
+
+export const NO_ACTIVE_RESTORE_PREDICATE =
+  "NOT EXISTS (SELECT 1 FROM restore_sessions WHERE status = 'in_progress')";
+
+export function mapRestoreSessionRow(row: SqlRow): RestoreSession {
+  return {
+    id: String(row.id),
+    file_fingerprint: String(row.file_fingerprint),
+    status: String(row.status) as RestoreSessionStatus,
+    batch_size: Number(row.batch_size),
+    max_batch_bytes: Number(row.max_batch_bytes),
+    total_items: Number(row.total_items),
+    total_batches: Number(row.total_batches),
+    next_batch_index: Number(row.next_batch_index),
+    expected_active_count: Number(row.expected_active_count),
+    expected_links_count: Number(row.expected_links_count),
+    expected_manifest_hash: String(row.expected_manifest_hash),
+    require_source_check: Number(row.require_source_check) === 1,
+    source_scope_scene:
+      row.source_scope_scene == null ? null : String(row.source_scope_scene),
+    started_at: String(row.started_at),
+    updated_at: String(row.updated_at),
+    finished_at: row.finished_at == null ? null : String(row.finished_at),
+  };
+}
+
+/**
+ * Resolves `superseded_target` Q3 references for every record in a Restore chunk using:
+ * 1. Pre-assigned IDs of other records within the same chunk (e.g. A -> B -> C in 1 batch),
+ * 2. Real DB IDs of targets committed in earlier chunks (e.g. A -> B -> C across 3 batches).
+ * Rejects immediately with `RESTORE_DEPENDENCY_MISSING` if any target cannot be resolved.
+ */
+export function resolveChunkSupersededTargets(
+  records: readonly RestoreChunkRecordInput[],
+  priorDbTargets: readonly Memory[],
+): CreateMemoryRecord[] {
+  const inChunkIdByKey = new Map<string, string>();
+  for (const record of records) {
+    const key = `${canonicalizeScene(record.scene)}\u0000${record.content_hash}`;
+    inChunkIdByKey.set(key, record.id);
+  }
+
+  const dbIdByKey = new Map<string, string>();
+  for (const existing of priorDbTargets) {
+    const key = `${canonicalizeScene(existing.scene)}\u0000${existing.content_hash}`;
+    if (!dbIdByKey.has(key)) {
+      dbIdByKey.set(key, existing.id);
+    }
+  }
+
+  return records.map((record) => {
+    let supersededBy: string | null = null;
+    if (record.superseded_target !== null) {
+      const targetKey = `${canonicalizeScene(record.superseded_target.scene)}\u0000${record.superseded_target.content_hash}`;
+      const resolvedId =
+        inChunkIdByKey.get(targetKey) ?? dbIdByKey.get(targetKey);
+      if (!resolvedId) {
+        throw new RestoreConflictError(
+          "RESTORE_DEPENDENCY_MISSING",
+          "Restore chunk references a superseded_by target that does not exist in this chunk or prior committed chunks",
+        );
+      }
+      if (resolvedId === record.id) {
+        throw new RestoreConflictError(
+          "RESTORE_DEPENDENCY_MISSING",
+          "Restore chunk record cannot supersede itself",
+        );
+      }
+      supersededBy = resolvedId;
+    }
+
+    return {
+      id: record.id,
+      content: record.content,
+      type: record.type,
+      scene: record.scene,
+      priority: record.priority,
+      device: record.device,
+      client: record.client,
+      content_normalized: record.content_normalized,
+      content_hash: record.content_hash,
+      superseded_by: supersededBy,
+      created_at: record.created_at,
+      updated_at: record.updated_at,
+    };
+  });
+}
+
 export function mapWebSessionRow(row: SqlRow): WebSession {
   return {
     id: String(row.id),
@@ -521,6 +619,7 @@ export const RELINK_SUPERSEDED_BEFORE_SCENE_CLEAR_SQL = `
   END
   WHERE scene_key <> ?
     AND superseded_by IN (SELECT id FROM memories WHERE scene_key = ?)
+    AND NOT EXISTS (SELECT 1 FROM restore_sessions WHERE status = 'in_progress')
 `;
 
 export function isDuplicateMemoryConstraintError(err: unknown): boolean {

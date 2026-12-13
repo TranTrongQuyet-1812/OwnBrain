@@ -122,9 +122,10 @@ Use this skill when deciding what to save, searching or updating long-term memor
 2. For outdated decisions replaced by a newer entry, mark the old record with \`update_memory({ id: old_id, superseded_by: new_id })\` instead of hard-deleting unless the user asks to delete; undo mistakes with \`superseded_by: null\`.
 3. For near-duplicates expressing the same active fact, merge the clearest wording via \`update_memory\`, preview redundant entries via \`forget_memory\` (\`keyword\`), confirm with the user if unsure, then delete only by exact \`id\`.
 
-### Portable Export, Import & Migration
-- Call \`export_memory\` (JSON) and store the returned payload in a local \`0600\` file (never commit to git).
-- Restore via \`import_memory\` using an \`admin\` token. For legacy Tencent Memory \`vectors.db\`, use the local CLI \`ownbrain migrate-tencent <vectors.db> --dry-run\` first (never pass file paths to \`import_memory\`).
+### Portable Export, Restore & Migration
+- Call \`export_memory\` (JSON) or run the CLI \`ownbrain export --out backup.json [--db <path> | --url <url> --token <token>]\` and store the \`0600\` file securely (never commit to git).
+- For full store restoration or SQLite ↔ D1 migration into an empty target, use the resumable locked CLI: \`ownbrain restore backup.json [--db ... | --url ... --token ...] [--source-db ... | --source-url ... --source-token ...]\` (inspect via \`ownbrain restore status\`, unlock via \`ownbrain restore finalize\`, or rollback partial data via \`ownbrain restore abort --confirm\`).
+- For incremental single-call imports up to 20,000 records, use \`import_memory\` with an \`admin\` token. For legacy Tencent Memory \`vectors.db\`, use \`ownbrain migrate-tencent <vectors.db> --dry-run\` first (never pass file paths to \`import_memory\`).
 
 ### Temporary Scoped Device Tokens
 - Issue scoped, expiring tokens for shared/school/work devices (never use \`admin\` on shared machines):
@@ -206,9 +207,10 @@ Mở skill này khi cần cân nhắc nên lưu gì, tìm kiếm hoặc cập nh
 2. Với ký ức đã lỗi thời do có bản mới thay thế, đánh dấu bằng \`update_memory({ id: old_id, superseded_by: new_id })\` thay vì xóa cứng (trừ khi người dùng bảo xóa); đánh nhầm thì gỡ bằng \`superseded_by: null\`.
 3. Với các bản trùng lặp cùng ý, gộp câu rõ nhất vào một bản bằng \`update_memory\`, xem trước bản thừa bằng \`forget_memory\` (\`keyword\`), hỏi lại người dùng nếu chưa chắc, rồi mới xóa theo đúng \`id\`.
 
-### Export, Import & Chuyển dữ liệu
-- Gọi \`export_memory\` (JSON) và lưu kết quả vào file cục bộ quyền \`0600\` (tuyệt đối không commit lên git).
-- Khôi phục bằng \`import_memory\` với token \`admin\`. Với \`vectors.db\` cũ của Tencent Memory, dùng CLI \`ownbrain migrate-tencent <vectors.db> --dry-run\` (không truyền đường dẫn file vào \`import_memory\`).
+### Export, Restore & Chuyển dữ liệu
+- Gọi \`export_memory\` (JSON) hoặc chạy CLI \`ownbrain export --out backup.json [--db <đường-dẫn> | --url <url> --token <token>]\` và giữ file quyền \`0600\` (tuyệt đối không commit lên git).
+- Để phục hồi toàn bộ hoặc chuyển kho SQLite ↔ D1 sang kho đích trống (có khóa an toàn, tiếp tục sau gián đoạn và đối chiếu), dùng CLI \`ownbrain restore backup.json [--db ... | --url ... --token ...] [--source-db ... | --source-url ... --source-token ...]\` (xem trạng thái: \`ownbrain restore status\`, chốt mở khóa: \`ownbrain restore finalize\`, hủy sạch phần dở dang: \`ownbrain restore abort --confirm\`).
+- Để nhập nhanh từng đợt tối đa 20.000 mục, dùng \`import_memory\` với token \`admin\`. Với \`vectors.db\` cũ của Tencent Memory, dùng CLI \`ownbrain migrate-tencent <vectors.db> --dry-run\` (không truyền đường dẫn file vào \`import_memory\`).
 
 ### Tạo & Thu hồi token thiết bị tạm
 - Luôn tạo token giới hạn scene và có hạn ngắn cho máy chung/máy trường/máy công ty (không dùng token \`admin\` trên máy chung):

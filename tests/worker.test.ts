@@ -108,6 +108,11 @@ describe("P3-02 Cloudflare Workers entry, wrangler.toml, rate limiting, and safe
       "migrations",
       "0004_partial_superseded_and_scene_key.sql",
     );
+    const migration5Path = join(
+      process.cwd(),
+      "migrations",
+      "0005_restore_sessions.sql",
+    );
     const guidePath = join(process.cwd(), "deploy", "CLOUDFLARE_WORKERS.md");
 
     expect(existsSync(wranglerPath)).toBe(true);
@@ -115,6 +120,7 @@ describe("P3-02 Cloudflare Workers entry, wrangler.toml, rate limiting, and safe
     expect(existsSync(migration2Path)).toBe(true);
     expect(existsSync(migration3Path)).toBe(true);
     expect(existsSync(migration4Path)).toBe(true);
+    expect(existsSync(migration5Path)).toBe(true);
     expect(existsSync(guidePath)).toBe(true);
 
     const wrangler = readFileSync(wranglerPath, "utf8");
@@ -136,7 +142,9 @@ describe("P3-02 Cloudflare Workers entry, wrangler.toml, rate limiting, and safe
       "\n" +
       readFileSync(migration3Path, "utf8") +
       "\n" +
-      readFileSync(migration4Path, "utf8");
+      readFileSync(migration4Path, "utf8") +
+      "\n" +
+      readFileSync(migration5Path, "utf8");
     for (const stmt of SCHEMA_STATEMENTS) {
       expect(combinedMigrations).toContain(stmt.trim().split("\n")[0]!.trim());
     }

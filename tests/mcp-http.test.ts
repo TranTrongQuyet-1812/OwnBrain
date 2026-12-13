@@ -407,6 +407,14 @@ describe("MCP Streamable HTTP app (auth, scope, origin, rate-limit, size limit, 
       deleteWebSessionByHash: (h) => adapter.deleteWebSessionByHash(h),
       deleteWebSessionsByTokenId: (id) => adapter.deleteWebSessionsByTokenId(id),
       deleteExpiredWebSessions: (at) => adapter.deleteExpiredWebSessions(at),
+      getActiveRestoreSession: () => adapter.getActiveRestoreSession(),
+      startOrResumeRestoreSession: (input) => adapter.startOrResumeRestoreSession(input),
+      applyRestoreChunk: (input) => adapter.applyRestoreChunk(input),
+      readRestoreSnapshot: (sessionId) => adapter.readRestoreSnapshot(sessionId),
+      completeRestoreSession: (sessionId, finishedAt) =>
+        adapter.completeRestoreSession(sessionId, finishedAt),
+      abortRestoreSession: (sessionId, finishedAt) =>
+        adapter.abortRestoreSession(sessionId, finishedAt),
     };
 
     const loggedErrors: string[] = [];

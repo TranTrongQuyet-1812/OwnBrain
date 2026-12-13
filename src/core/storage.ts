@@ -2,6 +2,8 @@ import type {
   DeviceToken,
   Memory,
   MemoryType,
+  RestoreSession,
+  RestoreTargetRef,
   StorageDriver,
   WebSession,
 } from "./types.js";
@@ -20,6 +22,84 @@ export class DuplicateMemoryError extends Error {
     this.name = "DuplicateMemoryError";
     this.scene = scene;
     this.contentHash = contentHash;
+  }
+}
+
+/**
+ * Thrown when scoped export detects concurrent mutations and cannot obtain a
+ * consistent single-snapshot read after bounded retries.
+ */
+export class ExportConflictError extends Error {
+  readonly code = "EXPORT_CONFLICT";
+
+  constructor(
+    message = "Memories changed during export; please retry to obtain a consistent snapshot",
+  ) {
+    super(message);
+    this.name = "ExportConflictError";
+  }
+}
+
+/**
+ * Thrown by storage adapters and core tools whenever a restore session is active
+ * (`status = 'in_progress'`), blocking all normal AI memory reads, writes, and deletes
+ * until an admin completes integrity verification or aborts the session (Q11.10).
+ */
+export class RestoreInProgressError extends Error {
+  readonly code = "RESTORE_IN_PROGRESS";
+  readonly sessionId?: string;
+
+  constructor(
+    message = "Store is locked while a restore session is in progress; contact an admin to resume or abort",
+    sessionId?: string,
+  ) {
+    super(message);
+    this.name = "RestoreInProgressError";
+    this.sessionId = sessionId;
+  }
+}
+
+/**
+ * Thrown when attempting to start a new Restore on a target store that already
+ * contains memories (Q11.7 — Restore never deletes or overwrites existing target data).
+ */
+export class RestoreTargetNotEmptyError extends Error {
+  readonly code = "RESTORE_TARGET_NOT_EMPTY";
+
+  constructor(
+    message = "Restore requires an empty memory store (or resuming an in-progress restore for the same file)",
+  ) {
+    super(message);
+    this.name = "RestoreTargetNotEmptyError";
+  }
+}
+
+export type RestoreConflictCode =
+  | "RESTORE_IN_PROGRESS_DIFFERENT_FILE"
+  | "RESTORE_BATCH_OUT_OF_ORDER"
+  | "RESTORE_SESSION_NOT_ACTIVE"
+  | "RESTORE_DEPENDENCY_MISSING"
+  | "RESTORE_VERIFICATION_FAILED"
+  | "RESTORE_SOURCE_CHECK_REQUIRED";
+
+export class RestoreConflictError extends Error {
+  readonly code: RestoreConflictCode;
+
+  constructor(code: RestoreConflictCode, message: string) {
+    super(message);
+    this.name = "RestoreConflictError";
+    this.code = code;
+  }
+}
+
+export class RestoreFileInvalidError extends Error {
+  readonly code = "RESTORE_FILE_INVALID";
+  readonly details: readonly string[];
+
+  constructor(message: string, details: readonly string[] = []) {
+    super(message);
+    this.name = "RestoreFileInvalidError";
+    this.details = details;
   }
 }
 
@@ -137,6 +217,69 @@ export interface BatchCreateMemoriesResult {
 export type CreateDeviceTokenRecord = DeviceToken;
 export type CreateWebSessionRecord = WebSession;
 
+export interface ActiveRestoreSessionInfo {
+  session: RestoreSession;
+  currentMemoryCount: number;
+}
+
+export interface StartOrResumeRestoreInput {
+  id: string;
+  file_fingerprint: string;
+  batch_size: number;
+  max_batch_bytes: number;
+  total_items: number;
+  total_batches: number;
+  expected_active_count: number;
+  expected_links_count: number;
+  expected_manifest_hash: string;
+  require_source_check: boolean;
+  source_scope_scene: string | null;
+  now_iso: string;
+}
+
+export interface StartOrResumeRestoreResult {
+  session: RestoreSession;
+  resumed: boolean;
+  currentMemoryCount: number;
+}
+
+export interface RestoreChunkRecordInput {
+  id: string;
+  content: string;
+  type: MemoryType;
+  scene: string;
+  priority: number;
+  device: string | null;
+  client: string | null;
+  content_normalized: string;
+  content_hash: string;
+  /** Q3 target reference for cross-batch or in-batch superseded_by resolution (null if active). */
+  superseded_target: RestoreTargetRef | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ApplyRestoreChunkInput {
+  session_id: string;
+  file_fingerprint: string;
+  batch_index: number;
+  records: readonly RestoreChunkRecordInput[];
+  now_iso: string;
+}
+
+export interface ApplyRestoreChunkResult {
+  status: "applied" | "already_applied";
+  imported: number;
+  skipped: number;
+  next_batch_index: number;
+  total_batches: number;
+}
+
+export interface RestoreSnapshotResult {
+  session: RestoreSession;
+  memories: Memory[];
+}
+
 /**
  * Runtime-agnostic async storage contract shared by SQLite and Cloudflare D1.
  * - Every operation must execute without interactive transactions (D1 has none).
@@ -192,4 +335,37 @@ export interface StorageAdapter {
   deleteWebSessionByHash(sessionHash: string): Promise<boolean>;
   deleteWebSessionsByTokenId(tokenId: string): Promise<number>;
   deleteExpiredWebSessions(nowIso: string): Promise<number>;
+
+  /** Returns the active `in_progress` restore session and actual memory row count, or `null`. */
+  getActiveRestoreSession(): Promise<ActiveRestoreSessionInfo | null>;
+  /**
+   * Atomically starts a new restore session on an empty memory store, or resumes an existing
+   * `in_progress` session with the exact same `file_fingerprint`.
+   */
+  startOrResumeRestoreSession(
+    input: StartOrResumeRestoreInput,
+  ): Promise<StartOrResumeRestoreResult>;
+  /**
+   * Atomically validates session state + batch order (`0 <= batch_index < total_batches`),
+   * resolves in-chunk and prior-chunk `superseded_target` IDs, inserts chunk rows, and
+   * advances `next_batch_index` inside a single storage transaction / D1 batch.
+   */
+  applyRestoreChunk(
+    input: ApplyRestoreChunkInput,
+  ): Promise<ApplyRestoreChunkResult>;
+  /** Reads the active restore session and all memories in one atomic snapshot while still locked. */
+  readRestoreSnapshot(sessionId: string): Promise<RestoreSnapshotResult | null>;
+  /**
+   * Atomically completes and unlocks an active restore session ONLY when
+   * `next_batch_index = total_batches` and `COUNT(*) FROM memories = total_items`.
+   */
+  completeRestoreSession(
+    sessionId: string,
+    finishedAt: string,
+  ): Promise<boolean>;
+  /**
+   * Atomically deletes partial memories belonging to `sessionId` and marks `sessionId`
+   * as `aborted` ONLY when `sessionId` is still `in_progress`. Never touches tokens/sessions.
+   */
+  abortRestoreSession(sessionId: string, finishedAt: string): Promise<boolean>;
 }

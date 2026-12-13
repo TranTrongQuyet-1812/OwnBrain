@@ -7,6 +7,12 @@ import {
   DuplicateMemoryError,
   InvalidSupersedeError,
   MemoryNotFoundError,
+  RestoreConflictError,
+  RestoreInProgressError,
+  RestoreTargetNotEmptyError,
+  type ActiveRestoreSessionInfo,
+  type ApplyRestoreChunkInput,
+  type ApplyRestoreChunkResult,
   type BatchCreateMemoriesResult,
   type CreateDeviceTokenRecord,
   type CreateMemoryRecord,
@@ -17,12 +23,16 @@ import {
   type Memory,
   type MemorySearchResult,
   type MemoryStats,
+  type RestoreSnapshotResult,
   type SearchMemoriesQuery,
+  type StartOrResumeRestoreInput,
+  type StartOrResumeRestoreResult,
   type StorageAdapter,
   type UpdateMemoryRecord,
   type WebSession,
 } from "../core/index.js";
 import {
+  ACTIVE_RESTORE_CHECK_SQL,
   buildChunkedMultiTokenFtsQueries,
   buildFtsMatchQuery,
   buildMemoryFilterClause,
@@ -31,12 +41,15 @@ import {
   extractSearchTokens,
   isDuplicateMemoryConstraintError,
   mapMemoryRow,
+  mapRestoreSessionRow,
   mapTokenRow,
   mapWebSessionRow,
   MAX_SQL_TOKEN_BRANCHES,
   rankChunkedSearchRows,
   rankSearchRows,
   RELINK_SUPERSEDED_BEFORE_SCENE_CLEAR_SQL,
+  resolveChunkSupersededTargets,
+  RESTORE_SESSION_COLUMNS,
   type SqlParam,
   type SqlRow,
 } from "./sql-helpers.js";
@@ -225,10 +238,39 @@ export class SQLiteAdapter implements StorageAdapter {
     }
   }
 
+  private assertNoActiveRestoreInTx(db: DatabaseSync): void {
+    const active = db
+      .prepare(ACTIVE_RESTORE_CHECK_SQL)
+      .get() as SqlRow | undefined;
+    if (active) {
+      throw new RestoreInProgressError(undefined, String(active.id));
+    }
+  }
+
+  private runReadWithRestoreGuard<T>(fn: (db: DatabaseSync) => T): T {
+    const db = this.requireDb();
+    db.exec("BEGIN DEFERRED");
+    try {
+      this.assertNoActiveRestoreInTx(db);
+      const result = fn(db);
+      db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure when transaction is already closed.
+      }
+      throw err;
+    }
+  }
+
   async createMemory(record: CreateMemoryRecord): Promise<Memory> {
     const db = this.requireDb();
     const supersededBy = record.superseded_by ?? null;
+    db.exec("BEGIN IMMEDIATE");
     try {
+      this.assertNoActiveRestoreInTx(db);
       db.prepare(
         `INSERT INTO memories (
           id, content, type, scene, scene_key, priority, device, client,
@@ -249,7 +291,13 @@ export class SQLiteAdapter implements StorageAdapter {
         record.created_at,
         record.updated_at,
       );
+      db.exec("COMMIT");
     } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure.
+      }
       if (isDuplicateMemoryConstraintError(err)) {
         throw new DuplicateMemoryError(record.scene, record.content_hash);
       }
@@ -261,21 +309,23 @@ export class SQLiteAdapter implements StorageAdapter {
   async createMemoriesBatch(
     records: readonly CreateMemoryRecord[],
   ): Promise<BatchCreateMemoriesResult> {
-    if (records.length === 0) {
-      return { imported: 0, skipped: 0 };
-    }
     const db = this.requireDb();
-    const stmt = db.prepare(
-      `INSERT OR IGNORE INTO memories (
-        id, content, type, scene, scene_key, priority, device, client,
-        content_normalized, content_hash, superseded_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-
-    let imported = 0;
-    let skipped = 0;
     db.exec("BEGIN IMMEDIATE;");
     try {
+      this.assertNoActiveRestoreInTx(db);
+      if (records.length === 0) {
+        db.exec("COMMIT;");
+        return { imported: 0, skipped: 0 };
+      }
+      const stmt = db.prepare(
+        `INSERT OR IGNORE INTO memories (
+          id, content, type, scene, scene_key, priority, device, client,
+          content_normalized, content_hash, superseded_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+
+      let imported = 0;
+      let skipped = 0;
       for (const record of records) {
         const info = stmt.run(
           record.id,
@@ -299,216 +349,214 @@ export class SQLiteAdapter implements StorageAdapter {
         }
       }
       db.exec("COMMIT;");
+      return { imported, skipped };
     } catch (err) {
-      db.exec("ROLLBACK;");
+      try {
+        db.exec("ROLLBACK;");
+      } catch {
+        // Ignore rollback failure.
+      }
       throw err;
     }
-    return { imported, skipped };
   }
 
   async getMemoryById(id: string): Promise<Memory | null> {
-    const db = this.requireDb();
-    const row = db
-      .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.id = ?`)
-      .get(id) as SqlRow | undefined;
-    return row ? mapMemoryRow(row) : null;
+    return this.runReadWithRestoreGuard((db) => {
+      const row = db
+        .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.id = ?`)
+        .get(id) as SqlRow | undefined;
+      return row ? mapMemoryRow(row) : null;
+    });
   }
 
   async getMemoriesByIds(ids: readonly string[]): Promise<Memory[]> {
-    if (ids.length === 0) {
-      return [];
-    }
-    const db = this.requireDb();
-    const uniqueIds = Array.from(new Set(ids));
-    const CHUNK_SIZE = 500;
-    const out: Memory[] = [];
-    const stmt = db.prepare(
-      `SELECT ${MEMORY_COLUMNS}
-       FROM memories m
-       WHERE m.id IN (SELECT value FROM json_each(?))`,
-    );
-    for (let offset = 0; offset < uniqueIds.length; offset += CHUNK_SIZE) {
-      const chunk = uniqueIds.slice(offset, offset + CHUNK_SIZE);
-      const rows = stmt.all(JSON.stringify(chunk)) as SqlRow[];
-      for (const row of rows) {
-        out.push(mapMemoryRow(row));
+    return this.runReadWithRestoreGuard((db) => {
+      if (ids.length === 0) {
+        return [];
       }
-    }
-    return out;
+      const uniqueIds = Array.from(new Set(ids));
+      const CHUNK_SIZE = 500;
+      const out: Memory[] = [];
+      const stmt = db.prepare(
+        `SELECT ${MEMORY_COLUMNS}
+         FROM memories m
+         WHERE m.id IN (SELECT value FROM json_each(?))`,
+      );
+      for (let offset = 0; offset < uniqueIds.length; offset += CHUNK_SIZE) {
+        const chunk = uniqueIds.slice(offset, offset + CHUNK_SIZE);
+        const rows = stmt.all(JSON.stringify(chunk)) as SqlRow[];
+        for (const row of rows) {
+          out.push(mapMemoryRow(row));
+        }
+      }
+      return out;
+    });
   }
 
   async findMemoryByHash(
     scene: string,
     contentHash: string,
   ): Promise<Memory | null> {
-    const db = this.requireDb();
-    const row = db
-      .prepare(
-        `SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.scene_key = ? AND m.content_hash = ? ORDER BY m.row_id ASC LIMIT 1`,
-      )
-      .get(canonicalizeScene(scene), contentHash) as SqlRow | undefined;
-    return row ? mapMemoryRow(row) : null;
+    return this.runReadWithRestoreGuard((db) => {
+      const row = db
+        .prepare(
+          `SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.scene_key = ? AND m.content_hash = ? ORDER BY m.row_id ASC LIMIT 1`,
+        )
+        .get(canonicalizeScene(scene), contentHash) as SqlRow | undefined;
+      return row ? mapMemoryRow(row) : null;
+    });
   }
 
   async findMemoriesByHashes(
     pairs: readonly { scene: string; contentHash: string }[],
   ): Promise<Memory[]> {
-    if (pairs.length === 0) {
-      return [];
-    }
-    const db = this.requireDb();
-    const wantedKeys = new Set<string>();
-    const uniqueHashes = new Set<string>();
-    for (const pair of pairs) {
-      wantedKeys.add(`${canonicalizeScene(pair.scene)}\u0000${pair.contentHash}`);
-      uniqueHashes.add(pair.contentHash);
-    }
+    return this.runReadWithRestoreGuard((db) => {
+      if (pairs.length === 0) {
+        return [];
+      }
+      const wantedKeys = new Set<string>();
+      const uniqueHashes = new Set<string>();
+      for (const pair of pairs) {
+        wantedKeys.add(`${canonicalizeScene(pair.scene)}\u0000${pair.contentHash}`);
+        uniqueHashes.add(pair.contentHash);
+      }
 
-    const hashList = Array.from(uniqueHashes);
-    const CHUNK_SIZE = 500;
-    const out: Memory[] = [];
-    const stmt = db.prepare(
-      `SELECT ${MEMORY_COLUMNS}
-       FROM memories m
-       WHERE m.content_hash IN (SELECT value FROM json_each(?))`,
-    );
-    for (let offset = 0; offset < hashList.length; offset += CHUNK_SIZE) {
-      const chunk = hashList.slice(offset, offset + CHUNK_SIZE);
-      const rows = stmt.all(JSON.stringify(chunk)) as SqlRow[];
-      for (const row of rows) {
-        const mem = mapMemoryRow(row);
-        if (wantedKeys.has(`${canonicalizeScene(mem.scene)}\u0000${mem.content_hash}`)) {
-          out.push(mem);
+      const hashList = Array.from(uniqueHashes);
+      const CHUNK_SIZE = 500;
+      const out: Memory[] = [];
+      const stmt = db.prepare(
+        `SELECT ${MEMORY_COLUMNS}
+         FROM memories m
+         WHERE m.content_hash IN (SELECT value FROM json_each(?))`,
+      );
+      for (let offset = 0; offset < hashList.length; offset += CHUNK_SIZE) {
+        const chunk = hashList.slice(offset, offset + CHUNK_SIZE);
+        const rows = stmt.all(JSON.stringify(chunk)) as SqlRow[];
+        for (const row of rows) {
+          const mem = mapMemoryRow(row);
+          if (wantedKeys.has(`${canonicalizeScene(mem.scene)}\u0000${mem.content_hash}`)) {
+            out.push(mem);
+          }
         }
       }
-    }
-    return out;
+      return out;
+    });
   }
 
   async listDistinctScenes(): Promise<string[]> {
-    const db = this.requireDb();
-    const rows = db
-      .prepare(
-        "SELECT scene FROM memories GROUP BY scene ORDER BY MIN(row_id) ASC",
-      )
-      .all() as SqlRow[];
-    return rows.map((row) => String(row.scene));
+    return this.runReadWithRestoreGuard((db) => {
+      const rows = db
+        .prepare(
+          "SELECT scene FROM memories GROUP BY scene ORDER BY MIN(row_id) ASC",
+        )
+        .all() as SqlRow[];
+      return rows.map((row) => String(row.scene));
+    });
   }
 
   async resolveCanonicalScene(scene: string): Promise<string | null> {
-    const db = this.requireDb();
-    const row = db
-      .prepare(
-        "SELECT scene FROM memories WHERE scene_key = ? ORDER BY row_id ASC LIMIT 1",
-      )
-      .get(canonicalizeScene(scene)) as SqlRow | undefined;
-    return row ? String(row.scene) : null;
+    return this.runReadWithRestoreGuard((db) => {
+      const row = db
+        .prepare(
+          "SELECT scene FROM memories WHERE scene_key = ? ORDER BY row_id ASC LIMIT 1",
+        )
+        .get(canonicalizeScene(scene)) as SqlRow | undefined;
+      return row ? String(row.scene) : null;
+    });
   }
 
   async searchMemories(
     query: SearchMemoriesQuery,
   ): Promise<MemorySearchResult[]> {
-    const db = this.requireDb();
-    const trimmedQuery = query.query.trim();
-    if (trimmedQuery.length === 0 || query.limit <= 0) {
-      return [];
-    }
+    return this.runReadWithRestoreGuard((db) => {
+      const trimmedQuery = query.query.trim();
+      if (trimmedQuery.length === 0 || query.limit <= 0) {
+        return [];
+      }
 
-    const filter = buildMemoryFilterClause({
-      allowedScenes: query.allowedScenes,
-      scene: query.scene,
-      type: query.type,
-      device: query.device,
-      includeSuperseded: query.includeSuperseded,
-    });
-    if (filter.impossible) {
-      return [];
-    }
+      const filter = buildMemoryFilterClause({
+        allowedScenes: query.allowedScenes,
+        scene: query.scene,
+        type: query.type,
+        device: query.device,
+        includeSuperseded: query.includeSuperseded,
+      });
+      if (filter.impossible) {
+        return [];
+      }
 
-    const tier = buildSceneTierExpression(query.currentScene, "m");
-    const queryTokens = extractSearchTokens(trimmedQuery);
-    const ftsQuery = buildFtsMatchQuery(trimmedQuery);
+      const tier = buildSceneTierExpression(query.currentScene, "m");
+      const queryTokens = extractSearchTokens(trimmedQuery);
+      const ftsQuery = buildFtsMatchQuery(trimmedQuery);
 
-    if (ftsQuery !== null) {
-      if (queryTokens.length > MAX_SQL_TOKEN_BRANCHES) {
-        const { metaQuery, chunkQueries } = buildChunkedMultiTokenFtsQueries({
-          memoryColumns: MEMORY_COLUMNS,
-          ftsQuery,
-          queryTokens,
-          tier,
-          filter,
-        });
-        let metaRows: SqlRow[] = [];
-        let chunkRowLists: SqlRow[][] = [];
-        db.exec("BEGIN DEFERRED");
-        try {
-          metaRows = db.prepare(metaQuery.sql).all(...metaQuery.params) as SqlRow[];
-          if (metaRows.length > 0) {
-            chunkRowLists = chunkQueries.map(
-              (q) => db.prepare(q.sql).all(...q.params) as SqlRow[],
-            );
-          }
-          db.exec("COMMIT");
-        } catch (err) {
-          try {
-            db.exec("ROLLBACK");
-          } catch {
-            // Ignore rollback failure.
-          }
-          throw err;
-        }
-        if (metaRows.length > 0) {
-          return rankChunkedSearchRows(metaRows, chunkRowLists, query.limit);
-        }
-      } else {
-        let rows: SqlRow[];
-        if (queryTokens.length >= 2) {
-          const built = buildMultiTokenFtsSearchQuery({
+      if (ftsQuery !== null) {
+        if (queryTokens.length > MAX_SQL_TOKEN_BRANCHES) {
+          const { metaQuery, chunkQueries } = buildChunkedMultiTokenFtsQueries({
             memoryColumns: MEMORY_COLUMNS,
             ftsQuery,
             queryTokens,
             tier,
             filter,
-            limit: query.limit,
           });
-          rows = db.prepare(built.sql).all(...built.params) as SqlRow[];
+          const metaRows = db
+            .prepare(metaQuery.sql)
+            .all(...metaQuery.params) as SqlRow[];
+          if (metaRows.length > 0) {
+            const chunkRowLists = chunkQueries.map(
+              (q) => db.prepare(q.sql).all(...q.params) as SqlRow[],
+            );
+            return rankChunkedSearchRows(metaRows, chunkRowLists, query.limit);
+          }
         } else {
-          const whereClause = filter.sql
-            ? `memories_fts MATCH ? AND ${filter.sql}`
-            : "memories_fts MATCH ?";
-          const sql = `
-            SELECT
-              ${MEMORY_COLUMNS},
-              (${tier.sql}) AS scene_tier,
-              (MAX(0.0, -bm25(memories_fts)) + (m.priority / 100.0)) AS score
-            FROM memories_fts
-            JOIN memories m ON m.row_id = memories_fts.rowid
-            WHERE ${whereClause}
-            ORDER BY scene_tier ASC, score DESC, m.created_at DESC, m.id ASC
-            LIMIT ?
-          `;
-          const params: SqlParam[] = [
-            ...tier.params,
-            ftsQuery,
-            ...filter.params,
-            query.limit,
-          ];
-          rows = db.prepare(sql).all(...params) as SqlRow[];
-        }
+          let rows: SqlRow[];
+          if (queryTokens.length >= 2) {
+            const built = buildMultiTokenFtsSearchQuery({
+              memoryColumns: MEMORY_COLUMNS,
+              ftsQuery,
+              queryTokens,
+              tier,
+              filter,
+              limit: query.limit,
+            });
+            rows = db.prepare(built.sql).all(...built.params) as SqlRow[];
+          } else {
+            const whereClause = filter.sql
+              ? `memories_fts MATCH ? AND ${filter.sql}`
+              : "memories_fts MATCH ?";
+            const sql = `
+              SELECT
+                ${MEMORY_COLUMNS},
+                (${tier.sql}) AS scene_tier,
+                (MAX(0.0, -bm25(memories_fts)) + (m.priority / 100.0)) AS score
+              FROM memories_fts
+              JOIN memories m ON m.row_id = memories_fts.rowid
+              WHERE ${whereClause}
+              ORDER BY scene_tier ASC, score DESC, m.created_at DESC, m.id ASC
+              LIMIT ?
+            `;
+            const params: SqlParam[] = [
+              ...tier.params,
+              ftsQuery,
+              ...filter.params,
+              query.limit,
+            ];
+            rows = db.prepare(sql).all(...params) as SqlRow[];
+          }
 
-        if (rows.length > 0) {
-          return rankSearchRows(rows, queryTokens, query.limit);
+          if (rows.length > 0) {
+            return rankSearchRows(rows, queryTokens, query.limit);
+          }
         }
       }
-    }
 
-    return this.searchMemoriesFallback(
-      db,
-      trimmedQuery,
-      filter,
-      tier,
-      query.limit,
-    );
+      return this.searchMemoriesFallback(
+        db,
+        trimmedQuery,
+        filter,
+        tier,
+        query.limit,
+      );
+    });
   }
 
   private searchMemoriesFallback(
@@ -549,24 +597,20 @@ export class SQLiteAdapter implements StorageAdapter {
   }
 
   async listMemories(query: ListMemoriesQuery): Promise<ListMemoriesResult> {
-    const db = this.requireDb();
-    const filter = buildMemoryFilterClause({
-      allowedScenes: query.allowedScenes,
-      scene: query.scene,
-      type: query.type,
-      device: query.device,
-      normalizedContains: query.normalizedContains,
-      includeSuperseded: query.includeSuperseded,
-    });
-    if (filter.impossible) {
-      return { items: [], total: 0 };
-    }
+    return this.runReadWithRestoreGuard((db) => {
+      const filter = buildMemoryFilterClause({
+        allowedScenes: query.allowedScenes,
+        scene: query.scene,
+        type: query.type,
+        device: query.device,
+        normalizedContains: query.normalizedContains,
+        includeSuperseded: query.includeSuperseded,
+      });
+      if (filter.impossible) {
+        return { items: [], total: 0 };
+      }
 
-    const whereSql = filter.sql ? `WHERE ${filter.sql}` : "";
-    // Read COUNT and page rows inside a single SQLite read snapshot transaction so
-    // external WAL writers cannot interleave between total count and row selection.
-    db.exec("BEGIN DEFERRED");
-    try {
+      const whereSql = filter.sql ? `WHERE ${filter.sql}` : "";
       const countRow = db
         .prepare(`SELECT COUNT(*) AS total FROM memories m ${whereSql}`)
         .get(...filter.params) as SqlRow;
@@ -580,20 +624,12 @@ export class SQLiteAdapter implements StorageAdapter {
            LIMIT ? OFFSET ?`,
         )
         .all(...filter.params, query.limit, query.offset) as SqlRow[];
-      db.exec("COMMIT");
 
       return {
         items: rows.map(mapMemoryRow),
         total: Number(countRow.total),
       };
-    } catch (err) {
-      try {
-        db.exec("ROLLBACK");
-      } catch {
-        // Ignore rollback failure when transaction is already closed.
-      }
-      throw err;
-    }
+    });
   }
 
   async updateMemory(
@@ -608,6 +644,7 @@ export class SQLiteAdapter implements StorageAdapter {
     let existing: Memory | null = null;
     db.exec("BEGIN IMMEDIATE");
     try {
+      this.assertNoActiveRestoreInTx(db);
       const existingRow = db
         .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.id = ?`)
         .get(id) as SqlRow | undefined;
@@ -712,6 +749,7 @@ export class SQLiteAdapter implements StorageAdapter {
     const db = this.requireDb();
     db.exec("BEGIN IMMEDIATE");
     try {
+      this.assertNoActiveRestoreInTx(db);
       // Relink any memories that pointed to the deleted record onto its own replacement
       // (so deleting B in A -> B -> C relinks A -> C; deleting head C restores A/B to NULL).
       db.prepare(
@@ -737,13 +775,15 @@ export class SQLiteAdapter implements StorageAdapter {
 
   async clearMemories(scene?: string): Promise<number> {
     const db = this.requireDb();
-    if (scene === undefined) {
-      const info = db.prepare("DELETE FROM memories").run();
-      return Number(info.changes);
-    }
-    const targetKey = canonicalizeScene(scene);
     db.exec("BEGIN IMMEDIATE");
     try {
+      this.assertNoActiveRestoreInTx(db);
+      if (scene === undefined) {
+        const info = db.prepare("DELETE FROM memories").run();
+        db.exec("COMMIT");
+        return Number(info.changes);
+      }
+      const targetKey = canonicalizeScene(scene);
       db.prepare(RELINK_SUPERSEDED_BEFORE_SCENE_CLEAR_SQL).run(
         targetKey,
         targetKey,
@@ -767,58 +807,59 @@ export class SQLiteAdapter implements StorageAdapter {
   }
 
   async getMemoryStats(allowedScenes: readonly string[]): Promise<MemoryStats> {
-    const db = this.requireDb();
-    const filter = buildMemoryFilterClause({ allowedScenes });
-    if (filter.impossible) {
-      return { total: 0, byScene: {}, byDevice: {} };
-    }
+    return this.runReadWithRestoreGuard((db) => {
+      const filter = buildMemoryFilterClause({ allowedScenes });
+      if (filter.impossible) {
+        return { total: 0, byScene: {}, byDevice: {} };
+      }
 
-    const whereSql = filter.sql ? `WHERE ${filter.sql}` : "";
-    const sceneRows = db
-      .prepare(
-        `SELECT m.scene AS scene, COUNT(*) AS count
-         FROM memories m
-         ${whereSql}
-         GROUP BY m.scene`,
-      )
-      .all(...filter.params) as SqlRow[];
+      const whereSql = filter.sql ? `WHERE ${filter.sql}` : "";
+      const sceneRows = db
+        .prepare(
+          `SELECT m.scene AS scene, COUNT(*) AS count
+           FROM memories m
+           ${whereSql}
+           GROUP BY m.scene`,
+        )
+        .all(...filter.params) as SqlRow[];
 
-    const byScene: Record<string, number> = {};
-    let total = 0;
-    for (const row of sceneRows) {
-      const count = Number(row.count);
-      Object.defineProperty(byScene, String(row.scene), {
-        value: count,
-        enumerable: true,
-        configurable: true,
-        writable: true,
-      });
-      total += count;
-    }
+      const byScene: Record<string, number> = {};
+      let total = 0;
+      for (const row of sceneRows) {
+        const count = Number(row.count);
+        Object.defineProperty(byScene, String(row.scene), {
+          value: count,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+        total += count;
+      }
 
-    const deviceWhereSql = filter.sql
-      ? `WHERE ${filter.sql} AND m.device IS NOT NULL`
-      : "WHERE m.device IS NOT NULL";
-    const deviceRows = db
-      .prepare(
-        `SELECT m.device AS device, COUNT(*) AS count
-         FROM memories m
-         ${deviceWhereSql}
-         GROUP BY m.device`,
-      )
-      .all(...filter.params) as SqlRow[];
+      const deviceWhereSql = filter.sql
+        ? `WHERE ${filter.sql} AND m.device IS NOT NULL`
+        : "WHERE m.device IS NOT NULL";
+      const deviceRows = db
+        .prepare(
+          `SELECT m.device AS device, COUNT(*) AS count
+           FROM memories m
+           ${deviceWhereSql}
+           GROUP BY m.device`,
+        )
+        .all(...filter.params) as SqlRow[];
 
-    const byDevice: Record<string, number> = {};
-    for (const row of deviceRows) {
-      Object.defineProperty(byDevice, String(row.device), {
-        value: Number(row.count),
-        enumerable: true,
-        configurable: true,
-        writable: true,
-      });
-    }
+      const byDevice: Record<string, number> = {};
+      for (const row of deviceRows) {
+        Object.defineProperty(byDevice, String(row.device), {
+          value: Number(row.count),
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
 
-    return { total, byScene, byDevice };
+      return { total, byScene, byDevice };
+    });
   }
 
   async createToken(record: CreateDeviceTokenRecord): Promise<DeviceToken> {
@@ -942,5 +983,382 @@ export class SQLiteAdapter implements StorageAdapter {
       .prepare("DELETE FROM web_sessions WHERE expires_at <= ?")
       .run(nowIso);
     return Number(info.changes);
+  }
+
+  async getActiveRestoreSession(): Promise<ActiveRestoreSessionInfo | null> {
+    const db = this.requireDb();
+    db.exec("BEGIN DEFERRED");
+    try {
+      const row = db
+        .prepare(
+          `SELECT ${RESTORE_SESSION_COLUMNS}
+           FROM restore_sessions
+           WHERE status = 'in_progress'
+           LIMIT 1`,
+        )
+        .get() as SqlRow | undefined;
+      if (!row) {
+        db.exec("COMMIT");
+        return null;
+      }
+      const countRow = db
+        .prepare("SELECT COUNT(*) AS total FROM memories")
+        .get() as SqlRow;
+      db.exec("COMMIT");
+      return {
+        session: mapRestoreSessionRow(row),
+        currentMemoryCount: Number(countRow.total ?? 0),
+      };
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure.
+      }
+      throw err;
+    }
+  }
+
+  async startOrResumeRestoreSession(
+    input: StartOrResumeRestoreInput,
+  ): Promise<StartOrResumeRestoreResult> {
+    const db = this.requireDb();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const activeRow = db
+        .prepare(
+          `SELECT ${RESTORE_SESSION_COLUMNS}
+           FROM restore_sessions
+           WHERE status = 'in_progress'
+           LIMIT 1`,
+        )
+        .get() as SqlRow | undefined;
+      const countRow = db
+        .prepare("SELECT COUNT(*) AS total FROM memories")
+        .get() as SqlRow;
+      const currentMemoryCount = Number(countRow.total ?? 0);
+
+      if (activeRow) {
+        const existing = mapRestoreSessionRow(activeRow);
+        db.exec("COMMIT");
+        if (existing.file_fingerprint !== input.file_fingerprint) {
+          throw new RestoreConflictError(
+            "RESTORE_IN_PROGRESS_DIFFERENT_FILE",
+            `Another restore session (${existing.id}) is already in progress for a different file. Resume with the same file or abort that session first.`,
+          );
+        }
+        return {
+          session: existing,
+          resumed: true,
+          currentMemoryCount,
+        };
+      }
+
+      if (currentMemoryCount > 0) {
+        db.exec("COMMIT");
+        throw new RestoreTargetNotEmptyError();
+      }
+
+      db.prepare(
+        `INSERT INTO restore_sessions (
+          id, file_fingerprint, status, batch_size, max_batch_bytes,
+          total_items, total_batches, next_batch_index,
+          expected_active_count, expected_links_count, expected_manifest_hash,
+          require_source_check, source_scope_scene,
+          started_at, updated_at, finished_at
+        ) VALUES (?, ?, 'in_progress', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      ).run(
+        input.id,
+        input.file_fingerprint,
+        input.batch_size,
+        input.max_batch_bytes,
+        input.total_items,
+        input.total_batches,
+        input.expected_active_count,
+        input.expected_links_count,
+        input.expected_manifest_hash,
+        input.require_source_check ? 1 : 0,
+        input.source_scope_scene,
+        input.now_iso,
+        input.now_iso,
+      );
+
+      const createdRow = db
+        .prepare(
+          `SELECT ${RESTORE_SESSION_COLUMNS} FROM restore_sessions WHERE id = ?`,
+        )
+        .get(input.id) as SqlRow;
+      db.exec("COMMIT");
+
+      return {
+        session: mapRestoreSessionRow(createdRow),
+        resumed: false,
+        currentMemoryCount: 0,
+      };
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure.
+      }
+      throw err;
+    }
+  }
+
+  async applyRestoreChunk(
+    input: ApplyRestoreChunkInput,
+  ): Promise<ApplyRestoreChunkResult> {
+    const db = this.requireDb();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const sessionRow = db
+        .prepare(
+          `SELECT ${RESTORE_SESSION_COLUMNS}
+           FROM restore_sessions
+           WHERE id = ? AND file_fingerprint = ? AND status = 'in_progress'
+           LIMIT 1`,
+        )
+        .get(input.session_id, input.file_fingerprint) as SqlRow | undefined;
+      if (!sessionRow) {
+        db.exec("COMMIT");
+        throw new RestoreConflictError(
+          "RESTORE_SESSION_NOT_ACTIVE",
+          "Restore session is not active or does not match the provided file_fingerprint",
+        );
+      }
+
+      const session = mapRestoreSessionRow(sessionRow);
+      if (
+        input.batch_index < 0 ||
+        input.batch_index >= session.total_batches
+      ) {
+        db.exec("COMMIT");
+        throw new RestoreConflictError(
+          "RESTORE_BATCH_OUT_OF_ORDER",
+          `Restore batch_index ${input.batch_index} is out of valid range 0..${session.total_batches - 1}`,
+        );
+      }
+
+      if (input.batch_index < session.next_batch_index) {
+        db.exec("COMMIT");
+        return {
+          status: "already_applied",
+          imported: 0,
+          skipped: input.records.length,
+          next_batch_index: session.next_batch_index,
+          total_batches: session.total_batches,
+        };
+      }
+
+      if (input.batch_index > session.next_batch_index) {
+        db.exec("COMMIT");
+        throw new RestoreConflictError(
+          "RESTORE_BATCH_OUT_OF_ORDER",
+          `Expected restore batch_index ${session.next_batch_index}, received ${input.batch_index}`,
+        );
+      }
+
+      // Look up any superseded_target hashes from prior committed chunks inside the same write tx.
+      const externalHashes = new Set<string>();
+      for (const r of input.records) {
+        if (r.superseded_target !== null) {
+          externalHashes.add(r.superseded_target.content_hash);
+        }
+      }
+      const priorDbTargets: Memory[] = [];
+      if (externalHashes.size > 0) {
+        const hashList = Array.from(externalHashes);
+        const stmt = db.prepare(
+          `SELECT ${MEMORY_COLUMNS}
+           FROM memories m
+           WHERE m.content_hash IN (SELECT value FROM json_each(?))`,
+        );
+        for (let offset = 0; offset < hashList.length; offset += 500) {
+          const rows = stmt.all(
+            JSON.stringify(hashList.slice(offset, offset + 500)),
+          ) as SqlRow[];
+          for (const row of rows) {
+            priorDbTargets.push(mapMemoryRow(row));
+          }
+        }
+      }
+
+      const resolvedRecords = resolveChunkSupersededTargets(
+        input.records,
+        priorDbTargets,
+      );
+
+      const insertStmt = db.prepare(
+        `INSERT OR IGNORE INTO memories (
+          id, content, type, scene, scene_key, priority, device, client,
+          content_normalized, content_hash, superseded_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      let imported = 0;
+      let skipped = 0;
+      for (const record of resolvedRecords) {
+        const info = insertStmt.run(
+          record.id,
+          record.content,
+          record.type,
+          record.scene,
+          canonicalizeScene(record.scene),
+          record.priority,
+          record.device,
+          record.client,
+          record.content_normalized,
+          record.content_hash,
+          record.superseded_by ?? null,
+          record.created_at,
+          record.updated_at,
+        );
+        if (Number(info.changes) > 0) {
+          imported++;
+        } else {
+          skipped++;
+        }
+      }
+
+      const updateInfo = db
+        .prepare(
+          `UPDATE restore_sessions
+           SET next_batch_index = next_batch_index + 1, updated_at = ?
+           WHERE id = ?
+             AND file_fingerprint = ?
+             AND status = 'in_progress'
+             AND next_batch_index = ?
+             AND next_batch_index < total_batches`,
+        )
+        .run(
+          input.now_iso,
+          input.session_id,
+          input.file_fingerprint,
+          input.batch_index,
+        );
+      if (Number(updateInfo.changes) === 0) {
+        throw new RestoreConflictError(
+          "RESTORE_SESSION_NOT_ACTIVE",
+          "Restore session state changed concurrently while applying chunk",
+        );
+      }
+
+      db.exec("COMMIT");
+      return {
+        status: "applied",
+        imported,
+        skipped,
+        next_batch_index: input.batch_index + 1,
+        total_batches: session.total_batches,
+      };
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure.
+      }
+      throw err;
+    }
+  }
+
+  async readRestoreSnapshot(
+    sessionId: string,
+  ): Promise<RestoreSnapshotResult | null> {
+    const db = this.requireDb();
+    db.exec("BEGIN DEFERRED");
+    try {
+      const sessionRow = db
+        .prepare(
+          `SELECT ${RESTORE_SESSION_COLUMNS}
+           FROM restore_sessions
+           WHERE id = ? AND status = 'in_progress'
+           LIMIT 1`,
+        )
+        .get(sessionId) as SqlRow | undefined;
+      if (!sessionRow) {
+        db.exec("COMMIT");
+        return null;
+      }
+      const rows = db
+        .prepare(
+          `SELECT ${MEMORY_COLUMNS}
+           FROM memories m
+           ORDER BY m.created_at DESC, m.id ASC`,
+        )
+        .all() as SqlRow[];
+      db.exec("COMMIT");
+      return {
+        session: mapRestoreSessionRow(sessionRow),
+        memories: rows.map(mapMemoryRow),
+      };
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure.
+      }
+      throw err;
+    }
+  }
+
+  async completeRestoreSession(
+    sessionId: string,
+    finishedAt: string,
+  ): Promise<boolean> {
+    const db = this.requireDb();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const info = db
+        .prepare(
+          `UPDATE restore_sessions
+           SET status = 'completed', finished_at = ?, updated_at = ?
+           WHERE id = ?
+             AND status = 'in_progress'
+             AND next_batch_index = total_batches
+             AND (SELECT COUNT(*) FROM memories) = total_items`,
+        )
+        .run(finishedAt, finishedAt, sessionId);
+      db.exec("COMMIT");
+      return Number(info.changes) > 0;
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure.
+      }
+      throw err;
+    }
+  }
+
+  async abortRestoreSession(
+    sessionId: string,
+    finishedAt: string,
+  ): Promise<boolean> {
+    const db = this.requireDb();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare(
+        `DELETE FROM memories
+         WHERE EXISTS (
+           SELECT 1 FROM restore_sessions
+           WHERE id = ? AND status = 'in_progress'
+         )`,
+      ).run(sessionId);
+      const info = db
+        .prepare(
+          `UPDATE restore_sessions
+           SET status = 'aborted', finished_at = ?, updated_at = ?
+           WHERE id = ? AND status = 'in_progress'`,
+        )
+        .run(finishedAt, finishedAt, sessionId);
+      db.exec("COMMIT");
+      return Number(info.changes) > 0;
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure.
+      }
+      throw err;
+    }
   }
 }

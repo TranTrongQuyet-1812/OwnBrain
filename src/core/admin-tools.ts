@@ -20,32 +20,22 @@ import {
   memoryStatusInputSchema,
 } from "./schemas.js";
 import { assertNoSecret, checkSecret } from "./secret-guard.js";
-import type { CreateMemoryRecord } from "./storage.js";
+import {
+  ExportConflictError,
+  RestoreInProgressError,
+  type CreateMemoryRecord,
+} from "./storage.js";
 import {
   DEFAULT_SCENE,
   type ExportFormat,
   type Memory,
+  type RestoreSession,
   type StorageDriver,
 } from "./types.js";
 
 export const EXPORT_FORMAT_VERSION = 1 as const;
 const EXPORT_PAGE_SIZE = 1_000;
 const MAX_CONSISTENT_EXPORT_ATTEMPTS = 4;
-
-/**
- * Thrown when multi-page scoped export detects concurrent insertions, deletions,
- * or ordering shifts across pages and cannot obtain a consistent snapshot after retries.
- */
-export class ExportConflictError extends Error {
-  readonly code = "EXPORT_CONFLICT";
-
-  constructor(
-    message = "Memories changed during multi-page export; please retry to obtain a consistent snapshot",
-  ) {
-    super(message);
-    this.name = "ExportConflictError";
-  }
-}
 
 export interface GetPersonaResult {
   items: MemoryView[];
@@ -58,6 +48,8 @@ export interface MemoryStatusResult {
   total: number;
   by_scene: Record<string, number>;
   by_device: Record<string, number>;
+  restore_in_progress?: boolean;
+  restore_session?: RestoreSession;
 }
 
 export interface ExportMemoryResult {
@@ -262,14 +254,30 @@ export async function memoryStatusTool(
   memoryStatusInputSchema.parse(rawInput);
   const allowedScenes = resolveAllowedScenes(ctx.auth);
 
-  const stats = await ctx.adapter.getMemoryStats(allowedScenes);
-  return {
-    healthy: true,
-    driver: ctx.adapter.driver,
-    total: stats.total,
-    by_scene: stats.byScene,
-    by_device: stats.byDevice,
-  };
+  try {
+    const stats = await ctx.adapter.getMemoryStats(allowedScenes);
+    return {
+      healthy: true,
+      driver: ctx.adapter.driver,
+      total: stats.total,
+      by_scene: stats.byScene,
+      by_device: stats.byDevice,
+    };
+  } catch (err) {
+    if (err instanceof RestoreInProgressError && ctx.auth.permissions === "admin") {
+      const active = await ctx.adapter.getActiveRestoreSession();
+      return {
+        healthy: true,
+        driver: ctx.adapter.driver,
+        total: active?.currentMemoryCount ?? 0,
+        by_scene: {},
+        by_device: {},
+        restore_in_progress: true,
+        restore_session: active?.session,
+      };
+    }
+    throw err;
+  }
 }
 
 export async function exportMemoryTool(

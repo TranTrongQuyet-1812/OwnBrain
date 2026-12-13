@@ -8,6 +8,8 @@ export const vi: Messages = {
     "  start          Chạy MCP Streamable HTTP server (mặc định: 127.0.0.1:3777)",
     "  stdio          Chạy MCP server qua stdio (chế độ admin cục bộ)",
     "  backup         Sao lưu SQLite an toàn khi đang chạy WAL và xoay vòng bản cũ",
+    "  export         Xuất ký ức ra file JSON quyền 0600 có kiểm tra lại (SQLite cục bộ hoặc HTTP/D1)",
+    "  restore        Phục hồi file JSON vào kho đích trống (khóa an toàn, tiếp tục sau gián đoạn, đối chiếu)",
     "  init-client    Sinh cấu hình MCP cho Antigravity, Claude Code hoặc Cursor",
     "  migrate-tencent Chuyển dữ liệu từ Tencent Memory vectors.db sang OwnBrain",
     "  token create   Tạo token thiết bị mới",
@@ -162,4 +164,61 @@ export const vi: Messages = {
     "Danh sách ID bản ghi bị chặn (không nhập; ẩn nội dung để đảm bảo an toàn):",
   migrateTencentSameSourceTarget:
     "Từ chối chuyển dữ liệu: file DB đích ({path}) trùng với chính DB nguồn. Hãy chọn một đường dẫn đích khác bằng --db hoặc OWNBRAIN_DB_PATH.",
+  exportUsage: [
+    "Cách dùng: ownbrain export --out <file.json> [--db <đường dẫn> | --url <url> --token <token>] [--scene <scene>] [--lang <en|vi>]",
+    "",
+    "Xuất ký ức từ SQLite cục bộ hoặc server OwnBrain từ xa (HTTP/Workers D1) ra file JSON quyền 0600 và đọc lại kiểm tra tính hợp lệ.",
+    "Có thể đặt biến môi trường OWNBRAIN_TOKEN thay cho --token.",
+  ].join("\n"),
+  exportMutuallyExclusiveTarget:
+    "Chỉ chọn một trong hai: --db (cục bộ) hoặc --url (từ xa), không dùng đồng thời.",
+  remoteTokenRequired:
+    "Dùng --url yêu cầu token admin qua --token hoặc biến môi trường OWNBRAIN_TOKEN.",
+  exportFailed: "Xuất dữ liệu thất bại: {detail}",
+  exportVerifyFailed:
+    "File vừa xuất không vượt qua bước đọc lại kiểm tra toàn vẹn: {detail}",
+  exportComplete:
+    "Xuất dữ liệu thành công: {path} (tổng: {total}, đang hiệu lực: {active}, đã thay thế: {superseded}, snapshot_hash: {hash}).",
+  exportCrossSceneLinkWarning:
+    "Cảnh báo: có {count} liên kết superseded_by trỏ sang ký ức ngoài phạm vi --scene này; khi phục hồi toàn phần cần có đủ bản ghi đích trong file.",
+  exportPlaintextWarning:
+    "LƯU Ý BẢO MẬT: File xuất chứa ký ức dạng thô (chưa mã hóa). Giữ quyền 0600, mã hóa khi lưu ngoài máy và không commit lên git.",
+  restoreUsage: [
+    "Cách dùng:",
+    "  ownbrain restore <file.json> [--db <đường dẫn> | --url <url> --token <token>] [--source-db <đường dẫn> | --source-url <url> --source-token <token>] [--source-scene <scene>] [--batch-size <N>] [--max-batch-bytes <N>] [--standalone]",
+    "  ownbrain restore status [--db <đường dẫn> | --url <url> --token <token>]",
+    "  ownbrain restore finalize [--standalone | --source-db <đường dẫn> | --source-url <url> --source-token <token>] [--db <đường dẫn> | --url <url> --token <token>]",
+    "  ownbrain restore abort --confirm [--db <đường dẫn> | --url <url> --token <token>]",
+    "",
+    "Phục hồi file JSON OwnBrain vào kho đích trống theo lô: kiểm tra file trước khi khóa, tiếp tục sau gián đoạn, đối chiếu toàn vẹn và kiểm tra nguồn A.",
+    "Có thể truyền token qua OWNBRAIN_TOKEN (đích B) và OWNBRAIN_SOURCE_TOKEN (nguồn A). Nguồn A không bao giờ bị sửa hay tắt.",
+  ].join("\n"),
+  restoreMutuallyExclusiveSource:
+    "Chỉ chọn một trong hai: --source-db hoặc --source-url, không dùng đồng thời.",
+  restoreSourceTokenRequired:
+    "Dùng --source-url yêu cầu token admin của nguồn qua --source-token hoặc biến môi trường OWNBRAIN_SOURCE_TOKEN.",
+  restoreFileNotFound: "Không tìm thấy file phục hồi: {path}",
+  restoreInvalidJson: "File phục hồi không phải JSON hợp lệ: {detail}",
+  restorePrecheckFailedHeader:
+    "Đã dừng TRƯỚC KHI khóa kho đích — file xuất không đạt kiểm tra trước:",
+  restoreStatusNone: "Hiện không có phiên phục hồi nào đang hoạt động trên kho đích.",
+  restoreStatusActive:
+    "Phiên phục hồi đang chạy {id}: lô {next}/{totalBatches} (tổng mục: {totalItems}, batch_size: {batchSize}, max_batch_bytes: {maxBatchBytes}, require_source_check: {requireSourceCheck}, updated_at: {updatedAt}). Kho đích đang KHÓA truy cập bình thường.",
+  restoreAbortNeedsConfirm:
+    "Từ chối: cần truyền --confirm để hủy phiên phục hồi đang chạy và xóa các ký ức dở dang (token thiết bị vẫn giữ nguyên).",
+  restoreAborted:
+    "Đã hủy phiên phục hồi {id}. Đã dọn ký ức phục hồi dở dang, giữ nguyên token thiết bị và mở khóa kho đích.",
+  restoreVerifyMismatch:
+    "Đối chiếu kho đích thất bại khi đang khóa: {reasons}. Hãy chạy tiếp `ownbrain restore <file.json>` hoặc hủy bằng `ownbrain restore abort --confirm`.",
+  restoreCompleteSourceVerified:
+    "Phục hồi hoàn tất và đã mở khóa kho đích ({total} ký ức, snapshot_hash: {hash}). Kho đích khớp file xuất và nguồn A được xác nhận không đổi lúc {checkedAt} (không tác động nguồn A).",
+  restoreCompleteStandalone:
+    "Phục hồi hoàn tất và đã mở khóa kho đích ({total} ký ức, snapshot_hash: {hash}). Kho đích khớp file xuất (phục hồi độc lập từ file, không đối chiếu nguồn A trực tiếp).",
+  restoreLockedSourceChanged:
+    "Kho đích khớp file xuất nhưng VẪN ĐANG KHÓA vì nguồn A đã thay đổi sau thời điểm export (kỳ vọng: {expected}, thực tế nguồn A: {actual}). Hãy chọn: chạy `ownbrain restore abort --confirm` rồi export lại từ A, HOẶC chạy `ownbrain restore finalize --standalone` để chủ động chốt theo bản file.",
+  restoreLockedSourceUnreachable:
+    "Kho đích khớp file xuất nhưng VẪN ĐANG KHÓA vì không liên hệ được nguồn A ({detail}). Hãy thử lại `ownbrain restore finalize --source-...` khi A truy cập được, chạy `ownbrain restore finalize --standalone`, hoặc hủy bằng `ownbrain restore abort --confirm`.",
+  restoreLockedSourceRequired:
+    "Kho đích khớp file xuất nhưng VẪN ĐANG KHÓA vì phiên này yêu cầu đối chiếu nguồn A. Hãy truyền `--source-db`/`--source-url` cùng `ownbrain restore finalize`, truyền `--standalone` để chủ động mở khóa theo bản file, hoặc hủy bằng `ownbrain restore abort --confirm`.",
+  restoreFailed: "Phục hồi thất bại: {detail}",
 };

@@ -1,12 +1,15 @@
 import type { Context, Hono } from "hono";
 import { ZodError } from "zod";
 import {
+  abortRestoreTool,
+  applyRestoreChunkTool,
   assertTokenManagementPermission,
   assertToolPermission,
   authenticateToken,
   AuthError,
   AuthorizationError,
   clearMemoryTool,
+  completeRestoreTool,
   createDeviceToken,
   createTokenInputSchema,
   DuplicateMemoryError,
@@ -14,6 +17,7 @@ import {
   exportMemoryTool,
   forgetMemoryTool,
   getPersonaTool,
+  getRestoreStatusTool,
   importMemoryTool,
   InvalidSupersedeError,
   listMemoriesTool,
@@ -21,9 +25,16 @@ import {
   memoryStatusTool,
   recallTool,
   rememberTool,
+  RestoreConflictError,
+  RestoreFileInvalidError,
+  RestoreInProgressError,
+  RestoreTargetNotEmptyError,
   sanitizeTokenForDisplay,
   SecretDetectedError,
+  snapshotFingerprintTool,
+  startRestoreTool,
   updateMemoryTool,
+  verifyRestoreTool,
   type AuthContext,
   type StorageAdapter,
 } from "../core/index.js";
@@ -47,6 +58,7 @@ export interface RestApiDeps {
   publicOrigin: string | null;
   maxBodyBytes: number;
   importMaxBodyBytes?: number;
+  restoreChunkMaxBodyBytes?: number;
   rateLimiter: AuthRateLimiter;
   getClientKey: (c: Context) => string;
   onUnexpectedError?: UnexpectedErrorSink;
@@ -103,6 +115,18 @@ function mapCoreErrorToResponse(
   }
   if (err instanceof ExportConflictError) {
     return jsonResponse(409, { error: err.message, code: err.code });
+  }
+  if (err instanceof RestoreInProgressError) {
+    return jsonResponse(503, { error: err.message, code: err.code });
+  }
+  if (err instanceof RestoreTargetNotEmptyError) {
+    return jsonResponse(409, { error: err.message, code: err.code });
+  }
+  if (err instanceof RestoreConflictError) {
+    return jsonResponse(409, { error: err.message, code: err.code });
+  }
+  if (err instanceof RestoreFileInvalidError) {
+    return jsonResponse(400, { error: err.message, code: err.code });
   }
   if (err instanceof MemoryNotFoundError) {
     return jsonResponse(404, { error: err.message, code: err.code });
@@ -790,6 +814,121 @@ export function registerRestApiRoutes(app: Hono, deps: RestApiDeps): void {
         return bodyCheck.response;
       }
       const res = await importMemoryTool(
+        { adapter: deps.adapter, auth: principal.auth, now: deps.now },
+        bodyCheck.data,
+      );
+      return jsonResponse(200, res);
+    }),
+  );
+
+  // GET /api/snapshot-fingerprint — admin-only canonical snapshot hash for source-change verification (Q11.8)
+  app.get(
+    "/api/snapshot-fingerprint",
+    withRestHandler(async (c, principal) => {
+      const scene = c.req.query("scene");
+      const res = await snapshotFingerprintTool(
+        { adapter: deps.adapter, auth: principal.auth, now: deps.now },
+        scene ? { scene } : {},
+      );
+      return jsonResponse(200, res);
+    }),
+  );
+
+  // GET /api/restore/status — admin-only active restore session inspection
+  app.get(
+    "/api/restore/status",
+    withRestHandler(async (_c, principal) => {
+      const res = await getRestoreStatusTool({
+        adapter: deps.adapter,
+        auth: principal.auth,
+        now: deps.now,
+      });
+      return jsonResponse(200, res);
+    }),
+  );
+
+  // POST /api/restore/start — admin-only start or resume locked restore session (Q11)
+  app.post(
+    "/api/restore/start",
+    withRestHandler(async (c, principal, corsOrigin) => {
+      assertToolPermission(principal.auth, "import_memory");
+      const bodyCheck = await readJsonBody(c, corsOrigin);
+      if (!bodyCheck.ok) {
+        return bodyCheck.response;
+      }
+      const res = await startRestoreTool(
+        { adapter: deps.adapter, auth: principal.auth, now: deps.now },
+        bodyCheck.data,
+      );
+      return jsonResponse(200, res);
+    }),
+  );
+
+  // POST /api/restore/chunk — admin-only apply one bounded restore batch atomically (Q11)
+  app.post(
+    "/api/restore/chunk",
+    withRestHandler(async (c, principal, corsOrigin) => {
+      assertToolPermission(principal.auth, "import_memory");
+      const bodyCheck = await readJsonBody(
+        c,
+        corsOrigin,
+        deps.restoreChunkMaxBodyBytes ?? deps.maxBodyBytes,
+      );
+      if (!bodyCheck.ok) {
+        return bodyCheck.response;
+      }
+      const res = await applyRestoreChunkTool(
+        { adapter: deps.adapter, auth: principal.auth, now: deps.now },
+        bodyCheck.data,
+      );
+      return jsonResponse(200, res);
+    }),
+  );
+
+  // POST /api/restore/verify — admin-only verify locked target matches restore manifest
+  app.post(
+    "/api/restore/verify",
+    withRestHandler(async (c, principal, corsOrigin) => {
+      assertToolPermission(principal.auth, "import_memory");
+      const bodyCheck = await readJsonBody(c, corsOrigin);
+      if (!bodyCheck.ok) {
+        return bodyCheck.response;
+      }
+      const res = await verifyRestoreTool(
+        { adapter: deps.adapter, auth: principal.auth, now: deps.now },
+        bodyCheck.data,
+      );
+      return jsonResponse(200, res);
+    }),
+  );
+
+  // POST /api/restore/complete — admin-only unlock target after verify & source check
+  app.post(
+    "/api/restore/complete",
+    withRestHandler(async (c, principal, corsOrigin) => {
+      assertToolPermission(principal.auth, "import_memory");
+      const bodyCheck = await readJsonBody(c, corsOrigin);
+      if (!bodyCheck.ok) {
+        return bodyCheck.response;
+      }
+      const res = await completeRestoreTool(
+        { adapter: deps.adapter, auth: principal.auth, now: deps.now },
+        bodyCheck.data,
+      );
+      return jsonResponse(200, res);
+    }),
+  );
+
+  // POST /api/restore/abort — admin-only rollback active restore and clear partial memories
+  app.post(
+    "/api/restore/abort",
+    withRestHandler(async (c, principal, corsOrigin) => {
+      assertToolPermission(principal.auth, "import_memory");
+      const bodyCheck = await readJsonBody(c, corsOrigin);
+      if (!bodyCheck.ok) {
+        return bodyCheck.response;
+      }
+      const res = await abortRestoreTool(
         { adapter: deps.adapter, auth: principal.auth, now: deps.now },
         bodyCheck.data,
       );

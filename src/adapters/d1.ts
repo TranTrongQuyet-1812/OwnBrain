@@ -3,6 +3,12 @@ import {
   DuplicateMemoryError,
   InvalidSupersedeError,
   MemoryNotFoundError,
+  RestoreConflictError,
+  RestoreInProgressError,
+  RestoreTargetNotEmptyError,
+  type ActiveRestoreSessionInfo,
+  type ApplyRestoreChunkInput,
+  type ApplyRestoreChunkResult,
   type BatchCreateMemoriesResult,
   type CreateDeviceTokenRecord,
   type CreateMemoryRecord,
@@ -13,12 +19,16 @@ import {
   type Memory,
   type MemorySearchResult,
   type MemoryStats,
+  type RestoreSnapshotResult,
   type SearchMemoriesQuery,
+  type StartOrResumeRestoreInput,
+  type StartOrResumeRestoreResult,
   type StorageAdapter,
   type UpdateMemoryRecord,
   type WebSession,
 } from "../core/index.js";
 import {
+  ACTIVE_RESTORE_CHECK_SQL,
   buildChunkedMultiTokenFtsQueries,
   buildFtsMatchQuery,
   buildMemoryFilterClause,
@@ -27,12 +37,16 @@ import {
   extractSearchTokens,
   isDuplicateMemoryConstraintError,
   mapMemoryRow,
+  mapRestoreSessionRow,
   mapTokenRow,
   mapWebSessionRow,
   MAX_SQL_TOKEN_BRANCHES,
+  NO_ACTIVE_RESTORE_PREDICATE,
   rankChunkedSearchRows,
   rankSearchRows,
   RELINK_SUPERSEDED_BEFORE_SCENE_CLEAR_SQL,
+  resolveChunkSupersededTargets,
+  RESTORE_SESSION_COLUMNS,
   type SqlParam,
   type SqlRow,
 } from "./sql-helpers.js";
@@ -129,32 +143,44 @@ export class D1Adapter implements StorageAdapter {
     // D1 binding lifecycle is managed by the Cloudflare Workers runtime.
   }
 
+  private throwIfRestoreActive(lockRes: D1ResultLike<SqlRow> | undefined): void {
+    const active = lockRes?.results[0];
+    if (active) {
+      throw new RestoreInProgressError(undefined, String(active.id));
+    }
+  }
+
   async createMemory(record: CreateMemoryRecord): Promise<Memory> {
     const supersededBy = record.superseded_by ?? null;
     try {
-      await this.db
-        .prepare(
-          `INSERT INTO memories (
-            id, content, type, scene, scene_key, priority, device, client,
-            content_normalized, content_hash, superseded_by, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .bind(
-          record.id,
-          record.content,
-          record.type,
-          record.scene,
-          canonicalizeScene(record.scene),
-          record.priority,
-          record.device,
-          record.client,
-          record.content_normalized,
-          record.content_hash,
-          supersededBy,
-          record.created_at,
-          record.updated_at,
-        )
-        .run();
+      const [lockRes] = await this.db.batch<SqlRow>([
+        this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+        this.db
+          .prepare(
+            `INSERT INTO memories (
+              id, content, type, scene, scene_key, priority, device, client,
+              content_normalized, content_hash, superseded_by, created_at, updated_at
+            )
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE ${NO_ACTIVE_RESTORE_PREDICATE}`,
+          )
+          .bind(
+            record.id,
+            record.content,
+            record.type,
+            record.scene,
+            canonicalizeScene(record.scene),
+            record.priority,
+            record.device,
+            record.client,
+            record.content_normalized,
+            record.content_hash,
+            supersededBy,
+            record.created_at,
+            record.updated_at,
+          ),
+      ]);
+      this.throwIfRestoreActive(lockRes);
     } catch (err) {
       if (isDuplicateMemoryConstraintError(err)) {
         throw new DuplicateMemoryError(record.scene, record.content_hash);
@@ -168,12 +194,15 @@ export class D1Adapter implements StorageAdapter {
     records: readonly CreateMemoryRecord[],
   ): Promise<BatchCreateMemoriesResult> {
     if (records.length === 0) {
+      const [lockRes] = await this.db.batch<SqlRow>([
+        this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+      ]);
+      this.throwIfRestoreActive(lockRes);
       return { imported: 0, skipped: 0 };
     }
 
     // Pack 7 rows per multi-row INSERT statement (7 * 13 = 91 <= 100 D1 bind-parameter limit),
-    // and bundle up to 1,000 rows (~143 statements) per atomic D1 batch() call (1 D1 query/chunk).
-    // 20,000 items (max import_memory size) takes only 20 D1 queries (< 50 free-tier limit).
+    // guarded by `NOT EXISTS (active restore)` in the same atomic D1 batch() call.
     const CHUNK_SIZE = 1_000;
     const ROWS_PER_STMT = 7;
     const rowPlaceholder = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
@@ -184,6 +213,7 @@ export class D1Adapter implements StorageAdapter {
     for (let offset = 0; offset < records.length; offset += CHUNK_SIZE) {
       const chunk = records.slice(offset, offset + CHUNK_SIZE);
       const statements: D1PreparedStatementLike[] = [
+        this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
         this.db.prepare("SELECT COUNT(*) AS total FROM memories"),
       ];
 
@@ -193,7 +223,9 @@ export class D1Adapter implements StorageAdapter {
         const sql = `INSERT OR IGNORE INTO memories (
           id, content, type, scene, scene_key, priority, device, client,
           content_normalized, content_hash, superseded_by, created_at, updated_at
-        ) VALUES ${placeholders}`;
+        )
+        SELECT * FROM (VALUES ${placeholders})
+        WHERE ${NO_ACTIVE_RESTORE_PREDICATE}`;
         const params: SqlParam[] = [];
         for (const record of group) {
           params.push(
@@ -220,7 +252,8 @@ export class D1Adapter implements StorageAdapter {
       );
 
       const results = await this.db.batch<SqlRow>(statements);
-      const beforeTotal = Number(results[0]?.results[0]?.total ?? 0);
+      this.throwIfRestoreActive(results[0]);
+      const beforeTotal = Number(results[1]?.results[0]?.total ?? 0);
       const afterTotal = Number(
         results[results.length - 1]?.results[0]?.total ?? beforeTotal,
       );
@@ -233,20 +266,30 @@ export class D1Adapter implements StorageAdapter {
   }
 
   async getMemoryById(id: string): Promise<Memory | null> {
-    const row = await this.db
-      .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.id = ?`)
-      .bind(id)
-      .first<SqlRow>();
+    const [lockRes, dataRes] = await this.db.batch<SqlRow>([
+      this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+      this.db
+        .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.id = ?`)
+        .bind(id),
+    ]);
+    this.throwIfRestoreActive(lockRes);
+    const row = dataRes?.results[0];
     return row ? mapMemoryRow(row) : null;
   }
 
   async getMemoriesByIds(ids: readonly string[]): Promise<Memory[]> {
     if (ids.length === 0) {
+      const [lockRes] = await this.db.batch<SqlRow>([
+        this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+      ]);
+      this.throwIfRestoreActive(lockRes);
       return [];
     }
     const uniqueIds = Array.from(new Set(ids));
     const CHUNK_SIZE = 500;
-    const statements: D1PreparedStatementLike[] = [];
+    const statements: D1PreparedStatementLike[] = [
+      this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+    ];
     for (let offset = 0; offset < uniqueIds.length; offset += CHUNK_SIZE) {
       const chunk = uniqueIds.slice(offset, offset + CHUNK_SIZE);
       statements.push(
@@ -259,10 +302,11 @@ export class D1Adapter implements StorageAdapter {
           .bind(JSON.stringify(chunk)),
       );
     }
-    // Execute all lookup chunks in one D1 batch() call (1 D1 query total).
+    // Execute lock check + all lookup chunks in one atomic D1 batch() call.
     const results = await this.db.batch<SqlRow>(statements);
+    this.throwIfRestoreActive(results[0]);
     const out: Memory[] = [];
-    for (const res of results) {
+    for (const res of results.slice(1)) {
       for (const row of res.results) {
         out.push(mapMemoryRow(row));
       }
@@ -274,12 +318,16 @@ export class D1Adapter implements StorageAdapter {
     scene: string,
     contentHash: string,
   ): Promise<Memory | null> {
-    const row = await this.db
-      .prepare(
-        `SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.scene_key = ? AND m.content_hash = ? ORDER BY m.row_id ASC LIMIT 1`,
-      )
-      .bind(canonicalizeScene(scene), contentHash)
-      .first<SqlRow>();
+    const [lockRes, dataRes] = await this.db.batch<SqlRow>([
+      this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+      this.db
+        .prepare(
+          `SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.scene_key = ? AND m.content_hash = ? ORDER BY m.row_id ASC LIMIT 1`,
+        )
+        .bind(canonicalizeScene(scene), contentHash),
+    ]);
+    this.throwIfRestoreActive(lockRes);
+    const row = dataRes?.results[0];
     return row ? mapMemoryRow(row) : null;
   }
 
@@ -287,6 +335,10 @@ export class D1Adapter implements StorageAdapter {
     pairs: readonly { scene: string; contentHash: string }[],
   ): Promise<Memory[]> {
     if (pairs.length === 0) {
+      const [lockRes] = await this.db.batch<SqlRow>([
+        this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+      ]);
+      this.throwIfRestoreActive(lockRes);
       return [];
     }
     const wantedKeys = new Set<string>();
@@ -298,7 +350,9 @@ export class D1Adapter implements StorageAdapter {
 
     const hashList = Array.from(uniqueHashes);
     const CHUNK_SIZE = 500;
-    const statements: D1PreparedStatementLike[] = [];
+    const statements: D1PreparedStatementLike[] = [
+      this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+    ];
     for (let offset = 0; offset < hashList.length; offset += CHUNK_SIZE) {
       const chunk = hashList.slice(offset, offset + CHUNK_SIZE);
       statements.push(
@@ -311,10 +365,11 @@ export class D1Adapter implements StorageAdapter {
           .bind(JSON.stringify(chunk)),
       );
     }
-    // Execute all hash lookup chunks in one D1 batch() call (1 D1 query total).
+    // Execute lock check + all hash lookup chunks in one atomic D1 batch() call.
     const results = await this.db.batch<SqlRow>(statements);
+    this.throwIfRestoreActive(results[0]);
     const out: Memory[] = [];
-    for (const res of results) {
+    for (const res of results.slice(1)) {
       for (const row of res.results) {
         const mem = mapMemoryRow(row);
         if (wantedKeys.has(`${canonicalizeScene(mem.scene)}\u0000${mem.content_hash}`)) {
@@ -326,21 +381,27 @@ export class D1Adapter implements StorageAdapter {
   }
 
   async listDistinctScenes(): Promise<string[]> {
-    const res = await this.db
-      .prepare(
+    const [lockRes, dataRes] = await this.db.batch<SqlRow>([
+      this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+      this.db.prepare(
         "SELECT scene FROM memories GROUP BY scene ORDER BY MIN(row_id) ASC",
-      )
-      .all<SqlRow>();
-    return res.results.map((row) => String(row.scene));
+      ),
+    ]);
+    this.throwIfRestoreActive(lockRes);
+    return (dataRes?.results ?? []).map((row) => String(row.scene));
   }
 
   async resolveCanonicalScene(scene: string): Promise<string | null> {
-    const row = await this.db
-      .prepare(
-        "SELECT scene FROM memories WHERE scene_key = ? ORDER BY row_id ASC LIMIT 1",
-      )
-      .bind(canonicalizeScene(scene))
-      .first<SqlRow>();
+    const [lockRes, dataRes] = await this.db.batch<SqlRow>([
+      this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+      this.db
+        .prepare(
+          "SELECT scene FROM memories WHERE scene_key = ? ORDER BY row_id ASC LIMIT 1",
+        )
+        .bind(canonicalizeScene(scene)),
+    ]);
+    this.throwIfRestoreActive(lockRes);
+    const row = dataRes?.results[0];
     return row ? String(row.scene) : null;
   }
 
@@ -348,10 +409,6 @@ export class D1Adapter implements StorageAdapter {
     query: SearchMemoriesQuery,
   ): Promise<MemorySearchResult[]> {
     const trimmedQuery = query.query.trim();
-    if (trimmedQuery.length === 0 || query.limit <= 0) {
-      return [];
-    }
-
     const filter = buildMemoryFilterClause({
       allowedScenes: query.allowedScenes,
       scene: query.scene,
@@ -359,7 +416,11 @@ export class D1Adapter implements StorageAdapter {
       device: query.device,
       includeSuperseded: query.includeSuperseded,
     });
-    if (filter.impossible) {
+    if (trimmedQuery.length === 0 || query.limit <= 0 || filter.impossible) {
+      const [lockRes] = await this.db.batch<SqlRow>([
+        this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+      ]);
+      this.throwIfRestoreActive(lockRes);
       return [];
     }
 
@@ -376,16 +437,18 @@ export class D1Adapter implements StorageAdapter {
           tier,
           filter,
         });
-        // Execute full-row metadata query + all 64-token count chunks atomically in ONE
-        // D1 batch() call so scores and returned memory content share the exact same snapshot.
+        // Execute restore lock check + full-row metadata query + all 64-token count chunks
+        // atomically in ONE D1 batch() call.
         const batchResults = await this.db.batch<SqlRow>([
+          this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
           this.db.prepare(metaQuery.sql).bind(...metaQuery.params),
           ...chunkQueries.map((q) => this.db.prepare(q.sql).bind(...q.params)),
         ]);
-        const metaRows = batchResults[0]?.results ?? [];
+        this.throwIfRestoreActive(batchResults[0]);
+        const metaRows = batchResults[1]?.results ?? [];
         if (metaRows.length > 0) {
           const chunkRowLists = batchResults
-            .slice(1)
+            .slice(2)
             .map((res) => res?.results ?? []);
           return rankChunkedSearchRows(metaRows, chunkRowLists, query.limit);
         }
@@ -400,11 +463,12 @@ export class D1Adapter implements StorageAdapter {
             filter,
             limit: query.limit,
           });
-          const res = await this.db
-            .prepare(built.sql)
-            .bind(...built.params)
-            .all<SqlRow>();
-          rows = res.results;
+          const [lockRes, dataRes] = await this.db.batch<SqlRow>([
+            this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+            this.db.prepare(built.sql).bind(...built.params),
+          ]);
+          this.throwIfRestoreActive(lockRes);
+          rows = dataRes?.results ?? [];
         } else {
           const whereClause = filter.sql
             ? `memories_fts MATCH ? AND ${filter.sql}`
@@ -426,11 +490,12 @@ export class D1Adapter implements StorageAdapter {
             ...filter.params,
             query.limit,
           ];
-          const res = await this.db
-            .prepare(sql)
-            .bind(...params)
-            .all<SqlRow>();
-          rows = res.results;
+          const [lockRes, dataRes] = await this.db.batch<SqlRow>([
+            this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+            this.db.prepare(sql).bind(...params),
+          ]);
+          this.throwIfRestoreActive(lockRes);
+          rows = dataRes?.results ?? [];
         }
 
         if (rows.length > 0) {
@@ -473,11 +538,12 @@ export class D1Adapter implements StorageAdapter {
       limit,
     ];
 
-    const res = await this.db
-      .prepare(sql)
-      .bind(...params)
-      .all<SqlRow>();
-    return res.results.map((row) => ({
+    const [lockRes, dataRes] = await this.db.batch<SqlRow>([
+      this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+      this.db.prepare(sql).bind(...params),
+    ]);
+    this.throwIfRestoreActive(lockRes);
+    return (dataRes?.results ?? []).map((row) => ({
       memory: mapMemoryRow(row),
       score: Number(row.score),
     }));
@@ -493,13 +559,17 @@ export class D1Adapter implements StorageAdapter {
       includeSuperseded: query.includeSuperseded,
     });
     if (filter.impossible) {
+      const [lockRes] = await this.db.batch<SqlRow>([
+        this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+      ]);
+      this.throwIfRestoreActive(lockRes);
       return { items: [], total: 0 };
     }
 
     const whereSql = filter.sql ? `WHERE ${filter.sql}` : "";
-    // Bundle count + page rows into a single D1 batch() call (1 D1 query per page)
-    // so exporting up to 20,000 memories stays well below D1's 50-query free-tier limit.
-    const [countRes, rowsRes] = await this.db.batch<SqlRow>([
+    // Bundle lock check + count + page rows into ONE atomic D1 batch() call.
+    const [lockRes, countRes, rowsRes] = await this.db.batch<SqlRow>([
+      this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
       this.db
         .prepare(`SELECT COUNT(*) AS total FROM memories m ${whereSql}`)
         .bind(...filter.params),
@@ -513,6 +583,7 @@ export class D1Adapter implements StorageAdapter {
         )
         .bind(...filter.params, query.limit, query.offset),
     ]);
+    this.throwIfRestoreActive(lockRes);
 
     return {
       items: (rowsRes?.results ?? []).map(mapMemoryRow),
@@ -565,29 +636,33 @@ export class D1Adapter implements StorageAdapter {
 
     try {
       if (typeof patch.superseded_by === "string") {
-        // Atomically enforce that the replacement target is active in the exact same
-        // D1 batch transaction as the UPDATE so concurrent writes cannot create cycles.
-        const [updateRes, selfRes, targetRes] = await this.db.batch<SqlRow>([
-          this.db
-            .prepare(
-              `UPDATE memories
-               SET ${assignments.join(", ")}
-               WHERE id = ?
-                 AND EXISTS (
-                   SELECT 1 FROM memories target
-                   WHERE target.id = ?
-                     AND target.id <> memories.id
-                     AND target.superseded_by IS NULL
-                 )
-               RETURNING ${MEMORY_RETURNING_COLUMNS}`,
-            )
-            .bind(...params, id, patch.superseded_by),
-          this.db.prepare("SELECT id FROM memories WHERE id = ?").bind(id),
-          this.db
-            .prepare("SELECT id, superseded_by FROM memories WHERE id = ?")
-            .bind(patch.superseded_by),
-        ]);
+        // Atomically enforce BOTH no active restore session AND active replacement target
+        // in the exact same D1 batch transaction as the UPDATE.
+        const [lockRes, updateRes, selfRes, targetRes] =
+          await this.db.batch<SqlRow>([
+            this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+            this.db
+              .prepare(
+                `UPDATE memories
+                 SET ${assignments.join(", ")}
+                 WHERE id = ?
+                   AND ${NO_ACTIVE_RESTORE_PREDICATE}
+                   AND EXISTS (
+                     SELECT 1 FROM memories target
+                     WHERE target.id = ?
+                       AND target.id <> memories.id
+                       AND target.superseded_by IS NULL
+                   )
+                 RETURNING ${MEMORY_RETURNING_COLUMNS}`,
+              )
+              .bind(...params, id, patch.superseded_by),
+            this.db.prepare("SELECT id FROM memories WHERE id = ?").bind(id),
+            this.db
+              .prepare("SELECT id, superseded_by FROM memories WHERE id = ?")
+              .bind(patch.superseded_by),
+          ]);
 
+        this.throwIfRestoreActive(lockRes);
         const updatedRow = updateRes?.results[0];
         if (updatedRow) {
           return mapMemoryRow(updatedRow);
@@ -603,13 +678,19 @@ export class D1Adapter implements StorageAdapter {
         );
       }
 
-      const res = await this.db
-        .prepare(
-          `UPDATE memories SET ${assignments.join(", ")} WHERE id = ? RETURNING ${MEMORY_RETURNING_COLUMNS}`,
-        )
-        .bind(...params, id)
-        .all<SqlRow>();
-      const updatedRow = res.results[0];
+      const [lockRes, updateRes] = await this.db.batch<SqlRow>([
+        this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+        this.db
+          .prepare(
+            `UPDATE memories
+             SET ${assignments.join(", ")}
+             WHERE id = ? AND ${NO_ACTIVE_RESTORE_PREDICATE}
+             RETURNING ${MEMORY_RETURNING_COLUMNS}`,
+          )
+          .bind(...params, id),
+      ]);
+      this.throwIfRestoreActive(lockRes);
+      const updatedRow = updateRes?.results[0];
       return updatedRow ? mapMemoryRow(updatedRow) : null;
     } catch (err) {
       if (isDuplicateMemoryConstraintError(err)) {
@@ -623,9 +704,9 @@ export class D1Adapter implements StorageAdapter {
   }
 
   async deleteMemory(id: string): Promise<boolean> {
-    // Atomically relink superseded_by chains (A -> B -> C becomes A -> C when deleting B;
-    // deleting head C clears superseded_by to NULL) and delete the target row in 1 D1 batch query.
-    const [, deleteRes] = await this.db.batch<SqlRow>([
+    // Atomically enforce no active restore, relink superseded_by chains, and delete in 1 D1 batch.
+    const [lockRes, , deleteRes] = await this.db.batch<SqlRow>([
+      this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
       this.db
         .prepare(
           `UPDATE memories
@@ -633,28 +714,35 @@ export class D1Adapter implements StorageAdapter {
              WHEN (SELECT superseded_by FROM memories WHERE id = ?) = id THEN NULL
              ELSE (SELECT superseded_by FROM memories WHERE id = ?)
            END
-           WHERE superseded_by = ?`,
+           WHERE superseded_by = ? AND ${NO_ACTIVE_RESTORE_PREDICATE}`,
         )
         .bind(id, id, id),
       this.db
-        .prepare("DELETE FROM memories WHERE id = ? RETURNING id")
+        .prepare(
+          `DELETE FROM memories WHERE id = ? AND ${NO_ACTIVE_RESTORE_PREDICATE} RETURNING id`,
+        )
         .bind(id),
     ]);
+    this.throwIfRestoreActive(lockRes);
     return (deleteRes?.results.length ?? 0) > 0;
   }
 
   async clearMemories(scene?: string): Promise<number> {
-    // D1's `meta.changes` includes FTS5 trigger shadow-table mutations, so count and delete
-    // atomically in a single `batch()` transaction to return exact deleted memory rows.
+    // Count, relink, and delete atomically in a single `batch()` guarded against active restore.
     if (scene === undefined) {
-      const [countRes] = await this.db.batch<SqlRow>([
+      const [lockRes, countRes] = await this.db.batch<SqlRow>([
+        this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
         this.db.prepare("SELECT COUNT(*) AS total FROM memories"),
-        this.db.prepare("DELETE FROM memories"),
+        this.db.prepare(
+          `DELETE FROM memories WHERE ${NO_ACTIVE_RESTORE_PREDICATE}`,
+        ),
       ]);
+      this.throwIfRestoreActive(lockRes);
       return Number(countRes?.results[0]?.total ?? 0);
     }
     const targetKey = canonicalizeScene(scene);
-    const [countRes] = await this.db.batch<SqlRow>([
+    const [lockRes, countRes] = await this.db.batch<SqlRow>([
+      this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
       this.db
         .prepare("SELECT COUNT(*) AS total FROM memories WHERE scene_key = ?")
         .bind(targetKey),
@@ -662,15 +750,22 @@ export class D1Adapter implements StorageAdapter {
         .prepare(RELINK_SUPERSEDED_BEFORE_SCENE_CLEAR_SQL)
         .bind(targetKey, targetKey, targetKey, targetKey, targetKey),
       this.db
-        .prepare("DELETE FROM memories WHERE scene_key = ?")
+        .prepare(
+          `DELETE FROM memories WHERE scene_key = ? AND ${NO_ACTIVE_RESTORE_PREDICATE}`,
+        )
         .bind(targetKey),
     ]);
+    this.throwIfRestoreActive(lockRes);
     return Number(countRes?.results[0]?.total ?? 0);
   }
 
   async getMemoryStats(allowedScenes: readonly string[]): Promise<MemoryStats> {
     const filter = buildMemoryFilterClause({ allowedScenes });
     if (filter.impossible) {
+      const [lockRes] = await this.db.batch<SqlRow>([
+        this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+      ]);
+      this.throwIfRestoreActive(lockRes);
       return { total: 0, byScene: {}, byDevice: {} };
     }
 
@@ -679,7 +774,8 @@ export class D1Adapter implements StorageAdapter {
       ? `WHERE ${filter.sql} AND m.device IS NOT NULL`
       : "WHERE m.device IS NOT NULL";
 
-    const [sceneRes, deviceRes] = await this.db.batch<SqlRow>([
+    const [lockRes, sceneRes, deviceRes] = await this.db.batch<SqlRow>([
+      this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
       this.db
         .prepare(
           `SELECT m.scene AS scene, COUNT(*) AS count
@@ -697,6 +793,7 @@ export class D1Adapter implements StorageAdapter {
         )
         .bind(...filter.params),
     ]);
+    this.throwIfRestoreActive(lockRes);
 
     const byScene: Record<string, number> = {};
     let total = 0;
@@ -839,5 +936,366 @@ export class D1Adapter implements StorageAdapter {
       .bind(nowIso)
       .all<SqlRow>();
     return res.results.length;
+  }
+
+  async getActiveRestoreSession(): Promise<ActiveRestoreSessionInfo | null> {
+    const [sessionRes, countRes] = await this.db.batch<SqlRow>([
+      this.db.prepare(
+        `SELECT ${RESTORE_SESSION_COLUMNS}
+         FROM restore_sessions
+         WHERE status = 'in_progress'
+         LIMIT 1`,
+      ),
+      this.db.prepare("SELECT COUNT(*) AS total FROM memories"),
+    ]);
+    const row = sessionRes?.results[0];
+    if (!row) {
+      return null;
+    }
+    return {
+      session: mapRestoreSessionRow(row),
+      currentMemoryCount: Number(countRes?.results[0]?.total ?? 0),
+    };
+  }
+
+  async startOrResumeRestoreSession(
+    input: StartOrResumeRestoreInput,
+  ): Promise<StartOrResumeRestoreResult> {
+    const [insertRes, activeRes, countRes] = await this.db.batch<SqlRow>([
+      this.db
+        .prepare(
+          `INSERT INTO restore_sessions (
+            id, file_fingerprint, status, batch_size, max_batch_bytes,
+            total_items, total_batches, next_batch_index,
+            expected_active_count, expected_links_count, expected_manifest_hash,
+            require_source_check, source_scope_scene,
+            started_at, updated_at, finished_at
+          )
+          SELECT ?, ?, 'in_progress', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, NULL
+          WHERE ${NO_ACTIVE_RESTORE_PREDICATE}
+            AND (SELECT COUNT(*) FROM memories) = 0
+          RETURNING ${RESTORE_SESSION_COLUMNS}`,
+        )
+        .bind(
+          input.id,
+          input.file_fingerprint,
+          input.batch_size,
+          input.max_batch_bytes,
+          input.total_items,
+          input.total_batches,
+          input.expected_active_count,
+          input.expected_links_count,
+          input.expected_manifest_hash,
+          input.require_source_check ? 1 : 0,
+          input.source_scope_scene,
+          input.now_iso,
+          input.now_iso,
+        ),
+      this.db.prepare(
+        `SELECT ${RESTORE_SESSION_COLUMNS}
+         FROM restore_sessions
+         WHERE status = 'in_progress'
+         LIMIT 1`,
+      ),
+      this.db.prepare("SELECT COUNT(*) AS total FROM memories"),
+    ]);
+
+    const insertedRow = insertRes?.results[0];
+    if (insertedRow) {
+      return {
+        session: mapRestoreSessionRow(insertedRow),
+        resumed: false,
+        currentMemoryCount: 0,
+      };
+    }
+
+    const activeRow = activeRes?.results[0];
+    const currentMemoryCount = Number(countRes?.results[0]?.total ?? 0);
+    if (activeRow) {
+      const existing = mapRestoreSessionRow(activeRow);
+      if (existing.file_fingerprint !== input.file_fingerprint) {
+        throw new RestoreConflictError(
+          "RESTORE_IN_PROGRESS_DIFFERENT_FILE",
+          `Another restore session (${existing.id}) is already in progress for a different file. Resume with the same file or abort that session first.`,
+        );
+      }
+      return {
+        session: existing,
+        resumed: true,
+        currentMemoryCount,
+      };
+    }
+
+    throw new RestoreTargetNotEmptyError();
+  }
+
+  async applyRestoreChunk(
+    input: ApplyRestoreChunkInput,
+  ): Promise<ApplyRestoreChunkResult> {
+    // Step 1: Read active session + any prior-chunk superseded_target rows in 1 atomic D1 batch().
+    const externalHashes = new Set<string>();
+    for (const r of input.records) {
+      if (r.superseded_target !== null) {
+        externalHashes.add(r.superseded_target.content_hash);
+      }
+    }
+    const hashList = Array.from(externalHashes);
+    const lookupStatements: D1PreparedStatementLike[] = [
+      this.db
+        .prepare(
+          `SELECT ${RESTORE_SESSION_COLUMNS}
+           FROM restore_sessions
+           WHERE id = ? AND file_fingerprint = ? AND status = 'in_progress'
+           LIMIT 1`,
+        )
+        .bind(input.session_id, input.file_fingerprint),
+    ];
+    for (let offset = 0; offset < hashList.length; offset += 500) {
+      lookupStatements.push(
+        this.db
+          .prepare(
+            `SELECT ${MEMORY_COLUMNS}
+             FROM memories m
+             WHERE m.content_hash IN (SELECT value FROM json_each(?))`,
+          )
+          .bind(JSON.stringify(hashList.slice(offset, offset + 500))),
+      );
+    }
+
+    const lookupResults = await this.db.batch<SqlRow>(lookupStatements);
+    const sessionRow = lookupResults[0]?.results[0];
+    if (!sessionRow) {
+      throw new RestoreConflictError(
+        "RESTORE_SESSION_NOT_ACTIVE",
+        "Restore session is not active or does not match the provided file_fingerprint",
+      );
+    }
+
+    const session = mapRestoreSessionRow(sessionRow);
+    if (input.batch_index < 0 || input.batch_index >= session.total_batches) {
+      throw new RestoreConflictError(
+        "RESTORE_BATCH_OUT_OF_ORDER",
+        `Restore batch_index ${input.batch_index} is out of valid range 0..${session.total_batches - 1}`,
+      );
+    }
+    if (input.batch_index < session.next_batch_index) {
+      return {
+        status: "already_applied",
+        imported: 0,
+        skipped: input.records.length,
+        next_batch_index: session.next_batch_index,
+        total_batches: session.total_batches,
+      };
+    }
+    if (input.batch_index > session.next_batch_index) {
+      throw new RestoreConflictError(
+        "RESTORE_BATCH_OUT_OF_ORDER",
+        `Expected restore batch_index ${session.next_batch_index}, received ${input.batch_index}`,
+      );
+    }
+
+    const priorDbTargets: Memory[] = [];
+    for (const res of lookupResults.slice(1)) {
+      for (const row of res.results) {
+        priorDbTargets.push(mapMemoryRow(row));
+      }
+    }
+    const resolvedRecords = resolveChunkSupersededTargets(
+      input.records,
+      priorDbTargets,
+    );
+
+    // Step 2: Atomically guard session + batch bounds, insert records, and advance next_batch_index
+    // in ONE D1 batch() call (7 rows * 13 + 3 guard params = 94 <= 100 D1 bind-parameter limit).
+    const ROWS_PER_STMT = 7;
+    const rowPlaceholder = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+    const writeStatements: D1PreparedStatementLike[] = [
+      this.db.prepare("SELECT COUNT(*) AS total FROM memories"),
+    ];
+
+    for (let i = 0; i < resolvedRecords.length; i += ROWS_PER_STMT) {
+      const group = resolvedRecords.slice(i, i + ROWS_PER_STMT);
+      const placeholders = group.map(() => rowPlaceholder).join(", ");
+      const sql = `INSERT OR IGNORE INTO memories (
+        id, content, type, scene, scene_key, priority, device, client,
+        content_normalized, content_hash, superseded_by, created_at, updated_at
+      )
+      SELECT * FROM (VALUES ${placeholders})
+      WHERE EXISTS (
+        SELECT 1 FROM restore_sessions
+        WHERE id = ?
+          AND file_fingerprint = ?
+          AND status = 'in_progress'
+          AND next_batch_index = ?
+          AND next_batch_index < total_batches
+      )`;
+      const params: SqlParam[] = [];
+      for (const record of group) {
+        params.push(
+          record.id,
+          record.content,
+          record.type,
+          record.scene,
+          canonicalizeScene(record.scene),
+          record.priority,
+          record.device,
+          record.client,
+          record.content_normalized,
+          record.content_hash,
+          record.superseded_by ?? null,
+          record.created_at,
+          record.updated_at,
+        );
+      }
+      params.push(input.session_id, input.file_fingerprint, input.batch_index);
+      writeStatements.push(this.db.prepare(sql).bind(...params));
+    }
+
+    const updateStmtIndex = writeStatements.length;
+    writeStatements.push(
+      this.db
+        .prepare(
+          `UPDATE restore_sessions
+           SET next_batch_index = next_batch_index + 1, updated_at = ?
+           WHERE id = ?
+             AND file_fingerprint = ?
+             AND status = 'in_progress'
+             AND next_batch_index = ?
+             AND next_batch_index < total_batches
+           RETURNING ${RESTORE_SESSION_COLUMNS}`,
+        )
+        .bind(
+          input.now_iso,
+          input.session_id,
+          input.file_fingerprint,
+          input.batch_index,
+        ),
+    );
+    const afterCountIndex = writeStatements.length;
+    writeStatements.push(
+      this.db.prepare("SELECT COUNT(*) AS total FROM memories"),
+    );
+    const diagSessionIndex = writeStatements.length;
+    writeStatements.push(
+      this.db
+        .prepare(
+          `SELECT ${RESTORE_SESSION_COLUMNS} FROM restore_sessions WHERE id = ?`,
+        )
+        .bind(input.session_id),
+    );
+
+    const writeResults = await this.db.batch<SqlRow>(writeStatements);
+    const updatedRow = writeResults[updateStmtIndex]?.results[0];
+    if (updatedRow) {
+      const updatedSession = mapRestoreSessionRow(updatedRow);
+      const beforeTotal = Number(writeResults[0]?.results[0]?.total ?? 0);
+      const afterTotal = Number(
+        writeResults[afterCountIndex]?.results[0]?.total ?? beforeTotal,
+      );
+      const imported = Math.max(0, afterTotal - beforeTotal);
+      return {
+        status: "applied",
+        imported,
+        skipped: Math.max(0, resolvedRecords.length - imported),
+        next_batch_index: updatedSession.next_batch_index,
+        total_batches: updatedSession.total_batches,
+      };
+    }
+
+    const diagRow = writeResults[diagSessionIndex]?.results[0];
+    if (diagRow) {
+      const diagSession = mapRestoreSessionRow(diagRow);
+      if (
+        diagSession.status === "in_progress" &&
+        diagSession.file_fingerprint === input.file_fingerprint &&
+        diagSession.next_batch_index > input.batch_index
+      ) {
+        return {
+          status: "already_applied",
+          imported: 0,
+          skipped: input.records.length,
+          next_batch_index: diagSession.next_batch_index,
+          total_batches: diagSession.total_batches,
+        };
+      }
+    }
+
+    throw new RestoreConflictError(
+      "RESTORE_SESSION_NOT_ACTIVE",
+      "Restore session is no longer active or its state changed concurrently",
+    );
+  }
+
+  async readRestoreSnapshot(
+    sessionId: string,
+  ): Promise<RestoreSnapshotResult | null> {
+    const [sessionRes, rowsRes] = await this.db.batch<SqlRow>([
+      this.db
+        .prepare(
+          `SELECT ${RESTORE_SESSION_COLUMNS}
+           FROM restore_sessions
+           WHERE id = ? AND status = 'in_progress'
+           LIMIT 1`,
+        )
+        .bind(sessionId),
+      this.db.prepare(
+        `SELECT ${MEMORY_COLUMNS}
+         FROM memories m
+         ORDER BY m.created_at DESC, m.id ASC`,
+      ),
+    ]);
+    const sessionRow = sessionRes?.results[0];
+    if (!sessionRow) {
+      return null;
+    }
+    return {
+      session: mapRestoreSessionRow(sessionRow),
+      memories: (rowsRes?.results ?? []).map(mapMemoryRow),
+    };
+  }
+
+  async completeRestoreSession(
+    sessionId: string,
+    finishedAt: string,
+  ): Promise<boolean> {
+    const res = await this.db
+      .prepare(
+        `UPDATE restore_sessions
+         SET status = 'completed', finished_at = ?, updated_at = ?
+         WHERE id = ?
+           AND status = 'in_progress'
+           AND next_batch_index = total_batches
+           AND (SELECT COUNT(*) FROM memories) = total_items
+         RETURNING id`,
+      )
+      .bind(finishedAt, finishedAt, sessionId)
+      .all<SqlRow>();
+    return res.results.length > 0;
+  }
+
+  async abortRestoreSession(
+    sessionId: string,
+    finishedAt: string,
+  ): Promise<boolean> {
+    const [, updateRes] = await this.db.batch<SqlRow>([
+      this.db
+        .prepare(
+          `DELETE FROM memories
+           WHERE EXISTS (
+             SELECT 1 FROM restore_sessions
+             WHERE id = ? AND status = 'in_progress'
+           )`,
+        )
+        .bind(sessionId),
+      this.db
+        .prepare(
+          `UPDATE restore_sessions
+           SET status = 'aborted', finished_at = ?, updated_at = ?
+           WHERE id = ? AND status = 'in_progress'
+           RETURNING id`,
+        )
+        .bind(finishedAt, finishedAt, sessionId),
+    ]);
+    return (updateRes?.results.length ?? 0) > 0;
   }
 }
