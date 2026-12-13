@@ -4,6 +4,7 @@ import {
   DuplicateMemoryError,
   forgetMemoryTool,
   importMemoryTool,
+  InvalidSupersedeError,
   listMemoriesTool,
   normalizeForSearch,
   recallTool,
@@ -1238,6 +1239,378 @@ export function runStorageAdapterContractTests(
         300,
       );
       expect(relatedRes.similar_memories![0]!.content.endsWith("...")).toBe(true);
+    });
+
+    it("OB-01: prevents concurrent supersede cycles atomically while preserving sequential chains and unmarking", async () => {
+      const auth = createLocalStdioAuthContext();
+
+      // Barrier proxy forces both concurrent updateMemoryTool calls to finish their pre-write
+      // reads (getMemoryById/findMemoryByHash) BEFORE either reaches adapter.updateMemory().
+      const makeBarrierAdapter = (arrivalsNeeded: number): StorageAdapter => {
+        let arrived = 0;
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return new Proxy(adapter, {
+          get(target, prop, receiver) {
+            if (prop === "updateMemory") {
+              return async (...args: Parameters<StorageAdapter["updateMemory"]>) => {
+                arrived++;
+                if (arrived >= arrivalsNeeded) {
+                  release();
+                } else {
+                  await gate;
+                }
+                return target.updateMemory(...args);
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      };
+
+      // 1. Deterministic 2-way concurrent cycle attempt (A -> B vs B -> A)
+      const memA = await rememberTool(
+        { adapter, auth },
+        { content: "OB-01 decision alpha", type: "decision", scene: "Concurrency" },
+      );
+      const memB = await rememberTool(
+        { adapter, auth },
+        { content: "OB-01 decision beta", type: "decision", scene: "Concurrency" },
+      );
+
+      const barrier2 = makeBarrierAdapter(2);
+      const [resAB, resBA] = await Promise.allSettled([
+        updateMemoryTool(
+          { adapter: barrier2, auth },
+          { id: memA.id, superseded_by: memB.id },
+        ),
+        updateMemoryTool(
+          { adapter: barrier2, auth },
+          { id: memB.id, superseded_by: memA.id },
+        ),
+      ]);
+
+      const fulfilled2 = [resAB, resBA].filter((r) => r.status === "fulfilled");
+      const rejected2 = [resAB, resBA].filter(
+        (r): r is PromiseRejectedResult => r.status === "rejected",
+      );
+      expect(fulfilled2).toHaveLength(1);
+      expect(rejected2).toHaveLength(1);
+      expect(rejected2[0]!.reason).toBeInstanceOf(InvalidSupersedeError);
+      expect((rejected2[0]!.reason as InvalidSupersedeError).code).toBe(
+        "INVALID_SUPERSEDE",
+      );
+
+      const active2 = await listMemoriesTool(
+        { adapter, auth },
+        { scene: "Concurrency" },
+      );
+      expect(active2.items).toHaveLength(1);
+      const all2 = await listMemoriesTool(
+        { adapter, auth },
+        { scene: "Concurrency", include_superseded: true },
+      );
+      expect(all2.items).toHaveLength(2);
+      const winnerId = active2.items[0]!.id;
+      const loser = all2.items.find((m) => m.id !== winnerId)!;
+      expect(loser.superseded_by).toBe(winnerId);
+
+      // Unmarking restores both active records
+      await updateMemoryTool(
+        { adapter, auth },
+        { id: loser.id, superseded_by: null },
+      );
+      const restored = await listMemoriesTool(
+        { adapter, auth },
+        { scene: "Concurrency" },
+      );
+      expect(restored.items).toHaveLength(2);
+
+      // 2. Direct unbarriered Promise.allSettled rounds (matches real concurrent API traffic)
+      for (let round = 0; round < 5; round++) {
+        const scene = `RaceRound${round}`;
+        const rA = await rememberTool(
+          { adapter, auth },
+          { content: `Race A round ${round}`, type: "decision", scene },
+        );
+        const rB = await rememberTool(
+          { adapter, auth },
+          { content: `Race B round ${round}`, type: "decision", scene },
+        );
+        const results = await Promise.allSettled([
+          updateMemoryTool({ adapter, auth }, { id: rA.id, superseded_by: rB.id }),
+          updateMemoryTool({ adapter, auth }, { id: rB.id, superseded_by: rA.id }),
+        ]);
+        expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+        expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
+        const activeRound = await listMemoriesTool({ adapter, auth }, { scene });
+        expect(activeRound.items).toHaveLength(1);
+      }
+
+      // 3. Deterministic 3-way concurrent cycle (X -> Y, Y -> Z, Z -> X) & valid sequential chain
+      const memX = await rememberTool(
+        { adapter, auth },
+        { content: "OB-01 tri X", type: "decision", scene: "TriRace" },
+      );
+      const memY = await rememberTool(
+        { adapter, auth },
+        { content: "OB-01 tri Y", type: "decision", scene: "TriRace" },
+      );
+      const memZ = await rememberTool(
+        { adapter, auth },
+        { content: "OB-01 tri Z", type: "decision", scene: "TriRace" },
+      );
+      const barrier3 = makeBarrierAdapter(3);
+      const triResults = await Promise.allSettled([
+        updateMemoryTool({ adapter: barrier3, auth }, { id: memX.id, superseded_by: memY.id }),
+        updateMemoryTool({ adapter: barrier3, auth }, { id: memY.id, superseded_by: memZ.id }),
+        updateMemoryTool({ adapter: barrier3, auth }, { id: memZ.id, superseded_by: memX.id }),
+      ]);
+      expect(triResults.filter((r) => r.status === "rejected").length).toBeGreaterThanOrEqual(1);
+      const triActive = await listMemoriesTool({ adapter, auth }, { scene: "TriRace" });
+      expect(triActive.items.length).toBeGreaterThanOrEqual(1);
+
+      // 4. Valid sequential multi-step chain A -> B -> C still succeeds
+      const sA = await rememberTool(
+        { adapter, auth },
+        { content: "Seq A", type: "decision", scene: "SeqChain" },
+      );
+      const sB = await rememberTool(
+        { adapter, auth },
+        { content: "Seq B", type: "decision", scene: "SeqChain" },
+      );
+      const sC = await rememberTool(
+        { adapter, auth },
+        { content: "Seq C", type: "decision", scene: "SeqChain" },
+      );
+      await updateMemoryTool({ adapter, auth }, { id: sA.id, superseded_by: sB.id });
+      await updateMemoryTool({ adapter, auth }, { id: sB.id, superseded_by: sC.id });
+      const seqActive = await listMemoriesTool({ adapter, auth }, { scene: "SeqChain" });
+      expect(seqActive.items.map((m) => m.id)).toEqual([sC.id]);
+    });
+
+    it("OB-04: ranks full multi-token matches first at every limit (5, 6, 7, 10) and on large datasets without candidate cutoff drops", async () => {
+      const auth = createLocalStdioAuthContext();
+
+      // 1. Exact OB-04 repro: 60 high-priority 2/3 matches + 1 lower-priority 3/3 match
+      const batch60: CreateMemoryRecord[] = [];
+      const pairs = ["cache redis", "cache ttl", "redis ttl"] as const;
+      for (let i = 0; i < 60; i++) {
+        const pair = pairs[i % 3]!;
+        const content = `${pair} entry ${i}`;
+        batch60.push(
+          makeMemory({
+            id: `mem_ob04_p_${String(i).padStart(3, "0")}`,
+            content,
+            scene: "PerfCache",
+            priority: 90,
+            content_hash: `ob04_p_${i}`,
+            created_at: `2026-12-01T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+          }),
+        );
+      }
+      const fullMatch60 = makeMemory({
+        id: "mem_ob04_full_60",
+        content: "cache redis ttl full match",
+        scene: "PerfCache",
+        priority: 85,
+        content_hash: "ob04_full_60",
+        created_at: "2026-12-01T00:00:00.000Z",
+      });
+      await adapter.createMemoriesBatch([...batch60, fullMatch60]);
+
+      const top10 = await recallTool(
+        { adapter, auth },
+        { query: "cache redis ttl", scene: "PerfCache", limit: 10 },
+      );
+      expect(top10.items[0]?.id).toBe(fullMatch60.id);
+
+      for (const limit of [5, 6, 7]) {
+        const res = await recallTool(
+          { adapter, auth },
+          { query: "cache redis ttl", scene: "PerfCache", limit },
+        );
+        expect(res.items[0]?.id).toBe(fullMatch60.id);
+        expect(res.items.map((m) => m.id)).toEqual(
+          top10.items.slice(0, limit).map((m) => m.id),
+        );
+      }
+
+      // 2. Larger dataset (300 high-priority 2/3 matches + 1 low-priority 3/3 match)
+      // rules out any fixed candidate-cutoff constant workaround.
+      const batch300: CreateMemoryRecord[] = [];
+      const largePairs = ["alpha beta", "alpha gamma", "beta gamma"] as const;
+      for (let i = 0; i < 300; i++) {
+        const pair = largePairs[i % 3]!;
+        const content = `${pair} item ${i}`;
+        batch300.push(
+          makeMemory({
+            id: `mem_ob04_l_${String(i).padStart(3, "0")}`,
+            content,
+            scene: "LargeCache",
+            priority: 95,
+            content_hash: `ob04_l_${i}`,
+            created_at: `2026-12-02T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+          }),
+        );
+      }
+      const fullMatch300 = makeMemory({
+        id: "mem_ob04_full_300",
+        content: "alpha beta gamma exact three token hit",
+        scene: "LargeCache",
+        priority: 50,
+        content_hash: "ob04_full_300",
+        created_at: "2026-12-02T00:00:00.000Z",
+      });
+      await adapter.createMemoriesBatch([...batch300, fullMatch300]);
+
+      const largeTop5 = await recallTool(
+        { adapter, auth },
+        { query: "alpha beta gamma", scene: "LargeCache", limit: 5 },
+      );
+      const largeTop10 = await recallTool(
+        { adapter, auth },
+        { query: "alpha beta gamma", scene: "LargeCache", limit: 10 },
+      );
+      expect(largeTop5.items[0]?.id).toBe(fullMatch300.id);
+      expect(largeTop10.items[0]?.id).toBe(fullMatch300.id);
+      expect(largeTop5.items.map((m) => m.id)).toEqual(
+        largeTop10.items.slice(0, 5).map((m) => m.id),
+      );
+    });
+
+    it("OB-05: relinks supersede chains across cleared scenes (single node, multi-node, terminal, cross-scene) while preserving tokens", async () => {
+      const auth = createLocalStdioAuthContext();
+
+      // Seed a device token to verify clearMemories never touches tokens
+      const token = makeToken({ id: "tok_ob05_keep" });
+      await adapter.createToken(token);
+
+      // Case 1: Single intermediate node in cleared scene: A(Demo) -> B(Plan) -> C(Demo)
+      const a1 = await rememberTool(
+        { adapter, auth },
+        { content: "OB-05 Case 1: Use MySQL", type: "decision", scene: "Demo" },
+      );
+      const b1 = await rememberTool(
+        { adapter, auth },
+        { content: "OB-05 Case 1: Switch to SQLite", type: "decision", scene: "Plan" },
+      );
+      const c1 = await rememberTool(
+        { adapter, auth },
+        { content: "OB-05 Case 1: Final PostgreSQL", type: "decision", scene: "Demo" },
+      );
+      await updateMemoryTool({ adapter, auth }, { id: a1.id, superseded_by: b1.id });
+      await updateMemoryTool({ adapter, auth }, { id: b1.id, superseded_by: c1.id });
+
+      // Case 2: Multiple consecutive nodes in cleared scene: A2(Demo2) -> P1(Plan) -> P2(Plan) -> P3(Plan) -> C2(Demo2)
+      const a2 = await rememberTool(
+        { adapter, auth },
+        { content: "OB-05 Case 2: v1", type: "decision", scene: "Demo2" },
+      );
+      const p1 = await rememberTool(
+        { adapter, auth },
+        { content: "OB-05 Case 2: v2", type: "decision", scene: "Plan" },
+      );
+      const p2 = await rememberTool(
+        { adapter, auth },
+        { content: "OB-05 Case 2: v3", type: "decision", scene: "Plan" },
+      );
+      const p3 = await rememberTool(
+        { adapter, auth },
+        { content: "OB-05 Case 2: v4", type: "decision", scene: "Plan" },
+      );
+      const c2 = await rememberTool(
+        { adapter, auth },
+        { content: "OB-05 Case 2: v5 final", type: "decision", scene: "Demo2" },
+      );
+      await updateMemoryTool({ adapter, auth }, { id: a2.id, superseded_by: p1.id });
+      await updateMemoryTool({ adapter, auth }, { id: p1.id, superseded_by: p2.id });
+      await updateMemoryTool({ adapter, auth }, { id: p2.id, superseded_by: p3.id });
+      await updateMemoryTool({ adapter, auth }, { id: p3.id, superseded_by: c2.id });
+
+      // Case 3: Terminal chain ending inside cleared scene: D3(Demo3) -> E1(Plan) -> E2(Plan)
+      const d3 = await rememberTool(
+        { adapter, auth },
+        { content: "OB-05 Case 3: surviving fallback", type: "decision", scene: "Demo3" },
+      );
+      const e1 = await rememberTool(
+        { adapter, auth },
+        { content: "OB-05 Case 3: temp replacement 1", type: "decision", scene: "Plan" },
+      );
+      const e2 = await rememberTool(
+        { adapter, auth },
+        { content: "OB-05 Case 3: temp replacement 2", type: "decision", scene: "Plan" },
+      );
+      await updateMemoryTool({ adapter, auth }, { id: d3.id, superseded_by: e1.id });
+      await updateMemoryTool({ adapter, auth }, { id: e1.id, superseded_by: e2.id });
+
+      // Case 4: Cross-scene interleaved hops: X(Demo4) -> Q1(Plan) -> Y(Other) -> Q2(Plan) -> Z(Demo4)
+      const x4 = await rememberTool(
+        { adapter, auth },
+        { content: "OB-05 Case 4: X", type: "decision", scene: "Demo4" },
+      );
+      const q1 = await rememberTool(
+        { adapter, auth },
+        { content: "OB-05 Case 4: Q1", type: "decision", scene: "Plan" },
+      );
+      const y4 = await rememberTool(
+        { adapter, auth },
+        { content: "OB-05 Case 4: Y", type: "decision", scene: "Other" },
+      );
+      const q2 = await rememberTool(
+        { adapter, auth },
+        { content: "OB-05 Case 4: Q2", type: "decision", scene: "Plan" },
+      );
+      const z4 = await rememberTool(
+        { adapter, auth },
+        { content: "OB-05 Case 4: Z", type: "decision", scene: "Demo4" },
+      );
+      await updateMemoryTool({ adapter, auth }, { id: x4.id, superseded_by: q1.id });
+      await updateMemoryTool({ adapter, auth }, { id: q1.id, superseded_by: y4.id });
+      await updateMemoryTool({ adapter, auth }, { id: y4.id, superseded_by: q2.id });
+      await updateMemoryTool({ adapter, auth }, { id: q2.id, superseded_by: z4.id });
+
+      // Clear scene "plan" (case-insensitive match for "Plan": 1 + 3 + 2 + 2 = 8 records)
+      const deletedPlan = await adapter.clearMemories("plan");
+      expect(deletedPlan).toBe(8);
+
+      // Verify Case 1: A -> C, default read shows ONLY C
+      expect((await adapter.getMemoryById(a1.id))?.superseded_by).toBe(c1.id);
+      const demoActive = await listMemoriesTool({ adapter, auth }, { scene: "Demo" });
+      expect(demoActive.items.map((m) => m.id)).toEqual([c1.id]);
+      const demoAll = await listMemoriesTool(
+        { adapter, auth },
+        { scene: "Demo", include_superseded: true },
+      );
+      expect(demoAll.items).toHaveLength(2);
+
+      // Verify Case 2: A2 -> C2 across 3 consecutive deleted nodes
+      expect((await adapter.getMemoryById(a2.id))?.superseded_by).toBe(c2.id);
+      const demo2Active = await listMemoriesTool({ adapter, auth }, { scene: "Demo2" });
+      expect(demo2Active.items.map((m) => m.id)).toEqual([c2.id]);
+
+      // Verify Case 3: D3 restored to active because no surviving replacement exists
+      expect((await adapter.getMemoryById(d3.id))?.superseded_by).toBeNull();
+      const demo3Active = await listMemoriesTool({ adapter, auth }, { scene: "Demo3" });
+      expect(demo3Active.items.map((m) => m.id)).toEqual([d3.id]);
+
+      // Verify Case 4: X -> Y -> Z intact
+      expect((await adapter.getMemoryById(x4.id))?.superseded_by).toBe(y4.id);
+      expect((await adapter.getMemoryById(y4.id))?.superseded_by).toBe(z4.id);
+      expect((await adapter.getMemoryById(z4.id))?.superseded_by).toBeNull();
+
+      // Verify tokens untouched
+      const tokensAfterSceneClear = await adapter.listTokens();
+      expect(tokensAfterSceneClear.map((t) => t.id)).toContain(token.id);
+
+      // Verify full clear deletes all remaining memories and preserves tokens
+      const deletedRest = await adapter.clearMemories();
+      expect(deletedRest).toBe(8);
+      expect((await adapter.listMemories({ allowedScenes: ["*"], includeSuperseded: true, limit: 10, offset: 0 })).total).toBe(0);
+      expect((await adapter.listTokens()).map((t) => t.id)).toContain(token.id);
     });
   });
 }

@@ -7,6 +7,7 @@ import {
   clearMemoryInputSchema,
   clearMemoryTool,
   DuplicateMemoryError,
+  ExportConflictError,
   exportMemoryInputSchema,
   exportMemoryTool,
   forgetMemoryInputSchema,
@@ -62,6 +63,7 @@ function toSafeToolError(
     err instanceof AuthorizationError ||
     err instanceof SecretDetectedError ||
     err instanceof DuplicateMemoryError ||
+    err instanceof ExportConflictError ||
     err instanceof MemoryNotFoundError ||
     err instanceof InvalidSupersedeError
   ) {

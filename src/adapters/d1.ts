@@ -1,6 +1,8 @@
 import {
   canonicalizeScene,
   DuplicateMemoryError,
+  InvalidSupersedeError,
+  MemoryNotFoundError,
   type BatchCreateMemoriesResult,
   type CreateDeviceTokenRecord,
   type CreateMemoryRecord,
@@ -19,6 +21,7 @@ import {
 import {
   buildFtsMatchQuery,
   buildMemoryFilterClause,
+  buildMultiTokenFtsSearchQuery,
   buildSceneTierExpression,
   extractSearchTokens,
   isDuplicateMemoryConstraintError,
@@ -26,6 +29,7 @@ import {
   mapTokenRow,
   mapWebSessionRow,
   rankSearchRows,
+  RELINK_SUPERSEDED_BEFORE_SCENE_CLEAR_SQL,
   type SqlParam,
   type SqlRow,
 } from "./sql-helpers.js";
@@ -33,6 +37,9 @@ import { SCHEMA_STATEMENTS } from "./sql-schema.js";
 
 const MEMORY_COLUMNS =
   "m.id, m.content, m.type, m.scene, m.priority, m.device, m.client, m.content_normalized, m.content_hash, m.superseded_by, m.created_at, m.updated_at";
+
+const MEMORY_RETURNING_COLUMNS =
+  "id, content, type, scene, priority, device, client, content_normalized, content_hash, superseded_by, created_at, updated_at";
 
 const TOKEN_COLUMNS =
   "id, name, token_hash, allowed_scenes, permissions, expires_at, revoked_at, last_used_at, created_at";
@@ -358,57 +365,47 @@ export class D1Adapter implements StorageAdapter {
     const ftsQuery = buildFtsMatchQuery(trimmedQuery);
 
     if (ftsQuery !== null) {
-      const whereClause = filter.sql
-        ? `memories_fts MATCH ? AND ${filter.sql}`
-        : "memories_fts MATCH ?";
-
-      const isMultiToken = queryTokens.length >= 2;
-      const candidateLimit = isMultiToken
-        ? Math.max(query.limit * 8, 50)
-        : query.limit;
-
-      const buildQuerySql = (orderBy: string) => `
-        SELECT
-          ${MEMORY_COLUMNS},
-          (${tier.sql}) AS scene_tier,
-          (MAX(0.0, -bm25(memories_fts)) + (m.priority / 100.0)) AS score
-        FROM memories_fts
-        JOIN memories m ON m.row_id = memories_fts.rowid
-        WHERE ${whereClause}
-        ORDER BY ${orderBy}, m.created_at DESC, m.id ASC
-        LIMIT ?
-      `;
-
-      const params: SqlParam[] = [
-        ...tier.params,
-        ftsQuery,
-        ...filter.params,
-        candidateLimit,
-      ];
-
-      const sceneFirst = await this.db
-        .prepare(buildQuerySql("scene_tier ASC, score DESC"))
-        .bind(...params)
-        .all<SqlRow>();
-
-      let rows: SqlRow[] = sceneFirst.results;
-      if (isMultiToken) {
-        const scoreFirst = await this.db
-          .prepare(buildQuerySql("score DESC, scene_tier ASC"))
+      let rows: SqlRow[];
+      if (queryTokens.length >= 2) {
+        const built = buildMultiTokenFtsSearchQuery({
+          memoryColumns: MEMORY_COLUMNS,
+          ftsQuery,
+          queryTokens,
+          tier,
+          filter,
+          limit: query.limit,
+        });
+        const res = await this.db
+          .prepare(built.sql)
+          .bind(...built.params)
+          .all<SqlRow>();
+        rows = res.results;
+      } else {
+        const whereClause = filter.sql
+          ? `memories_fts MATCH ? AND ${filter.sql}`
+          : "memories_fts MATCH ?";
+        const sql = `
+          SELECT
+            ${MEMORY_COLUMNS},
+            (${tier.sql}) AS scene_tier,
+            (MAX(0.0, -bm25(memories_fts)) + (m.priority / 100.0)) AS score
+          FROM memories_fts
+          JOIN memories m ON m.row_id = memories_fts.rowid
+          WHERE ${whereClause}
+          ORDER BY scene_tier ASC, score DESC, m.created_at DESC, m.id ASC
+          LIMIT ?
+        `;
+        const params: SqlParam[] = [
+          ...tier.params,
+          ftsQuery,
+          ...filter.params,
+          query.limit,
+        ];
+        const res = await this.db
+          .prepare(sql)
           .bind(...params)
           .all<SqlRow>();
-
-        const merged = new Map<string, SqlRow>();
-        for (const row of sceneFirst.results) {
-          merged.set(String(row.id), row);
-        }
-        for (const row of scoreFirst.results) {
-          const id = String(row.id);
-          if (!merged.has(id)) {
-            merged.set(id, row);
-          }
-        }
-        rows = Array.from(merged.values());
+        rows = res.results;
       }
 
       if (rows.length > 0) {
@@ -501,9 +498,8 @@ export class D1Adapter implements StorageAdapter {
     id: string,
     patch: UpdateMemoryRecord,
   ): Promise<Memory | null> {
-    const existing = await this.getMemoryById(id);
-    if (!existing) {
-      return null;
+    if (typeof patch.superseded_by === "string" && patch.superseded_by === id) {
+      throw new InvalidSupersedeError("A memory cannot supersede itself");
     }
 
     const assignments: string[] = [];
@@ -539,23 +535,65 @@ export class D1Adapter implements StorageAdapter {
     }
 
     assignments.push("updated_at = ?");
-    params.push(patch.updated_at, id);
+    params.push(patch.updated_at);
 
     try {
-      await this.db
-        .prepare(`UPDATE memories SET ${assignments.join(", ")} WHERE id = ?`)
-        .bind(...params)
-        .run();
+      if (typeof patch.superseded_by === "string") {
+        // Atomically enforce that the replacement target is active in the exact same
+        // D1 batch transaction as the UPDATE so concurrent writes cannot create cycles.
+        const [updateRes, selfRes, targetRes] = await this.db.batch<SqlRow>([
+          this.db
+            .prepare(
+              `UPDATE memories
+               SET ${assignments.join(", ")}
+               WHERE id = ?
+                 AND EXISTS (
+                   SELECT 1 FROM memories target
+                   WHERE target.id = ?
+                     AND target.id <> memories.id
+                     AND target.superseded_by IS NULL
+                 )
+               RETURNING ${MEMORY_RETURNING_COLUMNS}`,
+            )
+            .bind(...params, id, patch.superseded_by),
+          this.db.prepare("SELECT id FROM memories WHERE id = ?").bind(id),
+          this.db
+            .prepare("SELECT id, superseded_by FROM memories WHERE id = ?")
+            .bind(patch.superseded_by),
+        ]);
+
+        const updatedRow = updateRes?.results[0];
+        if (updatedRow) {
+          return mapMemoryRow(updatedRow);
+        }
+        if ((selfRes?.results.length ?? 0) === 0) {
+          return null;
+        }
+        if ((targetRes?.results.length ?? 0) === 0) {
+          throw new MemoryNotFoundError();
+        }
+        throw new InvalidSupersedeError(
+          "Replacement memory is already superseded and cannot supersede another memory",
+        );
+      }
+
+      const res = await this.db
+        .prepare(
+          `UPDATE memories SET ${assignments.join(", ")} WHERE id = ? RETURNING ${MEMORY_RETURNING_COLUMNS}`,
+        )
+        .bind(...params, id)
+        .all<SqlRow>();
+      const updatedRow = res.results[0];
+      return updatedRow ? mapMemoryRow(updatedRow) : null;
     } catch (err) {
       if (isDuplicateMemoryConstraintError(err)) {
-        const targetScene = patch.scene ?? existing.scene;
-        const targetHash = patch.content_hash ?? existing.content_hash;
+        const existing = await this.getMemoryById(id);
+        const targetScene = patch.scene ?? existing?.scene ?? "";
+        const targetHash = patch.content_hash ?? existing?.content_hash ?? "";
         throw new DuplicateMemoryError(targetScene, targetHash);
       }
       throw err;
     }
-
-    return this.getMemoryById(id);
   }
 
   async deleteMemory(id: string): Promise<boolean> {
@@ -595,12 +633,8 @@ export class D1Adapter implements StorageAdapter {
         .prepare("SELECT COUNT(*) AS total FROM memories WHERE scene_key = ?")
         .bind(targetKey),
       this.db
-        .prepare(
-          `UPDATE memories
-           SET superseded_by = NULL
-           WHERE superseded_by IN (SELECT id FROM memories WHERE scene_key = ?)`,
-        )
-        .bind(targetKey),
+        .prepare(RELINK_SUPERSEDED_BEFORE_SCENE_CLEAR_SQL)
+        .bind(targetKey, targetKey, targetKey, targetKey, targetKey),
       this.db
         .prepare("DELETE FROM memories WHERE scene_key = ?")
         .bind(targetKey),

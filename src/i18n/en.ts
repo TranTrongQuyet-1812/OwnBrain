@@ -157,6 +157,8 @@ export const en = {
   migrateTencentMappedTypes: "Mapped legacy types: {mappings}",
   migrateTencentBlockedHeader:
     "Blocked record IDs (never imported; content omitted for safety):",
+  migrateTencentSameSourceTarget:
+    "Refusing to migrate: target database ({path}) points to the same file as the source database. Choose a separate target path with --db or OWNBRAIN_DB_PATH.",
 } as const;
 
 export type MessageKey = keyof typeof en;

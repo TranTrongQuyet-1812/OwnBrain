@@ -160,4 +160,6 @@ export const vi: Messages = {
   migrateTencentMappedTypes: "Các loại ký ức cũ đã ánh xạ: {mappings}",
   migrateTencentBlockedHeader:
     "Danh sách ID bản ghi bị chặn (không nhập; ẩn nội dung để đảm bảo an toàn):",
+  migrateTencentSameSourceTarget:
+    "Từ chối chuyển dữ liệu: file DB đích ({path}) trùng với chính DB nguồn. Hãy chọn một đường dẫn đích khác bằng --db hoặc OWNBRAIN_DB_PATH.",
 };

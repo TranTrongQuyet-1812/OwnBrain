@@ -245,4 +245,126 @@ describe("P2-03 WAL-safe SQLite backup, rotation, and restore", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("OB-06: keeps the newest backup on same-second collisions (keep=1, keep=2, next-second rollover, unrelated files)", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "ownbrain-backup-ob06-"));
+    const dbPath = join(tempDir, "brain.db");
+    const outKeep1 = join(tempDir, "keep1");
+    const outKeep2 = join(tempDir, "keep2");
+
+    try {
+      const adapter = new SQLiteAdapter(dbPath);
+      await adapter.init();
+      try {
+        const auth = createLocalStdioAuthContext();
+        const sameSecond = new Date("2026-12-13T12:00:00.000Z");
+        const nextSecond = new Date("2026-12-13T12:00:01.000Z");
+
+        // 1. Exact OB-06 repro: two backups at identical `now` with keep=1
+        await rememberTool(
+          { adapter, auth, now: () => sameSecond },
+          { content: "OB-06 record one", type: "fact", scene: "Backup" },
+        );
+        const first = await createBackup({
+          dbPath,
+          outDir: outKeep1,
+          keep: 1,
+          now: sameSecond,
+        });
+        writeFileSync(join(outKeep1, "unrelated.txt"), "keep-me", "utf8");
+
+        const secondMem = await rememberTool(
+          { adapter, auth, now: () => sameSecond },
+          { content: "OB-06 record two newest", type: "fact", scene: "Backup" },
+        );
+        const second = await createBackup({
+          dbPath,
+          outDir: outKeep1,
+          keep: 1,
+          now: sameSecond,
+        });
+
+        expect(second.prunedCount).toBe(1);
+        expect(existsSync(second.backupPath)).toBe(true);
+        expect(existsSync(first.backupPath)).toBe(false);
+        expect(existsSync(join(outKeep1, "unrelated.txt"))).toBe(true);
+
+        // Verify restored DB from returned `second.backupPath` contains the newest record!
+        const restored = new SQLiteAdapter(second.backupPath);
+        await restored.init();
+        try {
+          expect(await restored.getMemoryById(secondMem.id)).not.toBeNull();
+        } finally {
+          await restored.close();
+        }
+
+        // Third backup in the exact same second with keep=1 must advance suffix (-02),
+        // not reuse the pruned base slot, and preserve the third record.
+        const thirdMem = await rememberTool(
+          { adapter, auth, now: () => sameSecond },
+          { content: "OB-06 record three even newer", type: "fact", scene: "Backup" },
+        );
+        const third = await createBackup({
+          dbPath,
+          outDir: outKeep1,
+          keep: 1,
+          now: sameSecond,
+        });
+        expect(third.prunedCount).toBe(1);
+        expect(existsSync(third.backupPath)).toBe(true);
+        expect(existsSync(second.backupPath)).toBe(false);
+        const restored3 = new SQLiteAdapter(third.backupPath);
+        await restored3.init();
+        try {
+          expect(await restored3.getMemoryById(thirdMem.id)).not.toBeNull();
+        } finally {
+          await restored3.close();
+        }
+
+        // 2. Multi-backup burst in same second + next-second rollover with keep=2
+        mkdirSync(outKeep2, { recursive: true });
+        writeFileSync(join(outKeep2, "manual-copy.db"), "unrelated", "utf8");
+
+        const b0 = await createBackup({
+          dbPath,
+          outDir: outKeep2,
+          keep: 2,
+          now: sameSecond,
+        });
+        const b1 = await createBackup({
+          dbPath,
+          outDir: outKeep2,
+          keep: 2,
+          now: sameSecond,
+        });
+        const b2 = await createBackup({
+          dbPath,
+          outDir: outKeep2,
+          keep: 2,
+          now: sameSecond,
+        });
+        expect(b2.prunedCount).toBe(1);
+        expect(existsSync(b0.backupPath)).toBe(false);
+        expect(existsSync(b1.backupPath)).toBe(true);
+        expect(existsSync(b2.backupPath)).toBe(true);
+
+        // Next second rolls over cleanly: keeps b2 (sameSecond -02) and b3 (nextSecond), prunes b1 (-01)
+        const b3 = await createBackup({
+          dbPath,
+          outDir: outKeep2,
+          keep: 2,
+          now: nextSecond,
+        });
+        expect(b3.prunedCount).toBe(1);
+        expect(existsSync(b1.backupPath)).toBe(false);
+        expect(existsSync(b2.backupPath)).toBe(true);
+        expect(existsSync(b3.backupPath)).toBe(true);
+        expect(existsSync(join(outKeep2, "manual-copy.db"))).toBe(true);
+      } finally {
+        await adapter.close();
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

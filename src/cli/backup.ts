@@ -16,7 +16,32 @@ import { reportParseArgsError } from "./args-helper.js";
 import { resolveDbPath, type CliIo } from "./token.js";
 
 export const DEFAULT_BACKUP_KEEP = 14;
-const BACKUP_FILE_PATTERN = /^ownbrain-backup-\d{8}-\d{6}(?:-\d{2})?\.db$/;
+const BACKUP_FILE_PATTERN = /^ownbrain-backup-(\d{8}-\d{6})(?:-(\d+))?\.db$/;
+
+function parseBackupFileName(
+  fileName: string,
+): { stamp: string; suffix: number } | null {
+  const match = BACKUP_FILE_PATTERN.exec(fileName);
+  if (!match) {
+    return null;
+  }
+  return {
+    stamp: match[1]!,
+    suffix: match[2] !== undefined ? Number.parseInt(match[2], 10) : 0,
+  };
+}
+
+function compareBackupFileNames(a: string, b: string): number {
+  const parsedA = parseBackupFileName(a);
+  const parsedB = parseBackupFileName(b);
+  if (!parsedA || !parsedB) {
+    return a.localeCompare(b);
+  }
+  if (parsedA.stamp !== parsedB.stamp) {
+    return parsedA.stamp.localeCompare(parsedB.stamp);
+  }
+  return parsedA.suffix - parsedB.suffix;
+}
 
 export interface CreateBackupOptions {
   dbPath: string;
@@ -49,20 +74,26 @@ function formatUtcStamp(date: Date): string {
 
 function chooseBackupPath(outDir: string, now: Date): string {
   const stamp = formatUtcStamp(now);
-  const base = join(outDir, `ownbrain-backup-${stamp}.db`);
-  if (!existsSync(base)) {
-    return base;
-  }
-  for (let suffix = 1; suffix <= 99; suffix++) {
-    const candidate = join(
-      outDir,
-      `ownbrain-backup-${stamp}-${String(suffix).padStart(2, "0")}.db`,
-    );
-    if (!existsSync(candidate)) {
-      return candidate;
+  // Advance strictly past the highest existing same-second suffix so repeated backups
+  // within the same second (even with keep=1) never reuse an older slot name.
+  let maxSuffix = -1;
+  for (const name of readdirSync(outDir)) {
+    const parsed = parseBackupFileName(name);
+    if (parsed && parsed.stamp === stamp && parsed.suffix > maxSuffix) {
+      maxSuffix = parsed.suffix;
     }
   }
-  throw new Error("Too many backups created within the same second");
+  if (maxSuffix < 0) {
+    return join(outDir, `ownbrain-backup-${stamp}.db`);
+  }
+  const nextSuffix = maxSuffix + 1;
+  if (nextSuffix > 99) {
+    throw new Error("Too many backups created within the same second");
+  }
+  return join(
+    outDir,
+    `ownbrain-backup-${stamp}-${String(nextSuffix).padStart(2, "0")}.db`,
+  );
 }
 
 /**
@@ -115,10 +146,10 @@ export async function createBackup(
     rmSync(stageDir, { recursive: true, force: true });
   }
 
-  // Rotate oldest OwnBrain backup files only; never delete unrelated files.
+  // Rotate oldest OwnBrain backup files only; sort by UTC timestamp then numeric same-second suffix.
   const existingBackups = readdirSync(options.outDir)
     .filter((name) => BACKUP_FILE_PATTERN.test(name))
-    .sort();
+    .sort(compareBackupFileNames);
 
   let prunedCount = 0;
   if (existingBackups.length > keep) {

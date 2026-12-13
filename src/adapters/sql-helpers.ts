@@ -30,6 +30,68 @@ export interface MemoryFilterOptions {
 }
 
 const FTS_TOKEN_PATTERN = /[\p{L}\p{N}]+/gu;
+// Keeps total SQL bind parameters well below Cloudflare D1's 100-parameter limit
+// (64 token checks + 1 OR query + <=2 scene tier + <=4 filters + 1 LIMIT = <=72 params).
+const MAX_SQL_TOKEN_BRANCHES = 64;
+
+/**
+ * Builds a single exact-ranking FTS5 query for multi-token searches (`>= 2` tokens)
+ * that computes distinct matched query token count in SQL BEFORE `LIMIT` via
+ * uncorrelated FTS5 `IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?)`
+ * checks (zero `UNION ALL` compound SELECTs, zero extra JOIN tables, well under D1's
+ * 100-bind-parameter and compound-SELECT limits).
+ *
+ * Works identically on SQLite and Cloudflare D1 with zero candidate-cutoff truncation,
+ * guaranteeing that top-K is always a strict prefix of top-(K+M) regardless of dataset size.
+ */
+export function buildMultiTokenFtsSearchQuery(options: {
+  memoryColumns: string;
+  ftsQuery: string;
+  queryTokens: readonly string[];
+  tier: { sql: string; params: SqlParam[] };
+  filter: { sql: string; params: SqlParam[] };
+  limit: number;
+}): { sql: string; params: SqlParam[] } {
+  const { memoryColumns, ftsQuery, queryTokens, tier, filter, limit } = options;
+  const sqlTokens = queryTokens.slice(0, MAX_SQL_TOKEN_BRANCHES);
+  const matchedCountExpr = sqlTokens
+    .map(
+      () =>
+        "(CASE WHEN fc.row_id IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?) THEN 1 ELSE 0 END)",
+    )
+    .join(" + ");
+  const whereSql = filter.sql ? `WHERE ${filter.sql}` : "";
+
+  const sql = `
+    WITH fts_candidates AS (
+      SELECT
+        memories_fts.rowid AS row_id,
+        MAX(0.0, -bm25(memories_fts)) AS bm25_score
+      FROM memories_fts
+      WHERE memories_fts MATCH ?
+    )
+    SELECT
+      ${memoryColumns},
+      (${tier.sql}) AS scene_tier,
+      (fc.bm25_score + (m.priority / 100.0)) AS score,
+      (${matchedCountExpr}) AS matched_count
+    FROM fts_candidates fc
+    JOIN memories m ON m.row_id = fc.row_id
+    ${whereSql}
+    ORDER BY matched_count DESC, scene_tier ASC, score DESC, m.created_at DESC, m.id ASC
+    LIMIT ?
+  `;
+
+  const params: SqlParam[] = [
+    ftsQuery,
+    ...tier.params,
+    ...sqlTokens.map((token) => `"${token}"`),
+    ...filter.params,
+    limit,
+  ];
+
+  return { sql, params };
+}
 
 /**
  * Escapes `\`, `%`, and `_` for parameterized `LIKE ? ESCAPE '\'` queries so
@@ -288,6 +350,49 @@ export function rankSearchRows(
     score,
   }));
 }
+
+/**
+ * Atomically relinks surviving memories whose `superseded_by` points into a scene
+ * being cleared (`scene_key = ?`) onto the first surviving replacement further down
+ * the chain (or `NULL` if the chain terminates inside the cleared scene or would loop).
+ * Requires binding `targetSceneKey` 5 times in order.
+ */
+export const RELINK_SUPERSEDED_BEFORE_SCENE_CLEAR_SQL = `
+  WITH RECURSIVE resolved(start_id, target_id, visited) AS (
+    SELECT
+      m.id AS start_id,
+      m.superseded_by AS target_id,
+      ',' || m.id || ',' AS visited
+    FROM memories m
+    WHERE m.scene_key = ?
+    UNION ALL
+    SELECT
+      r.start_id,
+      next_m.superseded_by AS target_id,
+      r.visited || next_m.id || ','
+    FROM resolved r
+    JOIN memories next_m ON next_m.id = r.target_id
+    WHERE next_m.scene_key = ?
+      AND INSTR(r.visited, ',' || next_m.id || ',') = 0
+  ),
+  final_target AS (
+    SELECT
+      r.start_id,
+      CASE WHEN next_m.id IS NULL THEN NULL ELSE r.target_id END AS target_id
+    FROM resolved r
+    LEFT JOIN memories next_m ON next_m.id = r.target_id
+    WHERE r.target_id IS NULL
+       OR next_m.id IS NULL
+       OR next_m.scene_key <> ?
+  )
+  UPDATE memories
+  SET superseded_by = CASE
+    WHEN (SELECT ft.target_id FROM final_target ft WHERE ft.start_id = memories.superseded_by) = memories.id THEN NULL
+    ELSE (SELECT ft.target_id FROM final_target ft WHERE ft.start_id = memories.superseded_by)
+  END
+  WHERE scene_key <> ?
+    AND superseded_by IN (SELECT id FROM memories WHERE scene_key = ?)
+`;
 
 export function isDuplicateMemoryConstraintError(err: unknown): boolean {
   if (!(err instanceof Error)) {

@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import { getDefaultDbPath, SQLiteAdapter } from "../adapters/sqlite.js";
@@ -310,6 +310,69 @@ function readLegacyL1Rows(sourcePath: string): LegacyL1Row[] {
   }
 }
 
+function normalizePathForCompare(filePath: string): string {
+  const resolved = resolve(filePath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isSameFilePath(sourcePath: string, targetPath: string): boolean {
+  if (
+    normalizePathForCompare(sourcePath) === normalizePathForCompare(targetPath)
+  ) {
+    return true;
+  }
+
+  let sourceReal = sourcePath;
+  try {
+    sourceReal = realpathSync.native(sourcePath);
+  } catch {
+    // Fall back to resolved sourcePath if realpath is unavailable.
+  }
+
+  if (existsSync(targetPath)) {
+    try {
+      const targetReal = realpathSync.native(targetPath);
+      if (
+        normalizePathForCompare(sourceReal) ===
+        normalizePathForCompare(targetReal)
+      ) {
+        return true;
+      }
+    } catch {
+      // Continue to device/inode comparison below.
+    }
+
+    try {
+      const srcStat = statSync(sourcePath, { bigint: true });
+      const dstStat = statSync(targetPath, { bigint: true });
+      if (
+        srcStat.dev === dstStat.dev &&
+        srcStat.ino === dstStat.ino &&
+        srcStat.ino !== 0n
+      ) {
+        return true;
+      }
+    } catch {
+      // Ignore stat errors on filesystems without stable inode support.
+    }
+  } else {
+    try {
+      const parentReal = realpathSync.native(dirname(targetPath));
+      const canonicalTarget = join(parentReal, basename(targetPath));
+      if (
+        normalizePathForCompare(sourceReal) ===
+        normalizePathForCompare(canonicalTarget)
+      ) {
+        return true;
+      }
+    } catch {
+      // Parent directory does not exist yet.
+    }
+  }
+
+  return false;
+}
+
 /**
  * Migrates `l1_records` from a legacy Tencent Memory `vectors.db` into OwnBrain SQLite.
  * Opens the source DB strictly read-only; in `dryRun` mode, never writes to or creates the target DB.
@@ -323,6 +386,9 @@ export async function migrateTencentDatabase(
 
   if (!existsSync(sourcePath)) {
     throw new Error(`SOURCE_NOT_FOUND:${sourcePath}`);
+  }
+  if (isSameFilePath(sourcePath, targetDbPath)) {
+    throw new Error(`SAME_SOURCE_AND_TARGET:${targetDbPath}`);
   }
 
   const rows = readLegacyL1Rows(sourcePath);
@@ -638,6 +704,12 @@ export async function runMigrateTencentCommand(
       deps.io.stderr(
         `${formatMessage(deps.messages.migrateTencentSourceNotFound, {
           path: raw.slice("SOURCE_NOT_FOUND:".length),
+        })}\n`,
+      );
+    } else if (raw.startsWith("SAME_SOURCE_AND_TARGET:")) {
+      deps.io.stderr(
+        `${formatMessage(deps.messages.migrateTencentSameSourceTarget, {
+          path: raw.slice("SAME_SOURCE_AND_TARGET:".length),
         })}\n`,
       );
     } else {

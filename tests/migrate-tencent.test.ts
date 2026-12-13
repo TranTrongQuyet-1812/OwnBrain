@@ -1,13 +1,15 @@
 import { createHash } from "node:crypto";
 import {
   existsSync,
+  linkSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { SQLiteAdapter } from "../src/adapters/sqlite.js";
@@ -627,6 +629,129 @@ describe("P2-01 migrate-tencent CLI", () => {
       );
       expect(secretCode).toBe(1);
       expect(secretErr).not.toContain(secretTarget);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("OB-02: refuses to migrate when target DB points to the same file as source (exact, relative, env, hardlink/symlink) without modifying source", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "ownbrain-migrate-ob02-"));
+    const sourceDb = join(tempDir, "vectors.db");
+
+    try {
+      createSyntheticTencentDb(sourceDb);
+      const beforeHash = sha256File(sourceDb);
+
+      const assertSourceUntouched = () => {
+        expect(sha256File(sourceDb)).toBe(beforeHash);
+        const checkDb = new DatabaseSync(sourceDb, { readOnly: true });
+        try {
+          const tables = checkDb
+            .prepare(
+              "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+            )
+            .all() as Array<{ name: string }>;
+          expect(tables.map((t) => t.name)).toEqual(["l1_records"]);
+          const countRow = checkDb
+            .prepare("SELECT COUNT(*) AS cnt FROM l1_records")
+            .get() as { cnt: number };
+          expect(countRow.cnt).toBe(8);
+        } finally {
+          checkDb.close();
+        }
+      };
+
+      // 1. Exact same path via --db (English + Vietnamese error output)
+      let errEn = "";
+      const sameExactCode = await runCli(
+        ["migrate-tencent", sourceDb, "--db", sourceDb],
+        {
+          io: { stdout: () => {}, stderr: (c) => { errEn += c; } },
+          env: { OWNBRAIN_LANG: "en" },
+        },
+      );
+      expect(sameExactCode).toBe(1);
+      expect(errEn.toLowerCase()).toMatch(/same|source|target/);
+      assertSourceUntouched();
+
+      let errVi = "";
+      const sameViCode = await runCli(
+        ["migrate-tencent", sourceDb, "--db", sourceDb],
+        {
+          io: { stdout: () => {}, stderr: (c) => { errVi += c; } },
+          env: { OWNBRAIN_LANG: "vi" },
+        },
+      );
+      expect(sameViCode).toBe(1);
+      expect(errVi.length).toBeGreaterThan(0);
+      assertSourceUntouched();
+
+      // 2. Relative / non-normalized path pointing to the same file
+      const dotAlias = join(dirname(sourceDb), ".", basename(sourceDb));
+      const relSource = relative(process.cwd(), sourceDb);
+      const sameRelCode = await runCli(
+        ["migrate-tencent", relSource, "--db", dotAlias],
+        {
+          io: { stdout: () => {}, stderr: () => {} },
+          env: { OWNBRAIN_LANG: "en" },
+        },
+      );
+      expect(sameRelCode).toBe(1);
+      assertSourceUntouched();
+
+      // 3. Target taken from OWNBRAIN_DB_PATH environment variable
+      const sameEnvCode = await runCli(["migrate-tencent", sourceDb], {
+        io: { stdout: () => {}, stderr: () => {} },
+        env: { OWNBRAIN_LANG: "en", OWNBRAIN_DB_PATH: sourceDb },
+      });
+      expect(sameEnvCode).toBe(1);
+      assertSourceUntouched();
+
+      // 4. Hardlink pointing to the exact same underlying inode/file
+      const hardlinkPath = join(tempDir, "vectors-hardlink.db");
+      linkSync(sourceDb, hardlinkPath);
+      const hardlinkCode = await runCli(
+        ["migrate-tencent", sourceDb, "--db", hardlinkPath],
+        {
+          io: { stdout: () => {}, stderr: () => {} },
+          env: { OWNBRAIN_LANG: "en" },
+        },
+      );
+      expect(hardlinkCode).toBe(1);
+      assertSourceUntouched();
+
+      // 5. Symlink pointing to the same file (when OS allows creating symlinks)
+      const symlinkPath = join(tempDir, "vectors-symlink.db");
+      let symlinkCreated = false;
+      try {
+        symlinkSync(sourceDb, symlinkPath);
+        symlinkCreated = true;
+      } catch {
+        // Windows without Developer Mode/admin may reject symlink creation; hardlink above covers same-inode detection.
+      }
+      if (symlinkCreated) {
+        const symlinkCode = await runCli(
+          ["migrate-tencent", sourceDb, "--db", symlinkPath],
+          {
+            io: { stdout: () => {}, stderr: () => {} },
+            env: { OWNBRAIN_LANG: "en" },
+          },
+        );
+        expect(symlinkCode).toBe(1);
+        assertSourceUntouched();
+      }
+
+      // 6. Distinct target DB still succeeds cleanly and reconciles counts
+      const distinctTarget = join(tempDir, "ownbrain-target.db");
+      const okCode = await runCli(
+        ["migrate-tencent", sourceDb, "--db", distinctTarget],
+        {
+          io: { stdout: () => {}, stderr: () => {} },
+          env: { OWNBRAIN_LANG: "en" },
+        },
+      );
+      expect(okCode).toBe(0);
+      assertSourceUntouched();
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

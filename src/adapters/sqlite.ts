@@ -5,6 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import {
   canonicalizeScene,
   DuplicateMemoryError,
+  InvalidSupersedeError,
+  MemoryNotFoundError,
   type BatchCreateMemoriesResult,
   type CreateDeviceTokenRecord,
   type CreateMemoryRecord,
@@ -23,6 +25,7 @@ import {
 import {
   buildFtsMatchQuery,
   buildMemoryFilterClause,
+  buildMultiTokenFtsSearchQuery,
   buildSceneTierExpression,
   extractSearchTokens,
   isDuplicateMemoryConstraintError,
@@ -30,6 +33,7 @@ import {
   mapTokenRow,
   mapWebSessionRow,
   rankSearchRows,
+  RELINK_SUPERSEDED_BEFORE_SCENE_CLEAR_SQL,
   type SqlParam,
   type SqlRow,
 } from "./sql-helpers.js";
@@ -423,59 +427,39 @@ export class SQLiteAdapter implements StorageAdapter {
     const ftsQuery = buildFtsMatchQuery(trimmedQuery);
 
     if (ftsQuery !== null) {
-      const whereClause = filter.sql
-        ? `memories_fts MATCH ? AND ${filter.sql}`
-        : "memories_fts MATCH ?";
-
-      // For multi-token queries, fetch two candidate pools and merge by id:
-      //  1. Scene-prioritized pool (currentScene -> General -> others) so high-cardinality
-      //     matches in other scenes never cut off a strong match in currentScene/General.
-      //  2. Global BM25 score pool so strong multi-keyword matches in other scenes are
-      //     never crowded out by weak 1-word hits in currentScene.
-      const isMultiToken = queryTokens.length >= 2;
-      const candidateLimit = isMultiToken
-        ? Math.max(query.limit * 8, 50)
-        : query.limit;
-
-      const buildQuerySql = (orderBy: string) => `
-        SELECT
-          ${MEMORY_COLUMNS},
-          (${tier.sql}) AS scene_tier,
-          (MAX(0.0, -bm25(memories_fts)) + (m.priority / 100.0)) AS score
-        FROM memories_fts
-        JOIN memories m ON m.row_id = memories_fts.rowid
-        WHERE ${whereClause}
-        ORDER BY ${orderBy}, m.created_at DESC, m.id ASC
-        LIMIT ?
-      `;
-
-      const params: SqlParam[] = [
-        ...tier.params,
-        ftsQuery,
-        ...filter.params,
-        candidateLimit,
-      ];
-
-      const sceneFirstRows = db
-        .prepare(buildQuerySql("scene_tier ASC, score DESC"))
-        .all(...params) as SqlRow[];
-
-      let rows: SqlRow[] = sceneFirstRows;
-      if (isMultiToken) {
-        const scoreFirstRows = db
-          .prepare(buildQuerySql("score DESC, scene_tier ASC"))
-          .all(...params) as SqlRow[];
-        const merged = new Map<string, SqlRow>();
-        for (const row of sceneFirstRows) {
-          merged.set(String(row.id), row);
-        }
-        for (const row of scoreFirstRows) {
-          const id = String(row.id);
-          if (!merged.has(id)) {
-            merged.set(id, row);
-          }
-        }
-        rows = Array.from(merged.values());
+      let rows: SqlRow[];
+      if (queryTokens.length >= 2) {
+        const built = buildMultiTokenFtsSearchQuery({
+          memoryColumns: MEMORY_COLUMNS,
+          ftsQuery,
+          queryTokens,
+          tier,
+          filter,
+          limit: query.limit,
+        });
+        rows = db.prepare(built.sql).all(...built.params) as SqlRow[];
+      } else {
+        const whereClause = filter.sql
+          ? `memories_fts MATCH ? AND ${filter.sql}`
+          : "memories_fts MATCH ?";
+        const sql = `
+          SELECT
+            ${MEMORY_COLUMNS},
+            (${tier.sql}) AS scene_tier,
+            (MAX(0.0, -bm25(memories_fts)) + (m.priority / 100.0)) AS score
+          FROM memories_fts
+          JOIN memories m ON m.row_id = memories_fts.rowid
+          WHERE ${whereClause}
+          ORDER BY scene_tier ASC, score DESC, m.created_at DESC, m.id ASC
+          LIMIT ?
+        `;
+        const params: SqlParam[] = [
+          ...tier.params,
+          ftsQuery,
+          ...filter.params,
+          query.limit,
+        ];
+        rows = db.prepare(sql).all(...params) as SqlRow[];
       }
 
       if (rows.length > 0) {
@@ -568,61 +552,112 @@ export class SQLiteAdapter implements StorageAdapter {
     id: string,
     patch: UpdateMemoryRecord,
   ): Promise<Memory | null> {
+    if (typeof patch.superseded_by === "string" && patch.superseded_by === id) {
+      throw new InvalidSupersedeError("A memory cannot supersede itself");
+    }
+
     const db = this.requireDb();
-    const existing = await this.getMemoryById(id);
-    if (!existing) {
-      return null;
-    }
-
-    const assignments: string[] = [];
-    const params: SqlParam[] = [];
-
-    if (patch.content !== undefined) {
-      assignments.push(
-        "content = ?",
-        "content_normalized = ?",
-        "content_hash = ?",
-      );
-      params.push(
-        patch.content,
-        patch.content_normalized,
-        patch.content_hash,
-      );
-    }
-    if (patch.type !== undefined) {
-      assignments.push("type = ?");
-      params.push(patch.type);
-    }
-    if (patch.scene !== undefined) {
-      assignments.push("scene = ?", "scene_key = ?");
-      params.push(patch.scene, canonicalizeScene(patch.scene));
-    }
-    if (patch.priority !== undefined) {
-      assignments.push("priority = ?");
-      params.push(patch.priority);
-    }
-    if (patch.superseded_by !== undefined) {
-      assignments.push("superseded_by = ?");
-      params.push(patch.superseded_by);
-    }
-
-    assignments.push("updated_at = ?");
-    params.push(patch.updated_at, id);
-
+    let existing: Memory | null = null;
+    db.exec("BEGIN IMMEDIATE");
     try {
-      db.prepare(`UPDATE memories SET ${assignments.join(", ")} WHERE id = ?`).run(
-        ...params,
-      );
+      const existingRow = db
+        .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.id = ?`)
+        .get(id) as SqlRow | undefined;
+      if (!existingRow) {
+        db.exec("COMMIT");
+        return null;
+      }
+      existing = mapMemoryRow(existingRow);
+
+      const assignments: string[] = [];
+      const params: SqlParam[] = [];
+
+      if (patch.content !== undefined) {
+        assignments.push(
+          "content = ?",
+          "content_normalized = ?",
+          "content_hash = ?",
+        );
+        params.push(
+          patch.content,
+          patch.content_normalized,
+          patch.content_hash,
+        );
+      }
+      if (patch.type !== undefined) {
+        assignments.push("type = ?");
+        params.push(patch.type);
+      }
+      if (patch.scene !== undefined) {
+        assignments.push("scene = ?", "scene_key = ?");
+        params.push(patch.scene, canonicalizeScene(patch.scene));
+      }
+      if (patch.priority !== undefined) {
+        assignments.push("priority = ?");
+        params.push(patch.priority);
+      }
+      if (patch.superseded_by !== undefined) {
+        assignments.push("superseded_by = ?");
+        params.push(patch.superseded_by);
+      }
+
+      assignments.push("updated_at = ?");
+      params.push(patch.updated_at);
+
+      if (typeof patch.superseded_by === "string") {
+        // Enforce replacement activity atomically inside the write transaction so
+        // concurrent updates (e.g. A -> B and B -> A) can never create a cycle.
+        const info = db
+          .prepare(
+            `UPDATE memories
+             SET ${assignments.join(", ")}
+             WHERE id = ?
+               AND EXISTS (
+                 SELECT 1 FROM memories target
+                 WHERE target.id = ?
+                   AND target.id <> memories.id
+                   AND target.superseded_by IS NULL
+               )`,
+          )
+          .run(...params, id, patch.superseded_by);
+
+        if (Number(info.changes) === 0) {
+          const targetRow = db
+            .prepare("SELECT id, superseded_by FROM memories WHERE id = ?")
+            .get(patch.superseded_by) as SqlRow | undefined;
+          db.exec("COMMIT");
+          if (!targetRow) {
+            throw new MemoryNotFoundError();
+          }
+          throw new InvalidSupersedeError(
+            "Replacement memory is already superseded and cannot supersede another memory",
+          );
+        }
+      } else {
+        db.prepare(`UPDATE memories SET ${assignments.join(", ")} WHERE id = ?`).run(
+          ...params,
+          id,
+        );
+      }
+
+      const updatedRow = db
+        .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.id = ?`)
+        .get(id) as SqlRow | undefined;
+      db.exec("COMMIT");
+      return updatedRow ? mapMemoryRow(updatedRow) : null;
     } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure when transaction is already closed.
+      }
       if (isDuplicateMemoryConstraintError(err)) {
-        const targetScene = patch.scene ?? existing.scene;
-        const targetHash = patch.content_hash ?? existing.content_hash;
+        const targetScene = patch.scene ?? existing?.scene ?? "";
+        const targetHash = patch.content_hash ?? existing?.content_hash ?? "";
         throw new DuplicateMemoryError(targetScene, targetHash);
       }
       throw err;
     }
-
-    return this.getMemoryById(id);
   }
 
   async deleteMemory(id: string): Promise<boolean> {
@@ -661,11 +696,13 @@ export class SQLiteAdapter implements StorageAdapter {
     const targetKey = canonicalizeScene(scene);
     db.exec("BEGIN IMMEDIATE");
     try {
-      db.prepare(
-        `UPDATE memories
-         SET superseded_by = NULL
-         WHERE superseded_by IN (SELECT id FROM memories WHERE scene_key = ?)`,
-      ).run(targetKey);
+      db.prepare(RELINK_SUPERSEDED_BEFORE_SCENE_CLEAR_SQL).run(
+        targetKey,
+        targetKey,
+        targetKey,
+        targetKey,
+        targetKey,
+      );
       const info = db
         .prepare("DELETE FROM memories WHERE scene_key = ?")
         .run(targetKey);

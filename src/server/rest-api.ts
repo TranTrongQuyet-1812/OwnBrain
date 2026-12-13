@@ -10,6 +10,7 @@ import {
   createDeviceToken,
   createTokenInputSchema,
   DuplicateMemoryError,
+  ExportConflictError,
   exportMemoryTool,
   forgetMemoryTool,
   getPersonaTool,
@@ -98,6 +99,9 @@ function mapCoreErrorToResponse(
     return jsonResponse(400, { error: err.message, code: err.code });
   }
   if (err instanceof DuplicateMemoryError) {
+    return jsonResponse(409, { error: err.message, code: err.code });
+  }
+  if (err instanceof ExportConflictError) {
     return jsonResponse(409, { error: err.message, code: err.code });
   }
   if (err instanceof MemoryNotFoundError) {

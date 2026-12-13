@@ -30,6 +30,22 @@ import {
 
 export const EXPORT_FORMAT_VERSION = 1 as const;
 const EXPORT_PAGE_SIZE = 1_000;
+const MAX_CONSISTENT_EXPORT_ATTEMPTS = 3;
+
+/**
+ * Thrown when multi-page scoped export detects concurrent insertions, deletions,
+ * or ordering shifts across pages and cannot obtain a consistent snapshot after retries.
+ */
+export class ExportConflictError extends Error {
+  readonly code = "EXPORT_CONFLICT";
+
+  constructor(
+    message = "Memories changed during multi-page export; please retry to obtain a consistent snapshot",
+  ) {
+    super(message);
+    this.name = "ExportConflictError";
+  }
+}
 
 export interface GetPersonaResult {
   items: MemoryView[];
@@ -68,31 +84,130 @@ export interface ClearMemoryResult {
   deleted: number;
 }
 
+function isStrictlyAfterInListOrder(prev: Memory, next: Memory): boolean {
+  if (next.created_at < prev.created_at) {
+    return true;
+  }
+  if (next.created_at > prev.created_at) {
+    return false;
+  }
+  return next.id > prev.id;
+}
+
 async function collectAllScopedMemories(
   ctx: ToolExecutionContext,
   allowedScenes: readonly string[],
   filters: { scene?: string; type?: Memory["type"]; includeSuperseded?: boolean },
 ): Promise<Memory[]> {
-  const all: Memory[] = [];
-  let offset = 0;
-
-  while (true) {
-    const page = await ctx.adapter.listMemories({
+  // Verify multi-page reads against concurrent inserts/deletes/shifts without changing
+  // the StorageAdapter contract: check total count, 1-row boundary overlap, unique IDs,
+  // strict list ordering, and a final head check; retry bounded times or throw ExportConflictError.
+  for (let attempt = 0; attempt < MAX_CONSISTENT_EXPORT_ATTEMPTS; attempt++) {
+    const firstPage = await ctx.adapter.listMemories({
       allowedScenes,
       scene: filters.scene,
       type: filters.type,
       includeSuperseded: filters.includeSuperseded,
       limit: EXPORT_PAGE_SIZE,
-      offset,
+      offset: 0,
     });
-    all.push(...page.items);
-    offset += page.items.length;
-    if (page.items.length < EXPORT_PAGE_SIZE || offset >= page.total) {
-      break;
+
+    const expectedTotal = firstPage.total;
+    if (expectedTotal === 0 && firstPage.items.length === 0) {
+      return [];
+    }
+
+    // Single-page snapshot: COUNT and SELECT ran in one atomic query/batch.
+    if (firstPage.items.length === expectedTotal) {
+      return firstPage.items;
+    }
+
+    if (
+      firstPage.items.length === 0 ||
+      firstPage.items.length > expectedTotal
+    ) {
+      continue;
+    }
+
+    const all: Memory[] = [...firstPage.items];
+    const seenIds = new Set<string>(all.map((m) => m.id));
+    const headItem = all[0]!;
+    let consistent = seenIds.size === all.length;
+
+    while (consistent && all.length < expectedTotal) {
+      const prevLast = all[all.length - 1]!;
+      const page = await ctx.adapter.listMemories({
+        allowedScenes,
+        scene: filters.scene,
+        type: filters.type,
+        includeSuperseded: filters.includeSuperseded,
+        limit: EXPORT_PAGE_SIZE + 1,
+        offset: all.length - 1,
+      });
+
+      if (page.total !== expectedTotal) {
+        consistent = false;
+        break;
+      }
+
+      const overlap = page.items[0];
+      if (
+        !overlap ||
+        overlap.id !== prevLast.id ||
+        overlap.updated_at !== prevLast.updated_at
+      ) {
+        consistent = false;
+        break;
+      }
+
+      let cursor = prevLast;
+      for (let i = 1; i < page.items.length; i++) {
+        const item = page.items[i]!;
+        if (seenIds.has(item.id) || !isStrictlyAfterInListOrder(cursor, item)) {
+          consistent = false;
+          break;
+        }
+        seenIds.add(item.id);
+        all.push(item);
+        cursor = item;
+      }
+
+      if (!consistent) {
+        break;
+      }
+
+      if (page.items.length < EXPORT_PAGE_SIZE + 1 && all.length !== expectedTotal) {
+        consistent = false;
+        break;
+      }
+    }
+
+    if (!consistent || all.length !== expectedTotal) {
+      continue;
+    }
+
+    // Re-verify the head row and total after the last page to catch equal-count
+    // top-of-list replacements (e.g. delete row #1 + insert newer row #0).
+    const headCheck = await ctx.adapter.listMemories({
+      allowedScenes,
+      scene: filters.scene,
+      type: filters.type,
+      includeSuperseded: filters.includeSuperseded,
+      limit: 1,
+      offset: 0,
+    });
+    const currentHead = headCheck.items[0];
+    if (
+      headCheck.total === expectedTotal &&
+      currentHead &&
+      currentHead.id === headItem.id &&
+      currentHead.updated_at === headItem.updated_at
+    ) {
+      return all;
     }
   }
 
-  return all;
+  throw new ExportConflictError();
 }
 
 function computeSafeBacktickFence(text: string): string {
@@ -459,16 +574,24 @@ export async function importMemoryTool(
   if (referencedSourceIds.size > 0) {
     // Batch-lookup all referenced in-batch items in a single json_each(?) query
     // so imports with 80+ superseded pairs stay well under D1's 50-query free-tier limit.
+    const referencedRecordIds = new Set<string>();
+    for (const refId of referencedSourceIds) {
+      const mapped = sourceIdMap.get(refId);
+      if (mapped !== undefined) {
+        referencedRecordIds.add(mapped);
+      }
+    }
+
     const referencedPairs: Array<{ scene: string; contentHash: string }> = [];
-    const pairKeyToSourceIds = new Map<string, string[]>();
+    const pairKeyToRecordIds = new Map<string, string[]>();
     for (const entry of pendingCandidates) {
-      if (entry.sourceId && referencedSourceIds.has(entry.sourceId)) {
+      if (referencedRecordIds.has(entry.record.id)) {
         const pairKey = `${canonicalizeScene(entry.record.scene)}\u0000${entry.record.content_hash}`;
-        const list = pairKeyToSourceIds.get(pairKey);
+        const list = pairKeyToRecordIds.get(pairKey);
         if (list) {
-          list.push(entry.sourceId);
+          list.push(entry.record.id);
         } else {
-          pairKeyToSourceIds.set(pairKey, [entry.sourceId]);
+          pairKeyToRecordIds.set(pairKey, [entry.record.id]);
           referencedPairs.push({
             scene: entry.record.scene,
             contentHash: entry.record.content_hash,
@@ -480,12 +603,23 @@ export async function importMemoryTool(
     if (referencedPairs.length > 0) {
       const existingMatches =
         await ctx.adapter.findMemoriesByHashes(referencedPairs);
+      const remappedRecordIds = new Map<string, string>();
       for (const existingInDb of existingMatches) {
         const pairKey = `${canonicalizeScene(existingInDb.scene)}\u0000${existingInDb.content_hash}`;
-        const mappedSources = pairKeyToSourceIds.get(pairKey);
-        if (mappedSources) {
-          for (const sourceId of mappedSources) {
-            sourceIdMap.set(sourceId, existingInDb.id);
+        const recordIds = pairKeyToRecordIds.get(pairKey);
+        if (recordIds) {
+          for (const recId of recordIds) {
+            if (!remappedRecordIds.has(recId) || existingInDb.superseded_by === null) {
+              remappedRecordIds.set(recId, existingInDb.id);
+            }
+          }
+        }
+      }
+      if (remappedRecordIds.size > 0) {
+        for (const [sourceId, mappedId] of sourceIdMap.entries()) {
+          const existingDbId = remappedRecordIds.get(mappedId);
+          if (existingDbId !== undefined) {
+            sourceIdMap.set(sourceId, existingDbId);
           }
         }
       }
@@ -544,7 +678,48 @@ export async function importMemoryTool(
     }
   }
 
-  const candidates: CreateMemoryRecord[] = pendingCandidates.map((entry) => ({
+  // Order candidates topologically (targets BEFORE dependents: depth 0 -> depth 1 -> ...)
+  // so chunked D1 imports never commit a superseded item before its replacement target exists.
+  // If an import is interrupted between chunks, retrying resolves already-committed targets
+  // via `findMemoriesByHashes` and links remaining dependents without orphaned IDs.
+  const depthMemo = new Map<string, number>();
+  const getDepth = (id: string): number => {
+    const cached = depthMemo.get(id);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const targetId = mappedNext.get(id) ?? null;
+    const depth =
+      targetId !== null && batchIds.has(targetId) ? 1 + getDepth(targetId) : 0;
+    depthMemo.set(id, depth);
+    return depth;
+  };
+
+  const referencedByBatch = new Set<string>();
+  for (const targetId of mappedNext.values()) {
+    if (targetId !== null && batchIds.has(targetId)) {
+      referencedByBatch.add(targetId);
+    }
+  }
+
+  const orderedEntries = pendingCandidates
+    .map((entry, originalIndex) => ({
+      entry,
+      originalIndex,
+      depth: getDepth(entry.record.id),
+      isReferenced: referencedByBatch.has(entry.record.id) ? 0 : 1,
+    }))
+    .sort((a, b) => {
+      if (a.depth !== b.depth) {
+        return a.depth - b.depth;
+      }
+      if (a.isReferenced !== b.isReferenced) {
+        return a.isReferenced - b.isReferenced;
+      }
+      return a.originalIndex - b.originalIndex;
+    });
+
+  const candidates: CreateMemoryRecord[] = orderedEntries.map(({ entry }) => ({
     ...entry.record,
     superseded_by: mappedNext.get(entry.record.id) ?? null,
   }));
