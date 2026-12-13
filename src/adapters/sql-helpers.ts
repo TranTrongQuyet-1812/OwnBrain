@@ -39,11 +39,6 @@ export interface SqlPreparedQuery {
   params: SqlParam[];
 }
 
-export interface ChunkedSearchCandidate {
-  id: string;
-  score: number;
-}
-
 /**
  * Builds a single exact-ranking FTS5 query for multi-token searches (`2 .. 64` tokens)
  * that computes distinct matched query token count in SQL BEFORE `LIMIT` via
@@ -107,15 +102,17 @@ export function buildMultiTokenFtsSearchQuery(options: {
  * (`> 64` unique tokens) so EVERY query token is counted BEFORE cutting at `limit` while
  * every individual SQL statement stays under Cloudflare D1's 100-bind-parameter limit.
  *
- * On D1 all returned statements execute atomically inside ONE `db.batch()` call.
+ * Includes all memory columns in `metaQuery` so ranking AND returned memory content are
+ * read from the exact same atomic transaction (`db.batch()` on D1, `BEGIN DEFERRED` on SQLite).
  */
 export function buildChunkedMultiTokenFtsQueries(options: {
+  memoryColumns: string;
   ftsQuery: string;
   queryTokens: readonly string[];
   tier: { sql: string; params: SqlParam[] };
   filter: { sql: string; params: SqlParam[] };
 }): { metaQuery: SqlPreparedQuery; chunkQueries: SqlPreparedQuery[] } {
-  const { ftsQuery, queryTokens, tier, filter } = options;
+  const { memoryColumns, ftsQuery, queryTokens, tier, filter } = options;
   const whereSql = filter.sql ? `WHERE ${filter.sql}` : "";
 
   const metaQuery: SqlPreparedQuery = {
@@ -129,8 +126,7 @@ export function buildChunkedMultiTokenFtsQueries(options: {
       )
       SELECT
         m.row_id AS row_id,
-        m.id AS id,
-        m.created_at AS created_at,
+        ${memoryColumns},
         (${tier.sql}) AS scene_tier,
         (fc.bm25_score + (m.priority / 100.0)) AS score
       FROM fts_candidates fc
@@ -175,14 +171,14 @@ export function buildChunkedMultiTokenFtsQueries(options: {
 }
 
 /**
- * Aggregates exact per-chunk matched token counts across all chunks and selects the
- * exact top-`limit` candidates in PLAN ranking order BEFORE fetching full memory rows.
+ * Aggregates exact per-chunk matched token counts across all chunks and returns the
+ * top-`limit` `MemorySearchResult`s directly from the same atomic snapshot.
  */
-export function selectTopChunkedCandidates(
+export function rankChunkedSearchRows(
   metaRows: readonly SqlRow[],
   chunkRowLists: readonly (readonly SqlRow[])[],
   limit: number,
-): ChunkedSearchCandidate[] {
+): MemorySearchResult[] {
   if (metaRows.length === 0 || limit <= 0) {
     return [];
   }
@@ -196,6 +192,7 @@ export function selectTopChunkedCandidates(
   }
 
   const ranked = metaRows.map((row) => ({
+    row,
     id: String(row.id),
     createdAt: String(row.created_at),
     sceneTier: Number(row.scene_tier),
@@ -219,7 +216,10 @@ export function selectTopChunkedCandidates(
     return a.id.localeCompare(b.id);
   });
 
-  return ranked.slice(0, limit).map(({ id, score }) => ({ id, score }));
+  return ranked.slice(0, limit).map(({ row, score }) => ({
+    memory: mapMemoryRow(row),
+    score,
+  }));
 }
 
 /**

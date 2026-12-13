@@ -34,9 +34,9 @@ import {
   mapTokenRow,
   mapWebSessionRow,
   MAX_SQL_TOKEN_BRANCHES,
+  rankChunkedSearchRows,
   rankSearchRows,
   RELINK_SUPERSEDED_BEFORE_SCENE_CLEAR_SQL,
-  selectTopChunkedCandidates,
   type SqlParam,
   type SqlRow,
 } from "./sql-helpers.js";
@@ -432,40 +432,21 @@ export class SQLiteAdapter implements StorageAdapter {
     if (ftsQuery !== null) {
       if (queryTokens.length > MAX_SQL_TOKEN_BRANCHES) {
         const { metaQuery, chunkQueries } = buildChunkedMultiTokenFtsQueries({
+          memoryColumns: MEMORY_COLUMNS,
           ftsQuery,
           queryTokens,
           tier,
           filter,
         });
-        let topCandidates: Array<{ id: string; score: number }> = [];
-        let memoriesById = new Map<string, Memory>();
+        let metaRows: SqlRow[] = [];
+        let chunkRowLists: SqlRow[][] = [];
         db.exec("BEGIN DEFERRED");
         try {
-          const metaRows = db.prepare(metaQuery.sql).all(...metaQuery.params) as SqlRow[];
+          metaRows = db.prepare(metaQuery.sql).all(...metaQuery.params) as SqlRow[];
           if (metaRows.length > 0) {
-            const chunkRowLists = chunkQueries.map(
+            chunkRowLists = chunkQueries.map(
               (q) => db.prepare(q.sql).all(...q.params) as SqlRow[],
             );
-            topCandidates = selectTopChunkedCandidates(
-              metaRows,
-              chunkRowLists,
-              query.limit,
-            );
-            if (topCandidates.length > 0) {
-              const idRows = db
-                .prepare(
-                  `SELECT ${MEMORY_COLUMNS}
-                   FROM memories m
-                   WHERE m.id IN (SELECT value FROM json_each(?))`,
-                )
-                .all(JSON.stringify(topCandidates.map((c) => c.id))) as SqlRow[];
-              memoriesById = new Map(
-                idRows.map((row) => {
-                  const mem = mapMemoryRow(row);
-                  return [mem.id, mem] as const;
-                }),
-              );
-            }
           }
           db.exec("COMMIT");
         } catch (err) {
@@ -476,13 +457,8 @@ export class SQLiteAdapter implements StorageAdapter {
           }
           throw err;
         }
-        if (topCandidates.length > 0) {
-          return topCandidates
-            .map((c) => {
-              const memory = memoriesById.get(c.id);
-              return memory ? { memory, score: c.score } : null;
-            })
-            .filter((item): item is MemorySearchResult => item !== null);
+        if (metaRows.length > 0) {
+          return rankChunkedSearchRows(metaRows, chunkRowLists, query.limit);
         }
       } else {
         let rows: SqlRow[];

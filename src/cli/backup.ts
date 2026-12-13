@@ -8,7 +8,7 @@ import {
   rmSync,
   unlinkSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import { formatMessage, type Messages } from "../i18n/index.js";
@@ -147,14 +147,17 @@ export async function createBackup(
     rmSync(stageDir, { recursive: true, force: true });
   }
 
-  // Rotate oldest OwnBrain backup files only; sort by UTC timestamp then numeric same-second suffix.
-  const existingBackups = readdirSync(options.outDir)
-    .filter((name) => BACKUP_FILE_PATTERN.test(name))
+  // Rotate oldest prior OwnBrain backups only; NEVER prune the backup just created
+  // (even if the system clock stepped backwards), keeping at most `keep - 1` prior backups.
+  const createdFileName = basename(backupPath);
+  const priorBackups = readdirSync(options.outDir)
+    .filter((name) => BACKUP_FILE_PATTERN.test(name) && name !== createdFileName)
     .sort(compareBackupFileNames);
 
+  const maxPriorToKeep = keep - 1;
   let prunedCount = 0;
-  if (existingBackups.length > keep) {
-    const toRemove = existingBackups.slice(0, existingBackups.length - keep);
+  if (priorBackups.length > maxPriorToKeep) {
+    const toRemove = priorBackups.slice(0, priorBackups.length - maxPriorToKeep);
     for (const fileName of toRemove) {
       unlinkSync(join(options.outDir, fileName));
       prunedCount++;

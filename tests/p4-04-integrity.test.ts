@@ -17,6 +17,9 @@ import {
   importMemoryTool,
   listMemoriesTool,
   normalizeForSearch,
+  recallTool,
+  rememberTool,
+  updateMemoryTool,
   type CreateMemoryRecord,
   type MemoryView,
   type StorageAdapter,
@@ -1131,6 +1134,97 @@ describe("P4-04 OB-08: Export vs import 20,000 / 20,001 boundary (Core, REST, MC
       await srcAdapter.close();
       await dst20kAdapter.close();
       await dstRestAdapter.close();
+    }
+  }, 60_000);
+});
+
+describe("P4-04 Review 789bd01 OB-04: D1 >64-token search returns ranking and content from the same atomic snapshot", () => {
+  it("never returns stale-ranked memory with post-batch mutated content on local D1", async () => {
+    const persistDir = mkdtempSync(join(tmpdir(), "ownbrain-p4-04-ob04-snap-"));
+    const proxy = await getPlatformProxy<{ DB: D1DatabaseLike }>({
+      persist: { path: persistDir },
+    });
+
+    try {
+      const rawDb = proxy.env.DB;
+      const plainAdapter = new D1Adapter(rawDb);
+      await plainAdapter.init();
+      const auth = createLocalStdioAuthContext();
+
+      const words65 = Array.from({ length: 65 }, (_, i) => `w${i}`);
+      const contentA = words65.join(" ");
+      const contentB = words65.slice(0, 64).join(" ");
+
+      const memA = await rememberTool(
+        { adapter: plainAdapter, auth },
+        { content: contentA, type: "fact", scene: "Snap65", priority: 60 },
+      );
+      const memB = await rememberTool(
+        { adapter: plainAdapter, auth },
+        { content: contentB, type: "fact", scene: "Snap65", priority: 95 },
+      );
+
+      // Wrap D1 so immediately after the >64-token ranking batch() completes, a concurrent
+      // updateMemoryTool mutates A to "rain tomorrow" (0/65 matching tokens).
+      let mutatedAfterRankingBatch = false;
+      const rawMap = new WeakMap<D1PreparedStatementLike, D1PreparedStatementLike>();
+      const wrapStmt = (stmt: D1PreparedStatementLike): D1PreparedStatementLike => {
+        const wrapped: D1PreparedStatementLike = {
+          bind(...values: unknown[]) {
+            return wrapStmt(stmt.bind(...values));
+          },
+          first: <T>() => stmt.first<T>(),
+          all: <T>() => stmt.all<T>(),
+          run: () => stmt.run(),
+        };
+        rawMap.set(wrapped, stmt);
+        return wrapped;
+      };
+      const racingDb: D1DatabaseLike = {
+        prepare: (sql) => wrapStmt(rawDb.prepare(sql)),
+        async batch<T>(statements: D1PreparedStatementLike[]) {
+          const unwrapped = statements.map((s) => rawMap.get(s) ?? s);
+          const result = await rawDb.batch<T>(unwrapped);
+          if (!mutatedAfterRankingBatch && statements.length >= 2) {
+            mutatedAfterRankingBatch = true;
+            await updateMemoryTool(
+              { adapter: plainAdapter, auth },
+              { id: memA.id, content: "rain tomorrow" },
+            );
+          }
+          return result;
+        },
+      };
+
+      const racingAdapter = new D1Adapter(racingDb);
+      const q65 = words65.join(" ");
+
+      const inFlight = await recallTool(
+        { adapter: racingAdapter, auth },
+        { query: q65, scene: "Snap65", limit: 1 },
+      );
+      expect(mutatedAfterRankingBatch).toBe(true);
+      expect(inFlight.items).toHaveLength(1);
+      const hit = inFlight.items[0]!;
+      // Must be consistent with ONE point in time: either pre-update A (65/65) or B (64/65),
+      // NEVER A carrying post-update "rain tomorrow" (0/65).
+      expect(hit.content).not.toBe("rain tomorrow");
+      expect(
+        (hit.id === memA.id && hit.content === contentA) ||
+          (hit.id === memB.id && hit.content === contentB),
+      ).toBe(true);
+
+      // Subsequent search after the update must rank B (64/65) first
+      const after = await recallTool(
+        { adapter: plainAdapter, auth },
+        { query: q65, scene: "Snap65", limit: 1 },
+      );
+      expect(after.items).toHaveLength(1);
+      expect(after.items[0]!.id).toBe(memB.id);
+      expect(after.items[0]!.content).toBe(contentB);
+    } finally {
+      await proxy.dispose();
+      rmSync(persistDir, { recursive: true, force: true });
     }
   }, 60_000);
 });

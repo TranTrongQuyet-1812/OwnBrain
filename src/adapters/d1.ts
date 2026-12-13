@@ -30,9 +30,9 @@ import {
   mapTokenRow,
   mapWebSessionRow,
   MAX_SQL_TOKEN_BRANCHES,
+  rankChunkedSearchRows,
   rankSearchRows,
   RELINK_SUPERSEDED_BEFORE_SCENE_CLEAR_SQL,
-  selectTopChunkedCandidates,
   type SqlParam,
   type SqlRow,
 } from "./sql-helpers.js";
@@ -370,12 +370,14 @@ export class D1Adapter implements StorageAdapter {
     if (ftsQuery !== null) {
       if (queryTokens.length > MAX_SQL_TOKEN_BRANCHES) {
         const { metaQuery, chunkQueries } = buildChunkedMultiTokenFtsQueries({
+          memoryColumns: MEMORY_COLUMNS,
           ftsQuery,
           queryTokens,
           tier,
           filter,
         });
-        // Execute metadata query + all 64-token count chunks atomically in ONE D1 batch() call.
+        // Execute full-row metadata query + all 64-token count chunks atomically in ONE
+        // D1 batch() call so scores and returned memory content share the exact same snapshot.
         const batchResults = await this.db.batch<SqlRow>([
           this.db.prepare(metaQuery.sql).bind(...metaQuery.params),
           ...chunkQueries.map((q) => this.db.prepare(q.sql).bind(...q.params)),
@@ -385,23 +387,7 @@ export class D1Adapter implements StorageAdapter {
           const chunkRowLists = batchResults
             .slice(1)
             .map((res) => res?.results ?? []);
-          const topCandidates = selectTopChunkedCandidates(
-            metaRows,
-            chunkRowLists,
-            query.limit,
-          );
-          if (topCandidates.length > 0) {
-            const fullMemories = await this.getMemoriesByIds(
-              topCandidates.map((c) => c.id),
-            );
-            const byId = new Map(fullMemories.map((m) => [m.id, m] as const));
-            return topCandidates
-              .map((c) => {
-                const memory = byId.get(c.id);
-                return memory ? { memory, score: c.score } : null;
-              })
-              .filter((item): item is MemorySearchResult => item !== null);
-          }
+          return rankChunkedSearchRows(metaRows, chunkRowLists, query.limit);
         }
       } else {
         let rows: SqlRow[];

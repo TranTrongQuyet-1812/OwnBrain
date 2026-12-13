@@ -408,6 +408,80 @@ describe("P2-03 WAL-safe SQLite backup, rotation, and restore", () => {
           expect(existsSync(join(outManual, name))).toBe(true);
           expect(readFileSync(join(outManual, name), "utf8")).toBe(`manual:${name}`);
         }
+
+        // 4. Review 789bd01 (OB-06): clock rollback must NEVER delete the newly created backup
+        //    under either keep=1 or keep=2.
+        const outClock1 = join(tempDir, "clock-rollback-keep1");
+        const clockMem1 = await rememberTool(
+          { adapter, auth, now: () => new Date("2026-01-02T00:00:00.000Z") },
+          { content: "OB-06 clock record 1", type: "fact", scene: "Clock" },
+        );
+        const clk1 = await createBackup({
+          dbPath,
+          outDir: outClock1,
+          keep: 1,
+          now: new Date("2026-01-02T00:00:00.000Z"),
+        });
+
+        const clockMem2 = await rememberTool(
+          { adapter, auth, now: () => new Date("2026-01-01T23:59:59.000Z") },
+          { content: "OB-06 clock record 2 after rollback", type: "fact", scene: "Clock" },
+        );
+        const clk2 = await createBackup({
+          dbPath,
+          outDir: outClock1,
+          keep: 1,
+          now: new Date("2026-01-01T23:59:59.000Z"),
+        });
+        expect(clk2.prunedCount).toBe(1);
+        expect(existsSync(clk2.backupPath)).toBe(true);
+        expect(existsSync(clk1.backupPath)).toBe(false);
+
+        const restoredClock1 = new SQLiteAdapter(clk2.backupPath);
+        await restoredClock1.init();
+        try {
+          expect(await restoredClock1.getMemoryById(clockMem1.id)).not.toBeNull();
+          expect(await restoredClock1.getMemoryById(clockMem2.id)).not.toBeNull();
+        } finally {
+          await restoredClock1.close();
+        }
+
+        // keep=2 with clock rollback: keeps newly created backup + 1 newest prior backup, prunes oldest prior
+        const outClock2 = join(tempDir, "clock-rollback-keep2");
+        const k2a = await createBackup({
+          dbPath,
+          outDir: outClock2,
+          keep: 2,
+          now: new Date("2026-01-02T00:00:00.000Z"),
+        });
+        const k2b = await createBackup({
+          dbPath,
+          outDir: outClock2,
+          keep: 2,
+          now: new Date("2026-01-02T00:00:05.000Z"),
+        });
+        const clockMem3 = await rememberTool(
+          { adapter, auth, now: () => new Date("2026-01-01T23:59:59.000Z") },
+          { content: "OB-06 clock record 3 keep2 rollback", type: "fact", scene: "Clock" },
+        );
+        const k2c = await createBackup({
+          dbPath,
+          outDir: outClock2,
+          keep: 2,
+          now: new Date("2026-01-01T23:59:59.000Z"),
+        });
+        expect(k2c.prunedCount).toBe(1);
+        expect(existsSync(k2c.backupPath)).toBe(true);
+        expect(existsSync(k2b.backupPath)).toBe(true);
+        expect(existsSync(k2a.backupPath)).toBe(false);
+
+        const restoredClock2 = new SQLiteAdapter(k2c.backupPath);
+        await restoredClock2.init();
+        try {
+          expect(await restoredClock2.getMemoryById(clockMem3.id)).not.toBeNull();
+        } finally {
+          await restoredClock2.close();
+        }
       } finally {
         await adapter.close();
       }
