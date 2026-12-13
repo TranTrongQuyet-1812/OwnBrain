@@ -360,6 +360,54 @@ describe("P2-03 WAL-safe SQLite backup, rotation, and restore", () => {
         expect(existsSync(b2.backupPath)).toBe(true);
         expect(existsSync(b3.backupPath)).toBe(true);
         expect(existsSync(join(outKeep2, "manual-copy.db"))).toBe(true);
+
+        // 3. Review 9c047a7: rotation and chooseBackupPath MUST ignore manual files
+        //    whose suffix does not match the generator's exact 2-digit 01..99 range
+        //    (e.g. single-digit -1, -00, -100, -2025, both in older seconds and same second).
+        const outManual = join(tempDir, "manual-guard");
+        mkdirSync(outManual, { recursive: true });
+        const manualFiles = [
+          "ownbrain-backup-20251231-000000-2025.db",
+          "ownbrain-backup-20251231-000000-1.db",
+          "ownbrain-backup-20251231-000000-00.db",
+          "ownbrain-backup-20251231-000000-100.db",
+          "ownbrain-backup-20260102-000000-2025.db",
+          "ownbrain-backup-20260102-000000-1.db",
+          "ownbrain-backup-20260102-000000-00.db",
+          "ownbrain-backup-20260102-000000-100.db",
+        ];
+        for (const name of manualFiles) {
+          writeFileSync(join(outManual, name), `manual:${name}`, "utf8");
+        }
+
+        const reviewNow = new Date("2026-01-02T00:00:00.000Z");
+        const m1 = await createBackup({
+          dbPath,
+          outDir: outManual,
+          keep: 1,
+          now: reviewNow,
+        });
+        expect(m1.prunedCount).toBe(0);
+        expect(m1.backupPath.endsWith("ownbrain-backup-20260102-000000.db")).toBe(true);
+        for (const name of manualFiles) {
+          expect(existsSync(join(outManual, name))).toBe(true);
+          expect(readFileSync(join(outManual, name), "utf8")).toBe(`manual:${name}`);
+        }
+
+        const m2 = await createBackup({
+          dbPath,
+          outDir: outManual,
+          keep: 1,
+          now: reviewNow,
+        });
+        expect(m2.prunedCount).toBe(1);
+        expect(m2.backupPath.endsWith("ownbrain-backup-20260102-000000-01.db")).toBe(true);
+        expect(existsSync(m1.backupPath)).toBe(false);
+        expect(existsSync(m2.backupPath)).toBe(true);
+        for (const name of manualFiles) {
+          expect(existsSync(join(outManual, name))).toBe(true);
+          expect(readFileSync(join(outManual, name), "utf8")).toBe(`manual:${name}`);
+        }
       } finally {
         await adapter.close();
       }

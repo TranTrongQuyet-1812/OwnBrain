@@ -23,6 +23,7 @@ import {
   type WebSession,
 } from "../core/index.js";
 import {
+  buildChunkedMultiTokenFtsQueries,
   buildFtsMatchQuery,
   buildMemoryFilterClause,
   buildMultiTokenFtsSearchQuery,
@@ -32,8 +33,10 @@ import {
   mapMemoryRow,
   mapTokenRow,
   mapWebSessionRow,
+  MAX_SQL_TOKEN_BRANCHES,
   rankSearchRows,
   RELINK_SUPERSEDED_BEFORE_SCENE_CLEAR_SQL,
+  selectTopChunkedCandidates,
   type SqlParam,
   type SqlRow,
 } from "./sql-helpers.js";
@@ -427,43 +430,99 @@ export class SQLiteAdapter implements StorageAdapter {
     const ftsQuery = buildFtsMatchQuery(trimmedQuery);
 
     if (ftsQuery !== null) {
-      let rows: SqlRow[];
-      if (queryTokens.length >= 2) {
-        const built = buildMultiTokenFtsSearchQuery({
-          memoryColumns: MEMORY_COLUMNS,
+      if (queryTokens.length > MAX_SQL_TOKEN_BRANCHES) {
+        const { metaQuery, chunkQueries } = buildChunkedMultiTokenFtsQueries({
           ftsQuery,
           queryTokens,
           tier,
           filter,
-          limit: query.limit,
         });
-        rows = db.prepare(built.sql).all(...built.params) as SqlRow[];
+        let topCandidates: Array<{ id: string; score: number }> = [];
+        let memoriesById = new Map<string, Memory>();
+        db.exec("BEGIN DEFERRED");
+        try {
+          const metaRows = db.prepare(metaQuery.sql).all(...metaQuery.params) as SqlRow[];
+          if (metaRows.length > 0) {
+            const chunkRowLists = chunkQueries.map(
+              (q) => db.prepare(q.sql).all(...q.params) as SqlRow[],
+            );
+            topCandidates = selectTopChunkedCandidates(
+              metaRows,
+              chunkRowLists,
+              query.limit,
+            );
+            if (topCandidates.length > 0) {
+              const idRows = db
+                .prepare(
+                  `SELECT ${MEMORY_COLUMNS}
+                   FROM memories m
+                   WHERE m.id IN (SELECT value FROM json_each(?))`,
+                )
+                .all(JSON.stringify(topCandidates.map((c) => c.id))) as SqlRow[];
+              memoriesById = new Map(
+                idRows.map((row) => {
+                  const mem = mapMemoryRow(row);
+                  return [mem.id, mem] as const;
+                }),
+              );
+            }
+          }
+          db.exec("COMMIT");
+        } catch (err) {
+          try {
+            db.exec("ROLLBACK");
+          } catch {
+            // Ignore rollback failure.
+          }
+          throw err;
+        }
+        if (topCandidates.length > 0) {
+          return topCandidates
+            .map((c) => {
+              const memory = memoriesById.get(c.id);
+              return memory ? { memory, score: c.score } : null;
+            })
+            .filter((item): item is MemorySearchResult => item !== null);
+        }
       } else {
-        const whereClause = filter.sql
-          ? `memories_fts MATCH ? AND ${filter.sql}`
-          : "memories_fts MATCH ?";
-        const sql = `
-          SELECT
-            ${MEMORY_COLUMNS},
-            (${tier.sql}) AS scene_tier,
-            (MAX(0.0, -bm25(memories_fts)) + (m.priority / 100.0)) AS score
-          FROM memories_fts
-          JOIN memories m ON m.row_id = memories_fts.rowid
-          WHERE ${whereClause}
-          ORDER BY scene_tier ASC, score DESC, m.created_at DESC, m.id ASC
-          LIMIT ?
-        `;
-        const params: SqlParam[] = [
-          ...tier.params,
-          ftsQuery,
-          ...filter.params,
-          query.limit,
-        ];
-        rows = db.prepare(sql).all(...params) as SqlRow[];
-      }
+        let rows: SqlRow[];
+        if (queryTokens.length >= 2) {
+          const built = buildMultiTokenFtsSearchQuery({
+            memoryColumns: MEMORY_COLUMNS,
+            ftsQuery,
+            queryTokens,
+            tier,
+            filter,
+            limit: query.limit,
+          });
+          rows = db.prepare(built.sql).all(...built.params) as SqlRow[];
+        } else {
+          const whereClause = filter.sql
+            ? `memories_fts MATCH ? AND ${filter.sql}`
+            : "memories_fts MATCH ?";
+          const sql = `
+            SELECT
+              ${MEMORY_COLUMNS},
+              (${tier.sql}) AS scene_tier,
+              (MAX(0.0, -bm25(memories_fts)) + (m.priority / 100.0)) AS score
+            FROM memories_fts
+            JOIN memories m ON m.row_id = memories_fts.rowid
+            WHERE ${whereClause}
+            ORDER BY scene_tier ASC, score DESC, m.created_at DESC, m.id ASC
+            LIMIT ?
+          `;
+          const params: SqlParam[] = [
+            ...tier.params,
+            ftsQuery,
+            ...filter.params,
+            query.limit,
+          ];
+          rows = db.prepare(sql).all(...params) as SqlRow[];
+        }
 
-      if (rows.length > 0) {
-        return rankSearchRows(rows, queryTokens, query.limit);
+        if (rows.length > 0) {
+          return rankSearchRows(rows, queryTokens, query.limit);
+        }
       }
     }
 
@@ -528,24 +587,37 @@ export class SQLiteAdapter implements StorageAdapter {
     }
 
     const whereSql = filter.sql ? `WHERE ${filter.sql}` : "";
-    const countRow = db
-      .prepare(`SELECT COUNT(*) AS total FROM memories m ${whereSql}`)
-      .get(...filter.params) as SqlRow;
+    // Read COUNT and page rows inside a single SQLite read snapshot transaction so
+    // external WAL writers cannot interleave between total count and row selection.
+    db.exec("BEGIN DEFERRED");
+    try {
+      const countRow = db
+        .prepare(`SELECT COUNT(*) AS total FROM memories m ${whereSql}`)
+        .get(...filter.params) as SqlRow;
 
-    const rows = db
-      .prepare(
-        `SELECT ${MEMORY_COLUMNS}
-         FROM memories m
-         ${whereSql}
-         ORDER BY m.created_at DESC, m.id ASC
-         LIMIT ? OFFSET ?`,
-      )
-      .all(...filter.params, query.limit, query.offset) as SqlRow[];
+      const rows = db
+        .prepare(
+          `SELECT ${MEMORY_COLUMNS}
+           FROM memories m
+           ${whereSql}
+           ORDER BY m.created_at DESC, m.id ASC
+           LIMIT ? OFFSET ?`,
+        )
+        .all(...filter.params, query.limit, query.offset) as SqlRow[];
+      db.exec("COMMIT");
 
-    return {
-      items: rows.map(mapMemoryRow),
-      total: Number(countRow.total),
-    };
+      return {
+        items: rows.map(mapMemoryRow),
+        total: Number(countRow.total),
+      };
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure when transaction is already closed.
+      }
+      throw err;
+    }
   }
 
   async updateMemory(

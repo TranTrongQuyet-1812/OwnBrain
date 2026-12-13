@@ -1480,6 +1480,91 @@ export function runStorageAdapterContractTests(
       expect(largeTop5.items.map((m) => m.id)).toEqual(
         largeTop10.items.slice(0, 5).map((m) => m.id),
       );
+
+      // 3. Review 9c047a7 OB-04: queries with 64, 65, and 130 distinct tokens must rank
+      //    identically across limit=1, limit=2, and limit=5 (no 64-token SQL truncation).
+      const words65 = Array.from({ length: 65 }, (_, i) => `w${i}`);
+      const doc64 = makeMemory({
+        id: "mem_ob04_64of65",
+        content: words65.slice(0, 64).join(" "),
+        scene: "ManyTokens",
+        priority: 95,
+        content_hash: "ob04_64of65",
+        created_at: "2026-12-03T00:00:01.000Z",
+      });
+      const doc65 = makeMemory({
+        id: "mem_ob04_65of65",
+        content: words65.join(" "),
+        scene: "ManyTokens",
+        priority: 60,
+        content_hash: "ob04_65of65",
+        created_at: "2026-12-03T00:00:00.000Z",
+      });
+      await adapter.createMemoriesBatch([doc64, doc65]);
+
+      // 64-token query: both match 64/64 -> higher priority doc64 wins at both limit=1 and limit=5
+      const q64 = words65.slice(0, 64).join(" ");
+      const r64Lim1 = await recallTool(
+        { adapter, auth },
+        { query: q64, scene: "ManyTokens", limit: 1 },
+      );
+      const r64Lim5 = await recallTool(
+        { adapter, auth },
+        { query: q64, scene: "ManyTokens", limit: 5 },
+      );
+      expect(r64Lim1.items[0]?.id).toBe(doc64.id);
+      expect(r64Lim5.items[0]?.id).toBe(doc64.id);
+
+      // 65-token query: doc65 (65/65) MUST beat doc64 (64/65) at limit=1, limit=2, and limit=5
+      const q65 = words65.join(" ");
+      const r65Lim1 = await recallTool(
+        { adapter, auth },
+        { query: q65, scene: "ManyTokens", limit: 1 },
+      );
+      const r65Lim2 = await recallTool(
+        { adapter, auth },
+        { query: q65, scene: "ManyTokens", limit: 2 },
+      );
+      const r65Lim5 = await recallTool(
+        { adapter, auth },
+        { query: q65, scene: "ManyTokens", limit: 5 },
+      );
+      expect(r65Lim1.items[0]?.id).toBe(doc65.id);
+      expect(r65Lim2.items.map((m) => m.id)).toEqual([doc65.id, doc64.id]);
+      expect(r65Lim5.items.map((m) => m.id)).toEqual([doc65.id, doc64.id]);
+
+      // 130-token query (spans 3 chunks of 64; 2-char alphanumeric tokens -> 389 chars <= 500 recall cap)
+      const words130 = Array.from({ length: 130 }, (_, i) =>
+        (i + 36).toString(36),
+      );
+      const doc129 = makeMemory({
+        id: "mem_ob04_129of130",
+        content: words130.slice(0, 129).join(" "),
+        scene: "ManyTokens130",
+        priority: 95,
+        content_hash: "ob04_129of130",
+      });
+      const doc130 = makeMemory({
+        id: "mem_ob04_130of130",
+        content: words130.join(" "),
+        scene: "ManyTokens130",
+        priority: 50,
+        content_hash: "ob04_130of130",
+      });
+      await adapter.createMemoriesBatch([doc129, doc130]);
+
+      const q130 = words130.join(" ");
+      expect(q130.length).toBeLessThanOrEqual(500);
+      const r130Lim1 = await recallTool(
+        { adapter, auth },
+        { query: q130, scene: "ManyTokens130", limit: 1 },
+      );
+      const r130Lim5 = await recallTool(
+        { adapter, auth },
+        { query: q130, scene: "ManyTokens130", limit: 5 },
+      );
+      expect(r130Lim1.items[0]?.id).toBe(doc130.id);
+      expect(r130Lim5.items.map((m) => m.id)).toEqual([doc130.id, doc129.id]);
     });
 
     it("OB-05: relinks supersede chains across cleared scenes (single node, multi-node, terminal, cross-scene) while preserving tokens", async () => {

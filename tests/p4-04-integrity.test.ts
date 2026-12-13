@@ -434,6 +434,136 @@ describe("P4-04 OB-03: Interrupted D1 import recovery vs Q10 preservation", () =
       await adapter.close();
     }
   });
+
+  it("Review 9c047a7 OB-03: imports 12,000-node linear supersede chains in both orders without stack overflow, breaks cycles, and recovers D1 interruption within <= 50 queries", async () => {
+    const auth = createLocalStdioAuthContext();
+    const baseMs = Date.parse("2026-03-01T00:00:00.000Z");
+
+    const buildLinearChain = (reverseOrder: boolean) => {
+      const items = Array.from({ length: 12_000 }, (_, i) => {
+        const ts = new Date(baseMs + i * 1000).toISOString();
+        return {
+          id: `lin_${i}`,
+          content: `Linear chain node ${i}`,
+          type: "decision" as const,
+          scene: "LongChain",
+          priority: 80,
+          superseded_by: i < 11_999 ? `lin_${i + 1}` : null,
+          created_at: ts,
+          updated_at: ts,
+        };
+      });
+      return reverseOrder ? items.reverse() : items;
+    };
+
+    const verifyChainEndpoints = async (adapter: StorageAdapter) => {
+      const active = await adapter.listMemories({
+        allowedScenes: ["*"],
+        scene: "LongChain",
+        includeSuperseded: false,
+        limit: 10,
+        offset: 0,
+      });
+      expect(active.total).toBe(1);
+      expect(active.items[0]?.content).toBe("Linear chain node 11999");
+
+      const allCount = await adapter.listMemories({
+        allowedScenes: ["*"],
+        scene: "LongChain",
+        includeSuperseded: true,
+        limit: 1,
+        offset: 0,
+      });
+      expect(allCount.total).toBe(12_000);
+
+      const byContent = async (n: number) => {
+        const content = `Linear chain node ${n}`;
+        return adapter.findMemoryByHash("LongChain", await computeContentHash(content));
+      };
+      for (const idx of [0, 1, 5999, 6000, 11_998]) {
+        const cur = await byContent(idx);
+        const nxt = await byContent(idx + 1);
+        expect(cur).not.toBeNull();
+        expect(nxt).not.toBeNull();
+        expect(cur!.superseded_by).toBe(nxt!.id);
+      }
+      const head = await byContent(11_999);
+      expect(head?.superseded_by).toBeNull();
+    };
+
+    // 1. SQLite: forward order (n0 -> n1 -> ... -> n11999) + reverse order + cycle breaking
+    for (const reverseOrder of [false, true]) {
+      const sqlite = new SQLiteAdapter(":memory:");
+      await sqlite.init();
+      try {
+        const res = await importMemoryTool(
+          { adapter: sqlite, auth },
+          { version: 1, memories: buildLinearChain(reverseOrder) },
+        );
+        expect(res.imported).toBe(12_000);
+        await verifyChainEndpoints(sqlite);
+      } finally {
+        await sqlite.close();
+      }
+    }
+
+    // Cycle breaking preservation (2-cycle, 3-cycle, tail-into-cycle)
+    const cycleDb = new SQLiteAdapter(":memory:");
+    await cycleDb.init();
+    try {
+      const cycRes = await importMemoryTool(
+        { adapter: cycleDb, auth },
+        {
+          version: 1,
+          memories: [
+            { id: "c_tail", content: "Tail into cycle", type: "decision", scene: "Cyc", priority: 80, superseded_by: "c_a" },
+            { id: "c_a", content: "Cycle node A", type: "decision", scene: "Cyc", priority: 80, superseded_by: "c_b" },
+            { id: "c_b", content: "Cycle node B", type: "decision", scene: "Cyc", priority: 80, superseded_by: "c_a" },
+            { id: "c_x", content: "Tri X", type: "decision", scene: "Tri", priority: 80, superseded_by: "c_y" },
+            { id: "c_y", content: "Tri Y", type: "decision", scene: "Tri", priority: 80, superseded_by: "c_z" },
+            { id: "c_z", content: "Tri Z", type: "decision", scene: "Tri", priority: 80, superseded_by: "c_x" },
+          ],
+        },
+      );
+      expect(cycRes.imported).toBe(6);
+      const cycActive = await listMemoriesTool({ adapter: cycleDb, auth }, { scene: "Cyc" });
+      expect(cycActive.items.length).toBeGreaterThanOrEqual(1);
+      const triActive = await listMemoriesTool({ adapter: cycleDb, auth }, { scene: "Tri" });
+      expect(triActive.items.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await cycleDb.close();
+    }
+
+    // 2. Real local D1: 12,000-node forward chain interrupted before write batch #7, then retried
+    const persistDir = mkdtempSync(join(tmpdir(), "ownbrain-p4-04-ob03-lin12k-"));
+    const proxy = await getPlatformProxy<{ DB: D1DatabaseLike }>({
+      persist: { path: persistDir },
+    });
+    try {
+      const faultD1 = createFaultInjectingD1(proxy.env.DB);
+      const d1 = new D1Adapter(faultD1.db);
+      await d1.init();
+      const payload = { version: 1 as const, memories: buildLinearChain(false) };
+
+      faultD1.failOnWriteBatch(7);
+      faultD1.resetCount();
+      await expect(importMemoryTool({ adapter: d1, auth }, payload)).rejects.toThrow(
+        "Simulated D1 interruption before write batch #7",
+      );
+      expect(faultD1.getCount()).toBeLessThanOrEqual(50);
+
+      faultD1.failOnWriteBatch(null);
+      faultD1.resetCount();
+      const retry = await importMemoryTool({ adapter: d1, auth }, payload);
+      expect(retry.imported).toBe(6_000);
+      expect(retry.skipped).toBe(6_000);
+      expect(faultD1.getCount()).toBeLessThanOrEqual(50);
+      await verifyChainEndpoints(d1);
+    } finally {
+      await proxy.dispose();
+      rmSync(persistDir, { recursive: true, force: true });
+    }
+  }, 120_000);
 });
 
 async function seedSequentialMemories(
@@ -654,6 +784,176 @@ describe("P4-04 OB-07: Consistent multi-page export under concurrent mutations",
         .sort();
       expect(exported.count).toBe(1_001);
       expect(parsed.memories.map((m) => m.id).sort()).toEqual(expectedIds);
+    } finally {
+      await proxy.dispose();
+      rmSync(persistDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("Review 9c047a7 OB-07: never mixes two timestamps under same-total delete+insert pairs or content-only updates (JSON & Markdown, SQLite & D1 local)", async () => {
+    const auth = createLocalStdioAuthContext();
+
+    const runOnAdapter = async (adapter: StorageAdapter, scene: string) => {
+      // Seed 1,002 items ordered by created_at DESC: sample-0-old (newest) .. sample-1001-old (oldest)
+      const baseMs = Date.parse("2026-08-01T12:00:00.000Z");
+      const records: CreateMemoryRecord[] = [];
+      for (let i = 0; i < 1_002; i++) {
+        const ts = new Date(baseMs - i * 1000).toISOString();
+        const content = `sample-${i}-old`;
+        records.push({
+          id: `mem_s_${scene}_${String(i).padStart(4, "0")}`,
+          content,
+          type: "fact",
+          scene,
+          priority: 80,
+          device: "bench",
+          client: "test",
+          content_normalized: normalizeForSearch(content),
+          content_hash: await computeContentHash(content),
+          superseded_by: null,
+          created_at: ts,
+          updated_at: ts,
+        });
+      }
+      await adapter.createMemoriesBatch(records);
+
+      // 1. Codex counterexample A: delete sample-10-old + insert sample-10-new at same created_at,
+      //    then delete sample-1001-old + insert sample-1001-new at same created_at, right after page 1.
+      const ts10 = new Date(baseMs - 10 * 1000).toISOString();
+      const ts1001 = new Date(baseMs - 1001 * 1000).toISOString();
+      let swapped = false;
+      const swapAdapter = wrapListMemoriesHook(adapter, async (callIdx) => {
+        if (callIdx === 1 && !swapped) {
+          swapped = true;
+          await adapter.deleteMemory(`mem_s_${scene}_0010`);
+          await adapter.createMemory({
+            id: `mem_s_${scene}_0010_new`,
+            content: "sample-10-new",
+            type: "fact",
+            scene,
+            priority: 80,
+            device: "bench",
+            client: "test",
+            content_normalized: normalizeForSearch("sample-10-new"),
+            content_hash: await computeContentHash("sample-10-new"),
+            superseded_by: null,
+            created_at: ts10,
+            updated_at: ts10,
+          });
+          await adapter.deleteMemory(`mem_s_${scene}_1001`);
+          await adapter.createMemory({
+            id: `mem_s_${scene}_1001_new`,
+            content: "sample-1001-new",
+            type: "fact",
+            scene,
+            priority: 80,
+            device: "bench",
+            client: "test",
+            content_normalized: normalizeForSearch("sample-1001-new"),
+            content_hash: await computeContentHash("sample-1001-new"),
+            superseded_by: null,
+            created_at: ts1001,
+            updated_at: ts1001,
+          });
+        }
+      });
+
+      const expJson = await exportMemoryTool(
+        { adapter: swapAdapter, auth },
+        { format: "json", scene },
+      );
+      const parsedJson = JSON.parse(expJson.content) as { memories: MemoryView[] };
+      expect(expJson.count).toBe(1_002);
+      expect(parsedJson.memories).toHaveLength(1_002);
+      const jsonContents = new Set(parsedJson.memories.map((m) => m.content));
+      // Must NEVER contain sample-10-old alongside sample-1001-new (impossible state)
+      expect(jsonContents.has("sample-10-old") && jsonContents.has("sample-1001-new")).toBe(false);
+      expect(jsonContents.has("sample-10-new")).toBe(true);
+      expect(jsonContents.has("sample-1001-new")).toBe(true);
+      expect(parsedJson.memories.some((m) => m.id === `mem_s_${scene}_0010_new`)).toBe(true);
+      expect(parsedJson.memories.some((m) => m.id === `mem_s_${scene}_1001_new`)).toBe(true);
+
+      // 2. Codex counterexample B: two content-only UPDATEs (same IDs, same total, same head & overlap)
+      //    tested on BOTH JSON and Markdown exports.
+      let updatedJson = false;
+      const updateJsonAdapter = wrapListMemoriesHook(adapter, async (callIdx) => {
+        if (callIdx === 1 && !updatedJson) {
+          updatedJson = true;
+          await adapter.updateMemory(`mem_s_${scene}_0010_new`, {
+            content: "sample-10-v2",
+            content_normalized: normalizeForSearch("sample-10-v2"),
+            content_hash: await computeContentHash("sample-10-v2"),
+            updated_at: "2026-08-02T00:00:01.000Z",
+          });
+          await adapter.updateMemory(`mem_s_${scene}_1001_new`, {
+            content: "sample-1001-v2",
+            content_normalized: normalizeForSearch("sample-1001-v2"),
+            content_hash: await computeContentHash("sample-1001-v2"),
+            updated_at: "2026-08-02T00:00:02.000Z",
+          });
+        }
+      });
+
+      const expJsonV2 = await exportMemoryTool(
+        { adapter: updateJsonAdapter, auth },
+        { format: "json", scene },
+      );
+      const v2Contents = new Set(
+        (JSON.parse(expJsonV2.content) as { memories: MemoryView[] }).memories.map(
+          (m) => m.content,
+        ),
+      );
+      expect(v2Contents.has("sample-10-new") && v2Contents.has("sample-1001-v2")).toBe(false);
+      expect(v2Contents.has("sample-10-v2")).toBe(true);
+      expect(v2Contents.has("sample-1001-v2")).toBe(true);
+
+      let updatedMd = false;
+      const updateMdAdapter = wrapListMemoriesHook(adapter, async (callIdx) => {
+        if (callIdx === 1 && !updatedMd) {
+          updatedMd = true;
+          await adapter.updateMemory(`mem_s_${scene}_0010_new`, {
+            content: "sample-10-v3-md",
+            content_normalized: normalizeForSearch("sample-10-v3-md"),
+            content_hash: await computeContentHash("sample-10-v3-md"),
+            updated_at: "2026-08-02T00:00:03.000Z",
+          });
+          await adapter.updateMemory(`mem_s_${scene}_1001_new`, {
+            content: "sample-1001-v3-md",
+            content_normalized: normalizeForSearch("sample-1001-v3-md"),
+            content_hash: await computeContentHash("sample-1001-v3-md"),
+            updated_at: "2026-08-02T00:00:04.000Z",
+          });
+        }
+      });
+
+      const expMdV3 = await exportMemoryTool(
+        { adapter: updateMdAdapter, auth },
+        { format: "markdown", scene },
+      );
+      expect(expMdV3.count).toBe(1_002);
+      expect(expMdV3.content).toContain("sample-10-v3-md");
+      expect(expMdV3.content).toContain("sample-1001-v3-md");
+      expect(expMdV3.content).not.toContain("sample-10-v2");
+    };
+
+    // Run on SQLite
+    const sqlite = new SQLiteAdapter(":memory:");
+    await sqlite.init();
+    try {
+      await runOnAdapter(sqlite, "SqliteSnap");
+    } finally {
+      await sqlite.close();
+    }
+
+    // Run on real local Cloudflare D1
+    const persistDir = mkdtempSync(join(tmpdir(), "ownbrain-p4-04-ob07-rev-"));
+    const proxy = await getPlatformProxy<{ DB: D1DatabaseLike }>({
+      persist: { path: persistDir },
+    });
+    try {
+      const d1 = new D1Adapter(proxy.env.DB);
+      await d1.init();
+      await runOnAdapter(d1, "D1Snap");
     } finally {
       await proxy.dispose();
       rmSync(persistDir, { recursive: true, force: true });

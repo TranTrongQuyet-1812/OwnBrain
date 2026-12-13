@@ -19,6 +19,7 @@ import {
   type WebSession,
 } from "../core/index.js";
 import {
+  buildChunkedMultiTokenFtsQueries,
   buildFtsMatchQuery,
   buildMemoryFilterClause,
   buildMultiTokenFtsSearchQuery,
@@ -28,8 +29,10 @@ import {
   mapMemoryRow,
   mapTokenRow,
   mapWebSessionRow,
+  MAX_SQL_TOKEN_BRANCHES,
   rankSearchRows,
   RELINK_SUPERSEDED_BEFORE_SCENE_CLEAR_SQL,
+  selectTopChunkedCandidates,
   type SqlParam,
   type SqlRow,
 } from "./sql-helpers.js";
@@ -365,51 +368,88 @@ export class D1Adapter implements StorageAdapter {
     const ftsQuery = buildFtsMatchQuery(trimmedQuery);
 
     if (ftsQuery !== null) {
-      let rows: SqlRow[];
-      if (queryTokens.length >= 2) {
-        const built = buildMultiTokenFtsSearchQuery({
-          memoryColumns: MEMORY_COLUMNS,
+      if (queryTokens.length > MAX_SQL_TOKEN_BRANCHES) {
+        const { metaQuery, chunkQueries } = buildChunkedMultiTokenFtsQueries({
           ftsQuery,
           queryTokens,
           tier,
           filter,
-          limit: query.limit,
         });
-        const res = await this.db
-          .prepare(built.sql)
-          .bind(...built.params)
-          .all<SqlRow>();
-        rows = res.results;
+        // Execute metadata query + all 64-token count chunks atomically in ONE D1 batch() call.
+        const batchResults = await this.db.batch<SqlRow>([
+          this.db.prepare(metaQuery.sql).bind(...metaQuery.params),
+          ...chunkQueries.map((q) => this.db.prepare(q.sql).bind(...q.params)),
+        ]);
+        const metaRows = batchResults[0]?.results ?? [];
+        if (metaRows.length > 0) {
+          const chunkRowLists = batchResults
+            .slice(1)
+            .map((res) => res?.results ?? []);
+          const topCandidates = selectTopChunkedCandidates(
+            metaRows,
+            chunkRowLists,
+            query.limit,
+          );
+          if (topCandidates.length > 0) {
+            const fullMemories = await this.getMemoriesByIds(
+              topCandidates.map((c) => c.id),
+            );
+            const byId = new Map(fullMemories.map((m) => [m.id, m] as const));
+            return topCandidates
+              .map((c) => {
+                const memory = byId.get(c.id);
+                return memory ? { memory, score: c.score } : null;
+              })
+              .filter((item): item is MemorySearchResult => item !== null);
+          }
+        }
       } else {
-        const whereClause = filter.sql
-          ? `memories_fts MATCH ? AND ${filter.sql}`
-          : "memories_fts MATCH ?";
-        const sql = `
-          SELECT
-            ${MEMORY_COLUMNS},
-            (${tier.sql}) AS scene_tier,
-            (MAX(0.0, -bm25(memories_fts)) + (m.priority / 100.0)) AS score
-          FROM memories_fts
-          JOIN memories m ON m.row_id = memories_fts.rowid
-          WHERE ${whereClause}
-          ORDER BY scene_tier ASC, score DESC, m.created_at DESC, m.id ASC
-          LIMIT ?
-        `;
-        const params: SqlParam[] = [
-          ...tier.params,
-          ftsQuery,
-          ...filter.params,
-          query.limit,
-        ];
-        const res = await this.db
-          .prepare(sql)
-          .bind(...params)
-          .all<SqlRow>();
-        rows = res.results;
-      }
+        let rows: SqlRow[];
+        if (queryTokens.length >= 2) {
+          const built = buildMultiTokenFtsSearchQuery({
+            memoryColumns: MEMORY_COLUMNS,
+            ftsQuery,
+            queryTokens,
+            tier,
+            filter,
+            limit: query.limit,
+          });
+          const res = await this.db
+            .prepare(built.sql)
+            .bind(...built.params)
+            .all<SqlRow>();
+          rows = res.results;
+        } else {
+          const whereClause = filter.sql
+            ? `memories_fts MATCH ? AND ${filter.sql}`
+            : "memories_fts MATCH ?";
+          const sql = `
+            SELECT
+              ${MEMORY_COLUMNS},
+              (${tier.sql}) AS scene_tier,
+              (MAX(0.0, -bm25(memories_fts)) + (m.priority / 100.0)) AS score
+            FROM memories_fts
+            JOIN memories m ON m.row_id = memories_fts.rowid
+            WHERE ${whereClause}
+            ORDER BY scene_tier ASC, score DESC, m.created_at DESC, m.id ASC
+            LIMIT ?
+          `;
+          const params: SqlParam[] = [
+            ...tier.params,
+            ftsQuery,
+            ...filter.params,
+            query.limit,
+          ];
+          const res = await this.db
+            .prepare(sql)
+            .bind(...params)
+            .all<SqlRow>();
+          rows = res.results;
+        }
 
-      if (rows.length > 0) {
-        return rankSearchRows(rows, queryTokens, query.limit);
+        if (rows.length > 0) {
+          return rankSearchRows(rows, queryTokens, query.limit);
+        }
       }
     }
 

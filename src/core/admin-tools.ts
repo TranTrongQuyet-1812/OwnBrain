@@ -30,7 +30,7 @@ import {
 
 export const EXPORT_FORMAT_VERSION = 1 as const;
 const EXPORT_PAGE_SIZE = 1_000;
-const MAX_CONSISTENT_EXPORT_ATTEMPTS = 3;
+const MAX_CONSISTENT_EXPORT_ATTEMPTS = 4;
 
 /**
  * Thrown when multi-page scoped export detects concurrent insertions, deletions,
@@ -84,127 +84,37 @@ export interface ClearMemoryResult {
   deleted: number;
 }
 
-function isStrictlyAfterInListOrder(prev: Memory, next: Memory): boolean {
-  if (next.created_at < prev.created_at) {
-    return true;
-  }
-  if (next.created_at > prev.created_at) {
-    return false;
-  }
-  return next.id > prev.id;
-}
-
 async function collectAllScopedMemories(
   ctx: ToolExecutionContext,
   allowedScenes: readonly string[],
   filters: { scene?: string; type?: Memory["type"]; includeSuperseded?: boolean },
 ): Promise<Memory[]> {
-  // Verify multi-page reads against concurrent inserts/deletes/shifts without changing
-  // the StorageAdapter contract: check total count, 1-row boundary overlap, unique IDs,
-  // strict list ordering, and a final head check; retry bounded times or throw ExportConflictError.
+  // Never stitch rows across separate timestamps: return ONLY when a single atomic
+  // `listMemories(offset=0, limit=requestLimit)` call returns all `total` scoped rows
+  // (SQLite executes COUNT + SELECT in one read transaction; D1 executes them in one
+  // atomic db.batch()). Works for deletes, inserts, paired swaps, and content updates
+  // without changing the StorageAdapter contract or DB schema.
+  let requestLimit = EXPORT_PAGE_SIZE;
+
   for (let attempt = 0; attempt < MAX_CONSISTENT_EXPORT_ATTEMPTS; attempt++) {
-    const firstPage = await ctx.adapter.listMemories({
+    const page = await ctx.adapter.listMemories({
       allowedScenes,
       scene: filters.scene,
       type: filters.type,
       includeSuperseded: filters.includeSuperseded,
-      limit: EXPORT_PAGE_SIZE,
+      limit: requestLimit,
       offset: 0,
     });
 
-    const expectedTotal = firstPage.total;
-    if (expectedTotal === 0 && firstPage.items.length === 0) {
+    if (page.total === 0 && page.items.length === 0) {
       return [];
     }
 
-    // Single-page snapshot: COUNT and SELECT ran in one atomic query/batch.
-    if (firstPage.items.length === expectedTotal) {
-      return firstPage.items;
+    if (page.items.length === page.total) {
+      return page.items;
     }
 
-    if (
-      firstPage.items.length === 0 ||
-      firstPage.items.length > expectedTotal
-    ) {
-      continue;
-    }
-
-    const all: Memory[] = [...firstPage.items];
-    const seenIds = new Set<string>(all.map((m) => m.id));
-    const headItem = all[0]!;
-    let consistent = seenIds.size === all.length;
-
-    while (consistent && all.length < expectedTotal) {
-      const prevLast = all[all.length - 1]!;
-      const page = await ctx.adapter.listMemories({
-        allowedScenes,
-        scene: filters.scene,
-        type: filters.type,
-        includeSuperseded: filters.includeSuperseded,
-        limit: EXPORT_PAGE_SIZE + 1,
-        offset: all.length - 1,
-      });
-
-      if (page.total !== expectedTotal) {
-        consistent = false;
-        break;
-      }
-
-      const overlap = page.items[0];
-      if (
-        !overlap ||
-        overlap.id !== prevLast.id ||
-        overlap.updated_at !== prevLast.updated_at
-      ) {
-        consistent = false;
-        break;
-      }
-
-      let cursor = prevLast;
-      for (let i = 1; i < page.items.length; i++) {
-        const item = page.items[i]!;
-        if (seenIds.has(item.id) || !isStrictlyAfterInListOrder(cursor, item)) {
-          consistent = false;
-          break;
-        }
-        seenIds.add(item.id);
-        all.push(item);
-        cursor = item;
-      }
-
-      if (!consistent) {
-        break;
-      }
-
-      if (page.items.length < EXPORT_PAGE_SIZE + 1 && all.length !== expectedTotal) {
-        consistent = false;
-        break;
-      }
-    }
-
-    if (!consistent || all.length !== expectedTotal) {
-      continue;
-    }
-
-    // Re-verify the head row and total after the last page to catch equal-count
-    // top-of-list replacements (e.g. delete row #1 + insert newer row #0).
-    const headCheck = await ctx.adapter.listMemories({
-      allowedScenes,
-      scene: filters.scene,
-      type: filters.type,
-      includeSuperseded: filters.includeSuperseded,
-      limit: 1,
-      offset: 0,
-    });
-    const currentHead = headCheck.items[0];
-    if (
-      headCheck.total === expectedTotal &&
-      currentHead &&
-      currentHead.id === headItem.id &&
-      currentHead.updated_at === headItem.updated_at
-    ) {
-      return all;
-    }
+    requestLimit = Math.max(page.total, requestLimit + 1);
   }
 
   throw new ExportConflictError();
@@ -663,38 +573,53 @@ export async function importMemoryTool(
     mappedNext.set(entry.record.id, targetId);
   }
 
-  // Second pass: break any cycles within the imported JSON so no imported records vanish silently.
+  // Second pass (iterative O(N), zero recursion): break any cycles in the in-batch
+  // supersede graph AND compute topological depth (0 = head / external target, 1 = points
+  // to depth 0, ...) so even a 20,000-node linear chain never overflows the call stack
+  // or degenerates to O(N^2).
+  // Node states: undefined = unvisited, 1 = on current path, 2 = finalized.
+  const visitState = new Map<string, 1 | 2>();
+  const depthMemo = new Map<string, number>();
+
   for (const entry of pendingCandidates) {
     const startId = entry.record.id;
-    const visited = new Set<string>([startId]);
-    let cursor = mappedNext.get(startId) ?? null;
+    if (visitState.get(startId) === 2) {
+      continue;
+    }
+
+    const path: string[] = [];
+    let cursor: string | null = startId;
     while (cursor !== null && batchIds.has(cursor)) {
-      if (visited.has(cursor)) {
-        mappedNext.set(startId, null);
+      const st = visitState.get(cursor);
+      if (st === 2) {
         break;
       }
-      visited.add(cursor);
+      if (st === 1) {
+        // Back-edge detected: break the cycle on the last node in `path` so the cycle
+        // becomes a finite chain ending at an active head with zero vanished records.
+        const cycleTail = path[path.length - 1]!;
+        mappedNext.set(cycleTail, null);
+        break;
+      }
+      visitState.set(cursor, 1);
+      path.push(cursor);
       cursor = mappedNext.get(cursor) ?? null;
+    }
+
+    for (let i = path.length - 1; i >= 0; i--) {
+      const nodeId = path[i]!;
+      const nextId = mappedNext.get(nodeId) ?? null;
+      const depth =
+        nextId !== null && batchIds.has(nextId)
+          ? (depthMemo.get(nextId) ?? 0) + 1
+          : 0;
+      depthMemo.set(nodeId, depth);
+      visitState.set(nodeId, 2);
     }
   }
 
   // Order candidates topologically (targets BEFORE dependents: depth 0 -> depth 1 -> ...)
   // so chunked D1 imports never commit a superseded item before its replacement target exists.
-  // If an import is interrupted between chunks, retrying resolves already-committed targets
-  // via `findMemoriesByHashes` and links remaining dependents without orphaned IDs.
-  const depthMemo = new Map<string, number>();
-  const getDepth = (id: string): number => {
-    const cached = depthMemo.get(id);
-    if (cached !== undefined) {
-      return cached;
-    }
-    const targetId = mappedNext.get(id) ?? null;
-    const depth =
-      targetId !== null && batchIds.has(targetId) ? 1 + getDepth(targetId) : 0;
-    depthMemo.set(id, depth);
-    return depth;
-  };
-
   const referencedByBatch = new Set<string>();
   for (const targetId of mappedNext.values()) {
     if (targetId !== null && batchIds.has(targetId)) {
@@ -706,7 +631,7 @@ export async function importMemoryTool(
     .map((entry, originalIndex) => ({
       entry,
       originalIndex,
-      depth: getDepth(entry.record.id),
+      depth: depthMemo.get(entry.record.id) ?? 0,
       isReferenced: referencedByBatch.has(entry.record.id) ? 0 : 1,
     }))
     .sort((a, b) => {

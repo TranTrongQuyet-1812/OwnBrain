@@ -32,10 +32,20 @@ export interface MemoryFilterOptions {
 const FTS_TOKEN_PATTERN = /[\p{L}\p{N}]+/gu;
 // Keeps total SQL bind parameters well below Cloudflare D1's 100-parameter limit
 // (64 token checks + 1 OR query + <=2 scene tier + <=4 filters + 1 LIMIT = <=72 params).
-const MAX_SQL_TOKEN_BRANCHES = 64;
+export const MAX_SQL_TOKEN_BRANCHES = 64;
+
+export interface SqlPreparedQuery {
+  sql: string;
+  params: SqlParam[];
+}
+
+export interface ChunkedSearchCandidate {
+  id: string;
+  score: number;
+}
 
 /**
- * Builds a single exact-ranking FTS5 query for multi-token searches (`>= 2` tokens)
+ * Builds a single exact-ranking FTS5 query for multi-token searches (`2 .. 64` tokens)
  * that computes distinct matched query token count in SQL BEFORE `LIMIT` via
  * uncorrelated FTS5 `IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?)`
  * checks (zero `UNION ALL` compound SELECTs, zero extra JOIN tables, well under D1's
@@ -51,10 +61,9 @@ export function buildMultiTokenFtsSearchQuery(options: {
   tier: { sql: string; params: SqlParam[] };
   filter: { sql: string; params: SqlParam[] };
   limit: number;
-}): { sql: string; params: SqlParam[] } {
+}): SqlPreparedQuery {
   const { memoryColumns, ftsQuery, queryTokens, tier, filter, limit } = options;
-  const sqlTokens = queryTokens.slice(0, MAX_SQL_TOKEN_BRANCHES);
-  const matchedCountExpr = sqlTokens
+  const matchedCountExpr = queryTokens
     .map(
       () =>
         "(CASE WHEN fc.row_id IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?) THEN 1 ELSE 0 END)",
@@ -85,12 +94,132 @@ export function buildMultiTokenFtsSearchQuery(options: {
   const params: SqlParam[] = [
     ftsQuery,
     ...tier.params,
-    ...sqlTokens.map((token) => `"${token}"`),
+    ...queryTokens.map((token) => `"${token}"`),
     ...filter.params,
     limit,
   ];
 
   return { sql, params };
+}
+
+/**
+ * Builds chunked exact-counting FTS5 queries for queries exceeding `MAX_SQL_TOKEN_BRANCHES`
+ * (`> 64` unique tokens) so EVERY query token is counted BEFORE cutting at `limit` while
+ * every individual SQL statement stays under Cloudflare D1's 100-bind-parameter limit.
+ *
+ * On D1 all returned statements execute atomically inside ONE `db.batch()` call.
+ */
+export function buildChunkedMultiTokenFtsQueries(options: {
+  ftsQuery: string;
+  queryTokens: readonly string[];
+  tier: { sql: string; params: SqlParam[] };
+  filter: { sql: string; params: SqlParam[] };
+}): { metaQuery: SqlPreparedQuery; chunkQueries: SqlPreparedQuery[] } {
+  const { ftsQuery, queryTokens, tier, filter } = options;
+  const whereSql = filter.sql ? `WHERE ${filter.sql}` : "";
+
+  const metaQuery: SqlPreparedQuery = {
+    sql: `
+      WITH fts_candidates AS (
+        SELECT
+          memories_fts.rowid AS row_id,
+          MAX(0.0, -bm25(memories_fts)) AS bm25_score
+        FROM memories_fts
+        WHERE memories_fts MATCH ?
+      )
+      SELECT
+        m.row_id AS row_id,
+        m.id AS id,
+        m.created_at AS created_at,
+        (${tier.sql}) AS scene_tier,
+        (fc.bm25_score + (m.priority / 100.0)) AS score
+      FROM fts_candidates fc
+      JOIN memories m ON m.row_id = fc.row_id
+      ${whereSql}
+    `,
+    params: [ftsQuery, ...tier.params, ...filter.params],
+  };
+
+  const chunkQueries: SqlPreparedQuery[] = [];
+  for (let offset = 0; offset < queryTokens.length; offset += MAX_SQL_TOKEN_BRANCHES) {
+    const chunk = queryTokens.slice(offset, offset + MAX_SQL_TOKEN_BRANCHES);
+    const expr = chunk
+      .map(
+        () =>
+          "(CASE WHEN fc.row_id IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?) THEN 1 ELSE 0 END)",
+      )
+      .join(" + ");
+    chunkQueries.push({
+      sql: `
+        WITH fts_candidates AS (
+          SELECT memories_fts.rowid AS row_id
+          FROM memories_fts
+          WHERE memories_fts MATCH ?
+        )
+        SELECT
+          fc.row_id AS row_id,
+          (${expr}) AS chunk_count
+        FROM fts_candidates fc
+        JOIN memories m ON m.row_id = fc.row_id
+        ${whereSql}
+      `,
+      params: [
+        ftsQuery,
+        ...chunk.map((token) => `"${token}"`),
+        ...filter.params,
+      ],
+    });
+  }
+
+  return { metaQuery, chunkQueries };
+}
+
+/**
+ * Aggregates exact per-chunk matched token counts across all chunks and selects the
+ * exact top-`limit` candidates in PLAN ranking order BEFORE fetching full memory rows.
+ */
+export function selectTopChunkedCandidates(
+  metaRows: readonly SqlRow[],
+  chunkRowLists: readonly (readonly SqlRow[])[],
+  limit: number,
+): ChunkedSearchCandidate[] {
+  if (metaRows.length === 0 || limit <= 0) {
+    return [];
+  }
+
+  const totalByRowId = new Map<number, number>();
+  for (const chunkRows of chunkRowLists) {
+    for (const row of chunkRows) {
+      const rowId = Number(row.row_id);
+      totalByRowId.set(rowId, (totalByRowId.get(rowId) ?? 0) + Number(row.chunk_count));
+    }
+  }
+
+  const ranked = metaRows.map((row) => ({
+    id: String(row.id),
+    createdAt: String(row.created_at),
+    sceneTier: Number(row.scene_tier),
+    score: Number(row.score),
+    matchedCount: totalByRowId.get(Number(row.row_id)) ?? 0,
+  }));
+
+  ranked.sort((a, b) => {
+    if (b.matchedCount !== a.matchedCount) {
+      return b.matchedCount - a.matchedCount;
+    }
+    if (a.sceneTier !== b.sceneTier) {
+      return a.sceneTier - b.sceneTier;
+    }
+    if (b.score !== a.score) {
+      return b.score - a.score;
+    }
+    if (b.createdAt !== a.createdAt) {
+      return b.createdAt.localeCompare(a.createdAt);
+    }
+    return a.id.localeCompare(b.id);
+  });
+
+  return ranked.slice(0, limit).map(({ id, score }) => ({ id, score }));
 }
 
 /**
