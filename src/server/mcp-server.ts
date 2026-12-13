@@ -22,6 +22,8 @@ import {
   MemoryNotFoundError,
   memoryStatusInputSchema,
   memoryStatusTool,
+  MergeConflictRetryError,
+  MergeStagingIncompleteError,
   recallInputSchema,
   recallTool,
   rememberInputSchema,
@@ -73,7 +75,9 @@ function toSafeToolError(
     err instanceof RestoreInProgressError ||
     err instanceof RestoreTargetNotEmptyError ||
     err instanceof RestoreConflictError ||
-    err instanceof RestoreFileInvalidError
+    err instanceof RestoreFileInvalidError ||
+    err instanceof MergeConflictRetryError ||
+    err instanceof MergeStagingIncompleteError
   ) {
     return {
       isError: true,

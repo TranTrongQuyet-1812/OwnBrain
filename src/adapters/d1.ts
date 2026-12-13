@@ -3,6 +3,8 @@ import {
   DuplicateMemoryError,
   InvalidSupersedeError,
   MemoryNotFoundError,
+  MergeConflictRetryError,
+  MergeStagingIncompleteError,
   RestoreConflictError,
   RestoreInProgressError,
   RestoreTargetNotEmptyError,
@@ -19,6 +21,11 @@ import {
   type Memory,
   type MemorySearchResult,
   type MemoryStats,
+  type MergeDbMemoryMatch,
+  type MergeLookupInput,
+  type MergeLookupSnapshot,
+  type PublishMergeRecordsInput,
+  type PublishMergeRecordsResult,
   type RestoreSnapshotResult,
   type SearchMemoriesQuery,
   type StartOrResumeRestoreInput,
@@ -37,10 +44,13 @@ import {
   extractSearchTokens,
   isDuplicateMemoryConstraintError,
   mapMemoryRow,
+  mapMergeDbMemoryMatchRow,
   mapRestoreSessionRow,
   mapTokenRow,
   mapWebSessionRow,
   MAX_SQL_TOKEN_BRANCHES,
+  MEMORIES_VERSION_SELECT_SQL,
+  MERGE_MATCH_SELECT_COLUMNS,
   NO_ACTIVE_RESTORE_PREDICATE,
   rankChunkedSearchRows,
   rankSearchRows,
@@ -1297,5 +1307,263 @@ export class D1Adapter implements StorageAdapter {
         .bind(finishedAt, finishedAt, sessionId),
     ]);
     return (updateRes?.results.length ?? 0) > 0;
+  }
+
+  async readMergeLookupSnapshot(
+    input: MergeLookupInput,
+  ): Promise<MergeLookupSnapshot> {
+    const uniqueHashes = Array.from(new Set(input.contentHashes));
+    const uniqueIds = Array.from(new Set(input.externalIds));
+
+    const stmts: D1PreparedStatementLike[] = [
+      this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+      this.db.prepare(MEMORIES_VERSION_SELECT_SQL),
+      this.db.prepare(
+        "SELECT scene FROM memories GROUP BY scene ORDER BY MIN(row_id) ASC",
+      ),
+    ];
+
+    const hashStmtStart = stmts.length;
+    for (let offset = 0; offset < uniqueHashes.length; offset += 500) {
+      const slice = uniqueHashes.slice(offset, offset + 500);
+      stmts.push(
+        this.db
+          .prepare(
+            `SELECT ${MERGE_MATCH_SELECT_COLUMNS}
+             FROM memories m
+             LEFT JOIN memories t ON m.superseded_by = t.id
+             WHERE m.content_hash IN (SELECT value FROM json_each(?))`,
+          )
+          .bind(JSON.stringify(slice)),
+      );
+    }
+    const hashStmtEnd = stmts.length;
+
+    const idStmtStart = stmts.length;
+    for (let offset = 0; offset < uniqueIds.length; offset += 500) {
+      const slice = uniqueIds.slice(offset, offset + 500);
+      stmts.push(
+        this.db
+          .prepare(
+            `SELECT ${MERGE_MATCH_SELECT_COLUMNS}
+             FROM memories m
+             LEFT JOIN memories t ON m.superseded_by = t.id
+             WHERE m.id IN (SELECT value FROM json_each(?))`,
+          )
+          .bind(JSON.stringify(slice)),
+      );
+    }
+    const idStmtEnd = stmts.length;
+
+    const results = await this.db.batch<SqlRow>(stmts);
+    this.throwIfRestoreActive(results[0]);
+
+    const memoriesVersion = Number(results[1]?.results[0]?.version ?? 0);
+    const distinctScenes = (results[2]?.results ?? []).map((r) => String(r.scene));
+
+    const matchedByHash: MergeDbMemoryMatch[] = [];
+    for (let idx = hashStmtStart; idx < hashStmtEnd; idx++) {
+      for (const row of results[idx]?.results ?? []) {
+        matchedByHash.push(mapMergeDbMemoryMatchRow(row));
+      }
+    }
+
+    const externalById: MergeDbMemoryMatch[] = [];
+    for (let idx = idStmtStart; idx < idStmtEnd; idx++) {
+      for (const row of results[idx]?.results ?? []) {
+        externalById.push(mapMergeDbMemoryMatchRow(row));
+      }
+    }
+
+    return {
+      memoriesVersion,
+      distinctScenes,
+      matchedByHash,
+      externalById,
+    };
+  }
+
+  async publishMergeRecordsAtomic(
+    input: PublishMergeRecordsInput,
+  ): Promise<PublishMergeRecordsResult> {
+    const expectedCount = input.records.length;
+    if (expectedCount === 0) {
+      return { imported: 0, versionAfter: input.expectedVersion };
+    }
+
+    // M1-a: stage ALL clean records into `merge_staging` with contiguous row_order `0..N-1`
+    // and ONE run-level `created_epoch` (6 rows × 16 columns = 96 <= 100 D1 bind params/stmt,
+    // <= 1,000 rows per db.batch()). Zero rows enter `memories` during staging.
+    const STAGE_ROWS_PER_STMT = 6;
+    const STAGE_ROWS_PER_BATCH = 1_000;
+    const STALE_STAGING_TTL_SECONDS = 3_600;
+    const staleCutoff = input.nowEpochSeconds - STALE_STAGING_TTL_SECONDS;
+
+    try {
+      for (
+        let batchOffset = 0;
+        batchOffset < expectedCount;
+        batchOffset += STAGE_ROWS_PER_BATCH
+      ) {
+        const batchEnd = Math.min(batchOffset + STAGE_ROWS_PER_BATCH, expectedCount);
+        const stmts: D1PreparedStatementLike[] = [];
+
+        if (batchOffset === 0) {
+          // Prune ONLY abandoned runs whose ENTIRE group is older than TTL; NEVER prune rows of an active run.
+          stmts.push(
+            this.db
+              .prepare(
+                `DELETE FROM merge_staging
+                 WHERE merge_id IN (
+                   SELECT merge_id FROM merge_staging
+                   GROUP BY merge_id
+                   HAVING MAX(created_epoch) < ?
+                 )`,
+              )
+              .bind(staleCutoff),
+          );
+        }
+
+        for (let i = batchOffset; i < batchEnd; i += STAGE_ROWS_PER_STMT) {
+          const sliceEnd = Math.min(i + STAGE_ROWS_PER_STMT, batchEnd);
+          const placeholders: string[] = [];
+          const params: SqlParam[] = [];
+          for (let rowOrder = i; rowOrder < sliceEnd; rowOrder++) {
+            const r = input.records[rowOrder]!;
+            placeholders.push(
+              "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            );
+            params.push(
+              input.mergeId,
+              rowOrder,
+              r.id,
+              r.content,
+              r.type,
+              r.scene,
+              canonicalizeScene(r.scene),
+              r.priority,
+              r.device,
+              r.client,
+              r.content_normalized,
+              r.content_hash,
+              r.superseded_by ?? null,
+              r.created_at,
+              r.updated_at,
+              input.nowEpochSeconds,
+            );
+          }
+          stmts.push(
+            this.db
+              .prepare(
+                `INSERT INTO merge_staging (
+                  merge_id, row_order, id, content, type, scene, scene_key, priority,
+                  device, client, content_normalized, content_hash, superseded_by,
+                  created_at, updated_at, created_epoch
+                ) VALUES ${placeholders.join(", ")}`,
+              )
+              .bind(...params),
+          );
+        }
+
+        await this.db.batch(stmts);
+      }
+
+      // Step 2: Single atomic D1 db.batch() publishing ALL staged records in 1 plain INSERT statement
+      // guarded by `WITH guard(ok) AS MATERIALIZED (...)`:
+      // - no active restore session,
+      // - `memories_version === expectedVersion`,
+      // - exact contiguous staging completeness (`COUNT(0 <= row_order < N) = N` AND `COUNT(all) = N`).
+      // Uses plain `INSERT INTO memories` (never `OR IGNORE`) so ANY anomaly aborts the entire transaction.
+      const [preRes, , postRes] = await this.db.batch<SqlRow>([
+        this.db
+          .prepare(
+            `SELECT
+              (SELECT COUNT(*) FROM memories) AS before_cnt,
+              COALESCE((SELECT int_value FROM storage_meta WHERE key = 'memories_version'), 0) AS ver_before,
+              (SELECT COUNT(*) FROM restore_sessions WHERE status = 'in_progress') AS restore_active,
+              (SELECT COUNT(*) FROM merge_staging WHERE merge_id = ? AND row_order >= 0 AND row_order < ?) AS staged_valid,
+              (SELECT COUNT(*) FROM merge_staging WHERE merge_id = ?) AS staged_total`,
+          )
+          .bind(input.mergeId, expectedCount, input.mergeId),
+        this.db
+          .prepare(
+            `WITH guard(ok) AS MATERIALIZED (
+              SELECT 1
+              WHERE ${NO_ACTIVE_RESTORE_PREDICATE}
+                AND COALESCE((SELECT int_value FROM storage_meta WHERE key = 'memories_version'), 0) = ?
+                AND (SELECT COUNT(*) FROM merge_staging WHERE merge_id = ? AND row_order >= 0 AND row_order < ?) = ?
+                AND (SELECT COUNT(*) FROM merge_staging WHERE merge_id = ?) = ?
+            )
+            INSERT INTO memories (
+              id, content, type, scene, scene_key, priority, device, client,
+              content_normalized, content_hash, superseded_by, created_at, updated_at
+            )
+            SELECT
+              s.id, s.content, s.type, s.scene, s.scene_key, s.priority, s.device, s.client,
+              s.content_normalized, s.content_hash, s.superseded_by, s.created_at, s.updated_at
+            FROM merge_staging s
+            JOIN guard ON guard.ok = 1
+            WHERE s.merge_id = ?
+            ORDER BY s.row_order ASC`,
+          )
+          .bind(
+            input.expectedVersion,
+            input.mergeId,
+            expectedCount,
+            expectedCount,
+            input.mergeId,
+            expectedCount,
+            input.mergeId,
+          ),
+        this.db.prepare(
+          `SELECT
+            (SELECT COUNT(*) FROM memories) AS after_cnt,
+            COALESCE((SELECT int_value FROM storage_meta WHERE key = 'memories_version'), 0) AS ver_after`,
+        ),
+        this.db
+          .prepare("DELETE FROM merge_staging WHERE merge_id = ?")
+          .bind(input.mergeId),
+      ]);
+
+      const pre = preRes?.results[0];
+      const post = postRes?.results[0];
+      const restoreActive = Number(pre?.restore_active ?? 0);
+      const beforeCnt = Number(pre?.before_cnt ?? 0);
+      const verBefore = Number(pre?.ver_before ?? 0);
+      const stagedValid = Number(pre?.staged_valid ?? 0);
+      const stagedTotal = Number(pre?.staged_total ?? 0);
+      const afterCnt = Number(post?.after_cnt ?? 0);
+      const verAfter = Number(post?.ver_after ?? 0);
+
+      if (restoreActive > 0) {
+        throw new RestoreInProgressError();
+      }
+      if (verBefore !== input.expectedVersion) {
+        throw new MergeConflictRetryError();
+      }
+      if (stagedValid !== expectedCount || stagedTotal !== expectedCount) {
+        throw new MergeStagingIncompleteError(
+          `Staging incomplete for merge ${input.mergeId}: valid=${stagedValid}, total=${stagedTotal}, expected=${expectedCount}; 0 rows committed`,
+        );
+      }
+      if (
+        afterCnt - beforeCnt !== expectedCount ||
+        verAfter !== verBefore + expectedCount
+      ) {
+        throw new MergeStagingIncompleteError(
+          `Merge publish verification failed: inserted=${afterCnt - beforeCnt}, version_delta=${verAfter - verBefore}, expected=${expectedCount}`,
+        );
+      }
+
+      return { imported: expectedCount, versionAfter: verAfter };
+    } catch (err) {
+      // Best-effort cleanup of staged rows on staging failure or rolled-back insert anomaly.
+      await this.db
+        .prepare("DELETE FROM merge_staging WHERE merge_id = ?")
+        .bind(input.mergeId)
+        .run()
+        .catch(() => {});
+      throw err;
+    }
   }
 }

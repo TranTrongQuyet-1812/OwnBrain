@@ -527,8 +527,10 @@ describe("ownbrain stdio command end-to-end", () => {
         total: 2,
         imported: 2,
         skipped: 0,
+        conflicted: 0,
         blocked: 0,
         blocked_items: [],
+        conflict_groups: [],
       });
 
       const statusAfter = parseToolJson<{ total: number }>(

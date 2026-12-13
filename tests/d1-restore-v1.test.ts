@@ -57,7 +57,7 @@ let proxy: PlatformProxy<LocalTwoD1Env>;
 async function resetD1(db: D1DatabaseLike): Promise<void> {
   const tables = await db
     .prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('memories', 'device_tokens', 'web_sessions', 'restore_sessions')",
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('memories', 'device_tokens', 'web_sessions', 'restore_sessions', 'merge_staging')",
     )
     .all();
   for (const row of tables.results) {
@@ -66,7 +66,8 @@ async function resetD1(db: D1DatabaseLike): Promise<void> {
       name === "memories" ||
       name === "device_tokens" ||
       name === "web_sessions" ||
-      name === "restore_sessions"
+      name === "restore_sessions" ||
+      name === "merge_staging"
     ) {
       await db.prepare(`DELETE FROM ${name}`).run();
     }

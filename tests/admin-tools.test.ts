@@ -330,8 +330,10 @@ describe("core admin tools (get_persona, memory_status, export, import, clear)",
           total: 2,
           imported: 2,
           skipped: 0,
+          conflicted: 0,
           blocked: 0,
           blocked_items: [],
+          conflict_groups: [],
         });
 
         // Re-exporting from target DB yields identical memory fields (ignoring newly generated IDs)
@@ -354,8 +356,10 @@ describe("core admin tools (get_persona, memory_status, export, import, clear)",
           total: 2,
           imported: 0,
           skipped: 2,
+          conflicted: 0,
           blocked: 0,
           blocked_items: [],
+          conflict_groups: [],
         });
       } finally {
         await targetDb.close();

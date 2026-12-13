@@ -23,6 +23,8 @@ import {
   listMemoriesTool,
   MemoryNotFoundError,
   memoryStatusTool,
+  MergeConflictRetryError,
+  MergeStagingIncompleteError,
   recallTool,
   rememberTool,
   RestoreConflictError,
@@ -127,6 +129,12 @@ function mapCoreErrorToResponse(
   }
   if (err instanceof RestoreFileInvalidError) {
     return jsonResponse(400, { error: err.message, code: err.code });
+  }
+  if (err instanceof MergeConflictRetryError) {
+    return jsonResponse(409, { error: err.message, code: err.code });
+  }
+  if (err instanceof MergeStagingIncompleteError) {
+    return jsonResponse(409, { error: err.message, code: err.code });
   }
   if (err instanceof MemoryNotFoundError) {
     return jsonResponse(404, { error: err.message, code: err.code });

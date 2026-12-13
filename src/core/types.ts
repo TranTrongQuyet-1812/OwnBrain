@@ -114,3 +114,27 @@ export interface SnapshotFingerprint {
   scope_scene: string | null;
   by_scene: Record<string, number>;
 }
+
+export type MergeConflictReason =
+  | "target_active_import_superseded"
+  | "target_superseded_import_active"
+  | "different_replacement"
+  | "in_file_conflicting_states";
+
+export interface ImportConflictItem {
+  source_index: number;
+  source_id?: string;
+  target_id?: string;
+  scene: string;
+  reason: MergeConflictReason;
+  target_superseded_by: string | null;
+  import_superseded_by: string | null;
+}
+
+export interface ImportConflictGroup {
+  group_id: string;
+  group_size: number;
+  skipped_source_indices: number[];
+  skipped_source_ids: string[];
+  conflicting_items: ImportConflictItem[];
+}

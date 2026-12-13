@@ -8,6 +8,7 @@ import {
   type Memory,
   type MemorySearchResult,
   type MemoryType,
+  type MergeDbMemoryMatch,
   type RestoreChunkRecordInput,
   type RestoreSession,
   type RestoreSessionStatus,
@@ -435,6 +436,26 @@ export const ACTIVE_RESTORE_CHECK_SQL =
 
 export const NO_ACTIVE_RESTORE_PREDICATE =
   "NOT EXISTS (SELECT 1 FROM restore_sessions WHERE status = 'in_progress')";
+
+export const MEMORIES_VERSION_SELECT_SQL =
+  "SELECT COALESCE((SELECT int_value FROM storage_meta WHERE key = 'memories_version'), 0) AS version";
+
+export const MERGE_MATCH_SELECT_COLUMNS =
+  "m.id, m.scene, m.scene_key, m.content_hash, m.superseded_by, t.scene_key AS target_scene_key, t.content_hash AS target_content_hash";
+
+export function mapMergeDbMemoryMatchRow(row: SqlRow): MergeDbMemoryMatch {
+  return {
+    id: String(row.id),
+    scene: String(row.scene),
+    scene_key: String(row.scene_key),
+    content_hash: String(row.content_hash),
+    superseded_by: row.superseded_by == null ? null : String(row.superseded_by),
+    target_scene_key:
+      row.target_scene_key == null ? null : String(row.target_scene_key),
+    target_content_hash:
+      row.target_content_hash == null ? null : String(row.target_content_hash),
+  };
+}
 
 export function mapRestoreSessionRow(row: SqlRow): RestoreSession {
   return {

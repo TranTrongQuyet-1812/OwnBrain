@@ -415,6 +415,9 @@ describe("MCP Streamable HTTP app (auth, scope, origin, rate-limit, size limit, 
         adapter.completeRestoreSession(sessionId, finishedAt),
       abortRestoreSession: (sessionId, finishedAt) =>
         adapter.abortRestoreSession(sessionId, finishedAt),
+      readMergeLookupSnapshot: (input) => adapter.readMergeLookupSnapshot(input),
+      publishMergeRecordsAtomic: (input) =>
+        adapter.publishMergeRecordsAtomic(input),
     };
 
     const loggedErrors: string[] = [];

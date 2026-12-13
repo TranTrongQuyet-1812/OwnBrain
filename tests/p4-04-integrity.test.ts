@@ -78,9 +78,13 @@ function createFaultInjectingD1(inner: D1DatabaseLike): {
         return wrapStmt(inner.prepare(query), query);
       },
       async batch(statements) {
-        const isInsertWriteBatch = statements.some((s) =>
-          (sqlMap.get(s) ?? "").includes("INSERT OR IGNORE INTO memories"),
-        );
+        const isInsertWriteBatch = statements.some((s) => {
+          const sql = sqlMap.get(s) ?? "";
+          return (
+            sql.includes("INSERT OR IGNORE INTO memories") ||
+            sql.includes("INSERT INTO merge_staging")
+          );
+        });
         if (isInsertWriteBatch) {
           writeBatchCount++;
           if (failAtWriteBatch !== null && writeBatchCount === failAtWriteBatch) {
@@ -191,19 +195,21 @@ describe("P4-04 OB-03: Interrupted D1 import recovery vs Q10 preservation", () =
 
       const payload = { version: 1 as const, memories };
 
-      // Attempt 1: interrupt right after write batch #1 (1,000 items committed) and before write batch #2
+      // Attempt 1: interrupt right before staging batch #2 -> M1-a commits 0 partial rows to memories!
       faultD1.failOnWriteBatch(2);
       await expect(
         importMemoryTool({ adapter, auth }, payload),
       ).rejects.toThrow("Simulated D1 interruption before write batch #2");
+      expect((await listAllMemories(adapter, true)).length).toBe(0);
 
-      // Attempt 2: retry exact same payload without interruption
+      // Attempt 2: retry exact same payload without interruption -> atomic 1,001 publish
       faultD1.failOnWriteBatch(null);
       faultD1.resetCount();
       const retryResult = await importMemoryTool({ adapter, auth }, payload);
       expect(retryResult.total).toBe(1001);
-      expect(retryResult.imported).toBe(1);
-      expect(retryResult.skipped).toBe(1000);
+      expect(retryResult.imported).toBe(1001);
+      expect(retryResult.skipped).toBe(0);
+      expect(retryResult.conflicted).toBe(0);
       expect(faultD1.getCount()).toBeLessThanOrEqual(50);
 
       // Verify full state: 1,001 total, 1,000 active, A points to actual DB ID of B, zero orphans/cycles
@@ -313,13 +319,20 @@ describe("P4-04 OB-03: Interrupted D1 import recovery vs Q10 preservation", () =
 
       const payload = { version: 1 as const, memories };
 
-      // Interrupt right before write batch #7 (after 6,000 rows committed)
+      // Interrupt right before staging batch #7 -> M1-a commits 0 partial rows to memories!
       faultD1.failOnWriteBatch(7);
       faultD1.resetCount();
       await expect(
         importMemoryTool({ adapter, auth }, payload),
       ).rejects.toThrow("Simulated D1 interruption before write batch #7");
       expect(faultD1.getCount()).toBeLessThanOrEqual(50);
+      const afterAbortCount = await adapter.listMemories({
+        allowedScenes: ["*"],
+        includeSuperseded: true,
+        limit: 1,
+        offset: 0,
+      });
+      expect(afterAbortCount.total).toBe(0);
 
       // Retry to completion and measure D1 query count
       faultD1.failOnWriteBatch(null);
@@ -327,8 +340,9 @@ describe("P4-04 OB-03: Interrupted D1 import recovery vs Q10 preservation", () =
       const retry = await importMemoryTool({ adapter, auth }, payload);
       const retryQueries = faultD1.getCount();
       expect(retry.total).toBe(12_000);
-      expect(retry.imported).toBe(6_000);
-      expect(retry.skipped).toBe(6_000);
+      expect(retry.imported).toBe(12_000);
+      expect(retry.skipped).toBe(0);
+      expect(retry.conflicted).toBe(0);
       expect(retryQueries).toBeLessThanOrEqual(50);
 
       // getMemoryStats counts active (non-superseded) memories = 12,000 - 3 superseded chain items.
@@ -423,16 +437,22 @@ describe("P4-04 OB-03: Interrupted D1 import recovery vs Q10 preservation", () =
         ],
       };
       const second = await importMemoryTool({ adapter, auth }, export2);
-      expect(second.imported).toBe(1);
-      expect(second.skipped).toBe(1);
+      expect(second.imported).toBe(0);
+      expect(second.skipped).toBe(0);
+      expect(second.conflicted).toBe(2);
+      expect(second.conflict_groups).toHaveLength(1);
+      expect(second.conflict_groups[0]!.conflicting_items[0]!.reason).toBe(
+        "target_active_import_superseded",
+      );
 
-      // Per Q10 (still open, do not change behavior): existing valid active A is NOT overwritten
+      // Per Q10 (finalized): existing valid active A is preserved AND replacement B is skipped with the conflicted group
       const active = await listMemoriesTool(
         { adapter, auth },
         { scene: "Decisions" },
       );
-      expect(active.items).toHaveLength(2);
-      expect(active.items.every((m) => m.superseded_by === null)).toBe(true);
+      expect(active.items).toHaveLength(1);
+      expect(active.items[0]!.content).toBe("Q10 original decision A");
+      expect(active.items[0]!.superseded_by).toBeNull();
     } finally {
       await adapter.close();
     }
@@ -557,10 +577,16 @@ describe("P4-04 OB-03: Interrupted D1 import recovery vs Q10 preservation", () =
 
       faultD1.failOnWriteBatch(null);
       faultD1.resetCount();
+      const startMs = Date.now();
       const retry = await importMemoryTool({ adapter: d1, auth }, payload);
-      expect(retry.imported).toBe(6_000);
-      expect(retry.skipped).toBe(6_000);
+      const elapsedMs = Date.now() - startMs;
+      expect(retry.imported).toBe(12_000);
+      expect(retry.skipped).toBe(0);
+      expect(retry.conflicted).toBe(0);
       expect(faultD1.getCount()).toBeLessThanOrEqual(50);
+      console.info(
+        `[MERGE_D1_12000_METRICS] elapsed_ms=${elapsedMs} total_d1_queries=${faultD1.getCount()}`,
+      );
       await verifyChainEndpoints(d1);
     } finally {
       await proxy.dispose();

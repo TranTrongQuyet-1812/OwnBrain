@@ -7,6 +7,8 @@ import {
   DuplicateMemoryError,
   InvalidSupersedeError,
   MemoryNotFoundError,
+  MergeConflictRetryError,
+  MergeStagingIncompleteError,
   RestoreConflictError,
   RestoreInProgressError,
   RestoreTargetNotEmptyError,
@@ -23,6 +25,11 @@ import {
   type Memory,
   type MemorySearchResult,
   type MemoryStats,
+  type MergeDbMemoryMatch,
+  type MergeLookupInput,
+  type MergeLookupSnapshot,
+  type PublishMergeRecordsInput,
+  type PublishMergeRecordsResult,
   type RestoreSnapshotResult,
   type SearchMemoriesQuery,
   type StartOrResumeRestoreInput,
@@ -41,10 +48,13 @@ import {
   extractSearchTokens,
   isDuplicateMemoryConstraintError,
   mapMemoryRow,
+  mapMergeDbMemoryMatchRow,
   mapRestoreSessionRow,
   mapTokenRow,
   mapWebSessionRow,
   MAX_SQL_TOKEN_BRANCHES,
+  MEMORIES_VERSION_SELECT_SQL,
+  MERGE_MATCH_SELECT_COLUMNS,
   rankChunkedSearchRows,
   rankSearchRows,
   RELINK_SUPERSEDED_BEFORE_SCENE_CLEAR_SQL,
@@ -1357,6 +1367,135 @@ export class SQLiteAdapter implements StorageAdapter {
         db.exec("ROLLBACK");
       } catch {
         // Ignore rollback failure.
+      }
+      throw err;
+    }
+  }
+
+  async readMergeLookupSnapshot(
+    input: MergeLookupInput,
+  ): Promise<MergeLookupSnapshot> {
+    return this.runReadWithRestoreGuard((db) => {
+      const versionRow = db
+        .prepare(MEMORIES_VERSION_SELECT_SQL)
+        .get() as SqlRow | undefined;
+      const memoriesVersion = Number(versionRow?.version ?? 0);
+
+      const sceneRows = db
+        .prepare("SELECT scene FROM memories GROUP BY scene ORDER BY MIN(row_id) ASC")
+        .all() as SqlRow[];
+      const distinctScenes = sceneRows.map((r) => String(r.scene));
+
+      const matchedByHash: MergeDbMemoryMatch[] = [];
+      if (input.contentHashes.length > 0) {
+        const uniqueHashes = Array.from(new Set(input.contentHashes));
+        const stmt = db.prepare(
+          `SELECT ${MERGE_MATCH_SELECT_COLUMNS}
+           FROM memories m
+           LEFT JOIN memories t ON m.superseded_by = t.id
+           WHERE m.content_hash IN (SELECT value FROM json_each(?))`,
+        );
+        for (let offset = 0; offset < uniqueHashes.length; offset += 500) {
+          const slice = uniqueHashes.slice(offset, offset + 500);
+          const rows = stmt.all(JSON.stringify(slice)) as SqlRow[];
+          for (const row of rows) {
+            matchedByHash.push(mapMergeDbMemoryMatchRow(row));
+          }
+        }
+      }
+
+      const externalById: MergeDbMemoryMatch[] = [];
+      if (input.externalIds.length > 0) {
+        const uniqueIds = Array.from(new Set(input.externalIds));
+        const stmt = db.prepare(
+          `SELECT ${MERGE_MATCH_SELECT_COLUMNS}
+           FROM memories m
+           LEFT JOIN memories t ON m.superseded_by = t.id
+           WHERE m.id IN (SELECT value FROM json_each(?))`,
+        );
+        for (let offset = 0; offset < uniqueIds.length; offset += 500) {
+          const slice = uniqueIds.slice(offset, offset + 500);
+          const rows = stmt.all(JSON.stringify(slice)) as SqlRow[];
+          for (const row of rows) {
+            externalById.push(mapMergeDbMemoryMatchRow(row));
+          }
+        }
+      }
+
+      return {
+        memoriesVersion,
+        distinctScenes,
+        matchedByHash,
+        externalById,
+      };
+    });
+  }
+
+  async publishMergeRecordsAtomic(
+    input: PublishMergeRecordsInput,
+  ): Promise<PublishMergeRecordsResult> {
+    if (input.records.length === 0) {
+      return { imported: 0, versionAfter: input.expectedVersion };
+    }
+
+    const db = this.requireDb();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      this.assertNoActiveRestoreInTx(db);
+
+      const verRow = db
+        .prepare(MEMORIES_VERSION_SELECT_SQL)
+        .get() as SqlRow | undefined;
+      const actualVersion = Number(verRow?.version ?? 0);
+      if (actualVersion !== input.expectedVersion) {
+        db.exec("ROLLBACK");
+        throw new MergeConflictRetryError();
+      }
+
+      // Plain INSERT (never OR IGNORE): any unexpected duplicate or constraint anomaly aborts
+      // the entire BEGIN IMMEDIATE transaction with 0 partial rows committed.
+      const insertStmt = db.prepare(
+        `INSERT INTO memories (
+          id, content, type, scene, scene_key, priority, device, client,
+          content_normalized, content_hash, superseded_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const r of input.records) {
+        insertStmt.run(
+          r.id,
+          r.content,
+          r.type,
+          r.scene,
+          canonicalizeScene(r.scene),
+          r.priority,
+          r.device,
+          r.client,
+          r.content_normalized,
+          r.content_hash,
+          r.superseded_by ?? null,
+          r.created_at,
+          r.updated_at,
+        );
+      }
+
+      const afterVerRow = db
+        .prepare(MEMORIES_VERSION_SELECT_SQL)
+        .get() as SqlRow | undefined;
+      const versionAfter = Number(afterVerRow?.version ?? 0);
+      if (versionAfter !== actualVersion + input.records.length) {
+        db.exec("ROLLBACK");
+        throw new MergeStagingIncompleteError(
+          `Expected ${input.records.length} published merge rows, but version advanced by ${versionAfter - actualVersion}`,
+        );
+      }
+
+      db.exec("COMMIT");
+      return { imported: input.records.length, versionAfter };
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure if already rolled back.
       }
       throw err;
     }

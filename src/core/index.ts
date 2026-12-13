@@ -7,3 +7,4 @@ export * from "./auth.js";
 export * from "./memory-tools.js";
 export * from "./admin-tools.js";
 export * from "./restore.js";
+export * from "./merge.js";

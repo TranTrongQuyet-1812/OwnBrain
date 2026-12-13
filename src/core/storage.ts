@@ -104,6 +104,36 @@ export class RestoreFileInvalidError extends Error {
   }
 }
 
+/**
+ * Thrown when the target store's `memories_version` changed between the Q10 Merge
+ * conflict-lookup snapshot and the atomic publish transaction (HTTP 409).
+ */
+export class MergeConflictRetryError extends Error {
+  readonly code = "MERGE_CONFLICT_RETRY";
+
+  constructor(
+    message = "Target memories changed concurrently during merge; zero records were committed — please retry",
+  ) {
+    super(message);
+    this.name = "MergeConflictRetryError";
+  }
+}
+
+/**
+ * Thrown when `merge_staging` is incomplete or inconsistent at the moment of atomic
+ * Q10 Merge publish on D1 (zero records committed to `memories`, HTTP 409).
+ */
+export class MergeStagingIncompleteError extends Error {
+  readonly code = "MERGE_STAGING_INCOMPLETE";
+
+  constructor(
+    message = "Staged merge rows were incomplete at publish time; zero records were committed — please retry",
+  ) {
+    super(message);
+    this.name = "MergeStagingIncompleteError";
+  }
+}
+
 export type CreateMemoryRecord = Omit<Memory, "superseded_by"> & {
   superseded_by?: string | null;
 };
@@ -281,6 +311,40 @@ export interface RestoreSnapshotResult {
   memories: Memory[];
 }
 
+export interface MergeLookupInput {
+  contentHashes: readonly string[];
+  externalIds: readonly string[];
+}
+
+export interface MergeDbMemoryMatch {
+  id: string;
+  scene: string;
+  scene_key: string;
+  content_hash: string;
+  superseded_by: string | null;
+  target_scene_key: string | null;
+  target_content_hash: string | null;
+}
+
+export interface MergeLookupSnapshot {
+  memoriesVersion: number;
+  distinctScenes: string[];
+  matchedByHash: MergeDbMemoryMatch[];
+  externalById: MergeDbMemoryMatch[];
+}
+
+export interface PublishMergeRecordsInput {
+  mergeId: string;
+  expectedVersion: number;
+  records: readonly CreateMemoryRecord[];
+  nowEpochSeconds: number;
+}
+
+export interface PublishMergeRecordsResult {
+  imported: number;
+  versionAfter: number;
+}
+
 /**
  * Runtime-agnostic async storage contract shared by SQLite and Cloudflare D1.
  * - Every operation must execute without interactive transactions (D1 has none).
@@ -369,4 +433,21 @@ export interface StorageAdapter {
    * as `aborted` ONLY when `sessionId` is still `in_progress`. Never touches tokens/sessions.
    */
   abortRestoreSession(sessionId: string, finishedAt: string): Promise<boolean>;
+
+  /**
+   * Reads `memories_version`, existing scene spellings, hash matches (with `LEFT JOIN` to
+   * their `superseded_by` target's Q3 key), and external IDs in ONE atomic snapshot (guarded
+   * against active restore sessions).
+   */
+  readMergeLookupSnapshot(input: MergeLookupInput): Promise<MergeLookupSnapshot>;
+
+  /**
+   * Atomically publishes clean Q10 Merge records ONLY when no restore is active AND
+   * `memories_version === expectedVersion` (plus full contiguous `merge_staging` completeness
+   * on D1). Uses plain `INSERT` (never `OR IGNORE`) so any unexpected anomaly aborts the
+   * entire transaction with zero partial rows committed.
+   */
+  publishMergeRecordsAtomic(
+    input: PublishMergeRecordsInput,
+  ): Promise<PublishMergeRecordsResult>;
 }
