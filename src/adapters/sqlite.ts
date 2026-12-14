@@ -318,21 +318,62 @@ export class SQLiteAdapter implements StorageAdapter {
     return { ...record, superseded_by: supersededBy };
   }
 
+  private async runImmediateTxWithBusyRetry<T>(
+    db: DatabaseSync,
+    fn: (db: DatabaseSync) => T,
+  ): Promise<T> {
+    for (let attempt = 0; attempt < INIT_BUSY_MAX_ATTEMPTS; attempt++) {
+      let txOpen = false;
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        txOpen = true;
+      } catch (err) {
+        if (!isSqliteBusyError(err) || attempt === INIT_BUSY_MAX_ATTEMPTS - 1) {
+          throw err;
+        }
+        const delayMs = 15 + attempt * 10 + Math.floor(Math.random() * 15);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+
+      // Run synchronously from BEGIN IMMEDIATE through COMMIT/ROLLBACK with zero
+      // `await` so concurrent callers sharing one SQLite connection never interleave
+      // transactions or roll back each other's transaction.
+      try {
+        const result = fn(db);
+        db.exec("COMMIT");
+        txOpen = false;
+        return result;
+      } catch (err) {
+        if (txOpen) {
+          try {
+            db.exec("ROLLBACK");
+          } catch {
+            // Ignore rollback failure when transaction is already closed.
+          }
+        }
+        throw err;
+      }
+    }
+    throw new Error(
+      "Failed to acquire SQLite write transaction after busy retries",
+    );
+  }
+
   async rememberMemoryAtomic(
     input: RememberMemoryAtomicInput,
   ): Promise<RememberMemoryAtomicResult> {
     const db = this.requireDb();
     const { record, sceneKey, supersedesId, expectedSupersedesSceneKey } = input;
-    await execWithBusyRetry(db, "BEGIN IMMEDIATE");
-    try {
-      this.assertNoActiveRestoreInTx(db);
+    return this.runImmediateTxWithBusyRetry(db, (txDb) => {
+      this.assertNoActiveRestoreInTx(txDb);
 
       let supersedesTarget: {
         id: string;
         superseded_by: string | null;
       } | null = null;
       if (supersedesId !== undefined) {
-        const targetRow = db
+        const targetRow = txDb
           .prepare("SELECT id, scene_key, superseded_by FROM memories WHERE id = ?")
           .get(supersedesId) as SqlRow | undefined;
         if (
@@ -340,7 +381,6 @@ export class SQLiteAdapter implements StorageAdapter {
           (expectedSupersedesSceneKey !== undefined &&
             String(targetRow.scene_key) !== expectedSupersedesSceneKey)
         ) {
-          db.exec("COMMIT");
           return { status: "supersedes_not_found" };
         }
         supersedesTarget = {
@@ -352,7 +392,7 @@ export class SQLiteAdapter implements StorageAdapter {
         };
       }
 
-      const existingRow = db
+      const existingRow = txDb
         .prepare(
           `SELECT m.row_id, ${MEMORY_COLUMNS}
            FROM memories m
@@ -368,7 +408,7 @@ export class SQLiteAdapter implements StorageAdapter {
       if (!existingRow) {
         // Plain INSERT (never OR IGNORE) so unexpected constraint errors such as a
         // colliding ID on a different Q3 key abort and roll back the entire transaction.
-        db.prepare(
+        txDb.prepare(
           `INSERT INTO memories (
             id, content, type, scene, scene_key, priority, device, client,
             content_normalized, content_hash, superseded_by, created_at, updated_at
@@ -390,7 +430,7 @@ export class SQLiteAdapter implements StorageAdapter {
         status = "created";
         winner = { ...record, superseded_by: null };
       } else if (existingRow.superseded_by != null) {
-        db.prepare(
+        txDb.prepare(
           `UPDATE memories
            SET type = ?, priority = ?, superseded_by = NULL, updated_at = ?
            WHERE row_id = ?`,
@@ -421,7 +461,7 @@ export class SQLiteAdapter implements StorageAdapter {
         supersedesTarget.id !== winner.id &&
         supersedesTarget.superseded_by !== winner.id
       ) {
-        db.prepare(
+        txDb.prepare(
           `UPDATE memories
            SET superseded_by = ?, updated_at = ?
            WHERE id = ?`,
@@ -429,16 +469,8 @@ export class SQLiteAdapter implements StorageAdapter {
         supersededUpdated = true;
       }
 
-      db.exec("COMMIT");
       return { status, memory: winner, supersededUpdated };
-    } catch (err) {
-      try {
-        db.exec("ROLLBACK");
-      } catch {
-        // Ignore rollback failure when transaction is already closed.
-      }
-      throw err;
-    }
+    });
   }
 
   async createMemoriesBatch(

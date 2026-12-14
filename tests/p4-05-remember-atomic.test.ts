@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -17,6 +17,7 @@ import { SQLiteAdapter } from "../src/adapters/sqlite.js";
 import {
   canonicalizeScene,
   computeContentHash,
+  createDeviceToken,
   createLocalStdioAuthContext,
   listMemoriesTool,
   MemoryNotFoundError,
@@ -26,6 +27,7 @@ import {
   updateMemoryTool,
   type StorageAdapter,
 } from "../src/core/index.js";
+import { createHttpApp } from "../src/server/http-app.js";
 
 interface ProxyEnv {
   DB: D1DatabaseLike;
@@ -285,21 +287,80 @@ function wrapWithDeterministicBarrier(
   };
 }
 
+/**
+ * Simultaneous-release barrier on ONE shared adapter connection: holds `count`
+ * concurrent callers at the entry of `rememberMemoryAtomic` until all arrive,
+ * then releases them at the exact same instant WITHOUT waiting for the first
+ * caller to finish (reproduces same-connection nested-transaction races).
+ */
+function wrapWithSimultaneousReleaseBarrier(
+  adapter: StorageAdapter,
+  count = 2,
+): StorageAdapter {
+  let arrived = 0;
+  let releaseAll!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseAll = resolve;
+  });
+
+  return new Proxy(adapter, {
+    get(target, prop, receiver) {
+      if (prop === "rememberMemoryAtomic") {
+        return async (
+          ...args: Parameters<StorageAdapter["rememberMemoryAtomic"]>
+        ) => {
+          arrived += 1;
+          if (arrived === count) {
+            releaseAll();
+          }
+          await gate;
+          return target.rememberMemoryAtomic(...args);
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+}
+
 describe("P4-05 Findings 1 & 4 — Atomic rememberMemoryAtomic, concurrency, rollback, idempotent retry, and D1 cost", () => {
   const tempDirs: string[] = [];
-  let proxy: PlatformProxy<ProxyEnv>;
+  let d1TempDir: string | undefined;
+  let proxy: PlatformProxy<ProxyEnv> | undefined;
 
   beforeAll(async () => {
+    d1TempDir = mkdtempSync(join(tmpdir(), "ownbrain-p405-atomic-d1-"));
+    const configPath = join(d1TempDir, "wrangler.toml");
+    writeFileSync(
+      configPath,
+      [
+        'name = "ownbrain-p405-atomic-d1-test"',
+        'compatibility_date = "2026-10-05"',
+        "",
+        "[[d1_databases]]",
+        'binding = "DB"',
+        'database_name = "ownbrain-p405-atomic-d1"',
+        'database_id = "00000000-0000-0000-0000-000000000012"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
     proxy = await getPlatformProxy<ProxyEnv>({
-      configPath: join(process.cwd(), "wrangler.toml"),
+      configPath,
+      persist: { path: join(d1TempDir, ".wrangler-state") },
+      remoteBindings: false,
     });
   }, 30_000);
 
   afterAll(async () => {
+    if (proxy) {
+      await proxy.dispose();
+    }
+    if (d1TempDir) {
+      rmSync(d1TempDir, { recursive: true, force: true });
+    }
     for (const dir of tempDirs) {
       rmSync(dir, { recursive: true, force: true });
     }
-    await proxy?.dispose();
   });
 
   it("Finding 1: deterministically preserves A -> C and B -> C under BOTH concurrent winner orders, sequential/reversed order, and pre-existing C (SQLite & local D1)", async () => {
@@ -431,7 +492,128 @@ describe("P4-05 Findings 1 & 4 — Atomic rememberMemoryAtomic, concurrency, rol
     };
 
     await runOnBackend(createSqliteBackend(tempDirs));
-    await runOnBackend(createD1Backend(proxy.env.DB));
+    await runOnBackend(createD1Backend(proxy!.env.DB));
+  }, 45_000);
+
+  it("Review Round 2 Blocker 2: simultaneous release on ONE shared connection (direct adapter & Hono HTTP POST /api/memories) succeeds without nested-transaction errors (SQLite & local D1)", async () => {
+    const auth = createLocalStdioAuthContext();
+
+    const runOnBackend = async (createBackend: () => Promise<RawSqlBackend>) => {
+      // 2a. Direct shared adapter simultaneous release (both callers enter rememberMemoryAtomic together)
+      const backendDirect = await createBackend();
+      try {
+        const a = await rememberTool(
+          { adapter: backendDirect.adapter, auth },
+          { content: "Shared-conn A", scene: "OwnBrain" },
+        );
+        const b = await rememberTool(
+          { adapter: backendDirect.adapter, auth },
+          { content: "Shared-conn B", scene: "OwnBrain" },
+        );
+
+        const barrierAdapter = wrapWithSimultaneousReleaseBarrier(
+          backendDirect.adapter,
+          2,
+        );
+        const cContent = "Shared-conn unified C";
+        const [rA, rB] = await Promise.all([
+          rememberTool(
+            { adapter: barrierAdapter, auth },
+            { content: cContent, scene: "OwnBrain", supersedes: a.id },
+          ),
+          rememberTool(
+            { adapter: barrierAdapter, auth },
+            { content: cContent, scene: "OwnBrain", supersedes: b.id },
+          ),
+        ]);
+
+        expect(rA.id).toBe(rB.id);
+        expect([rA.duplicate, rB.duplicate].sort()).toEqual([false, true]);
+        const rows = await backendDirect.reopenAndReadAll();
+        const cRows = rows.filter((r) => r.content === cContent);
+        expect(cRows).toHaveLength(1);
+        expect(cRows[0]!.superseded_by).toBeNull();
+        expect(rows.find((r) => r.id === a.id)?.superseded_by).toBe(rA.id);
+        expect(rows.find((r) => r.id === b.id)?.superseded_by).toBe(rA.id);
+      } finally {
+        await backendDirect.close();
+      }
+
+      // 2b. Two simultaneous HTTP POST /api/memories through Hono sharing ONE adapter (expect 201 + 200, NEVER 500)
+      const backendHttp = await createBackend();
+      try {
+        const fixedNow = () => new Date("2026-12-14T12:00:00.000Z");
+        const rwToken = await createDeviceToken(
+          backendHttp.adapter,
+          {
+            name: "concurrent-http-rw",
+            allowed_scenes: ["OwnBrain"],
+            permissions: "read_write",
+            expires_at: "2027-12-14T00:00:00.000Z",
+          },
+          { now: fixedNow() },
+        );
+        const a = await rememberTool(
+          { adapter: backendHttp.adapter, auth, now: fixedNow },
+          { content: "HTTP shared-conn A", scene: "OwnBrain" },
+        );
+        const b = await rememberTool(
+          { adapter: backendHttp.adapter, auth, now: fixedNow },
+          { content: "HTTP shared-conn B", scene: "OwnBrain" },
+        );
+
+        const barrierAdapter = wrapWithSimultaneousReleaseBarrier(
+          backendHttp.adapter,
+          2,
+        );
+        const app = createHttpApp({ adapter: barrierAdapter, now: fixedNow });
+        const cContent = "HTTP shared-conn unified C";
+
+        const [res1, res2] = await Promise.all([
+          app.request("http://localhost/api/memories", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${rwToken.token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              content: cContent,
+              scene: "OwnBrain",
+              supersedes: a.id,
+            }),
+          }),
+          app.request("http://localhost/api/memories", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${rwToken.token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              content: cContent,
+              scene: "OwnBrain",
+              supersedes: b.id,
+            }),
+          }),
+        ]);
+
+        expect([res1.status, res2.status].sort()).toEqual([200, 201]);
+        const body1 = (await res1.json()) as { id: string; duplicate: boolean };
+        const body2 = (await res2.json()) as { id: string; duplicate: boolean };
+        expect(body1.id).toBe(body2.id);
+
+        const rows = await backendHttp.reopenAndReadAll();
+        const cRows = rows.filter((r) => r.content === cContent);
+        expect(cRows).toHaveLength(1);
+        expect(cRows[0]!.superseded_by).toBeNull();
+        expect(rows.find((r) => r.id === a.id)?.superseded_by).toBe(body1.id);
+        expect(rows.find((r) => r.id === b.id)?.superseded_by).toBe(body1.id);
+      } finally {
+        await backendHttp.close();
+      }
+    };
+
+    await runOnBackend(createSqliteBackend(tempDirs));
+    await runOnBackend(createD1Backend(proxy!.env.DB));
   }, 45_000);
 
   it("Finding 1 (multi-process): two real OS MCP stdio processes sharing one SQLite file preserve both A -> C and B -> C across 6 concurrent rounds", async () => {
@@ -728,7 +910,7 @@ describe("P4-05 Findings 1 & 4 — Atomic rememberMemoryAtomic, concurrency, rol
     };
 
     await runOnBackend(createSqliteBackend(tempDirs));
-    await runOnBackend(createD1Backend(proxy.env.DB));
+    await runOnBackend(createD1Backend(proxy!.env.DB));
   }, 45_000);
 
   it("Finding 1 & 4 invariants: reverse-cycle freedom, self-supersede, Q3 case-insensitive scene race, concurrent target delete/move, and Restore lock (SQLite & local D1)", async () => {
@@ -948,12 +1130,12 @@ describe("P4-05 Findings 1 & 4 — Atomic rememberMemoryAtomic, concurrency, rol
     };
 
     await runOnBackend(createSqliteBackend(tempDirs));
-    await runOnBackend(createD1Backend(proxy.env.DB));
+    await runOnBackend(createD1Backend(proxy!.env.DB));
   }, 45_000);
 
   it("Review Condition 3: measures exact local D1 calls, SQL statement count, and max bind params across all 6 remember scenarios", async () => {
     const auth = createLocalStdioAuthContext();
-    await resetD1(proxy.env.DB);
+    await resetD1(proxy!.env.DB);
 
     // Transparent D1 instrumentation wrapper
     let d1RoundTrips = 0;
@@ -995,7 +1177,7 @@ describe("P4-05 Findings 1 & 4 — Atomic rememberMemoryAtomic, concurrency, rol
 
     const instrumentedDb: D1DatabaseLike = {
       prepare(query: string) {
-        return wrapStmt(proxy.env.DB.prepare(query), 0);
+        return wrapStmt(proxy!.env.DB.prepare(query), 0);
       },
       async batch<T>(statements: D1PreparedStatementLike[]) {
         d1RoundTrips += 1;
@@ -1008,7 +1190,7 @@ describe("P4-05 Findings 1 & 4 — Atomic rememberMemoryAtomic, concurrency, rol
             (s as unknown as { __raw?: D1PreparedStatementLike }).__raw ?? s
           );
         });
-        return proxy.env.DB.batch<T>(rawStmts);
+        return proxy!.env.DB.batch<T>(rawStmts);
       },
     };
 

@@ -117,6 +117,7 @@ describe("P4-05 independent fixes — Backup source preservation (Finding 2), Da
     proxy = await getPlatformProxy<LocalP405D1Env>({
       configPath,
       persist: { path: join(d1TempDir, ".wrangler-state") },
+      remoteBindings: false,
     });
   }, 30_000);
 
