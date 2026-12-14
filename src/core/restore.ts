@@ -218,6 +218,17 @@ export function buildQ3Key(scene: string, contentHash: string): string {
 }
 
 /**
+ * Canonical display spelling for Restore & Snapshot fingerprinting:
+ * maps any legacy case variant of the default scene (e.g. lowercase `general`) to
+ * `General` while preserving exact casing of all other scenes.
+ */
+export function normalizeRestoreScene(scene: string): string {
+  return canonicalizeScene(scene) === canonicalizeScene(DEFAULT_SCENE)
+    ? DEFAULT_SCENE
+    : scene;
+}
+
+/**
  * Computes an ID-independent cryptographic fingerprint of a consistent memory snapshot.
  * - Uses Q3 `(canonicalizeScene(scene), computeContentHash(content))` to identify memories and
  *   superseded_by targets across different stores (where internal IDs change).
@@ -238,14 +249,15 @@ export async function computeSnapshotFingerprint(
 
   for (let i = 0; i < memories.length; i++) {
     const m = memories[i]!;
+    const normScene = normalizeRestoreScene(m.scene);
     const contentHash = m.content_hash ?? (await computeContentHash(m.content));
-    const q3Key = buildQ3Key(m.scene, contentHash);
+    const q3Key = buildQ3Key(normScene, contentHash);
     q3Keys.push(q3Key);
     rawHashes.push(await sha256Hex(m.content));
     if (m.id) {
       idToQ3Key.set(m.id, q3Key);
     }
-    byScene[m.scene] = (byScene[m.scene] ?? 0) + 1;
+    byScene[normScene] = (byScene[normScene] ?? 0) + 1;
     if (m.superseded_by === null && (m.superseded_target_q3_key ?? null) === null) {
       active++;
     } else {
@@ -256,14 +268,15 @@ export async function computeSnapshotFingerprint(
   const canonicalEntries: string[] = [];
   for (let i = 0; i < memories.length; i++) {
     const m = memories[i]!;
+    const normScene = normalizeRestoreScene(m.scene);
     let targetKey: string | null = m.superseded_target_q3_key ?? null;
     if (targetKey === null && m.superseded_by !== null) {
       targetKey = idToQ3Key.get(m.superseded_by) ?? `missing:${m.superseded_by}`;
     }
     canonicalEntries.push(
       JSON.stringify([
-        canonicalizeScene(m.scene),
-        m.scene,
+        canonicalizeScene(normScene),
+        normScene,
         q3Keys[i]!,
         rawHashes[i]!,
         m.type,
@@ -444,10 +457,7 @@ export async function prepareRestorePlan(
     }
 
     // Preserve scene spelling (mapping lowercase `general` -> `General` per Q11/P4-03 rule)
-    const scene =
-      canonicalizeScene(item.scene) === canonicalizeScene(DEFAULT_SCENE)
-        ? DEFAULT_SCENE
-        : item.scene;
+    const scene = normalizeRestoreScene(item.scene);
     normalizedScenes.push(scene);
 
     const contentHash = await computeContentHash(item.content);
@@ -851,10 +861,7 @@ export async function applyRestoreChunkTool(
       assertNoSecret(item.superseded_target.scene);
     }
 
-    const scene =
-      canonicalizeScene(item.scene) === canonicalizeScene(DEFAULT_SCENE)
-        ? DEFAULT_SCENE
-        : item.scene;
+    const scene = normalizeRestoreScene(item.scene);
     const contentHash = await computeContentHash(item.content);
 
     preparedRecords.push({

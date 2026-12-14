@@ -111,7 +111,12 @@ export const DASHBOARD_APP_JS = `"use strict";
       errSessionExpired: "Your session has expired. Please sign in again.",
       errSessionExpiredDraft: "Your session has expired. Your unsaved draft is preserved — sign in again to continue.",
       errInvalidJson: "Selected file is not valid JSON.",
-      importSummary: "Imported: {imported} | Skipped duplicates: {skipped} | Blocked by Secret Guard: {blocked}",
+      importSummary: "Imported: {imported} | Skipped duplicates: {skipped} | Conflicted: {conflicted} | Blocked by Secret Guard: {blocked}",
+      conflictGroupLine: "Conflict group {groupId} ({size} item(s), skipped indices: {indices})",
+      conflictReason_target_active_import_superseded: "target is active, import marks it superseded",
+      conflictReason_target_superseded_import_active: "target is superseded, import marks it active",
+      conflictReason_different_replacement: "target and import point to different replacements",
+      conflictReason_in_file_conflicting_states: "conflicting states within the import file",
       expiresPrefix: "Expires: ",
       neverText: "never",
       neverUsedText: "never",
@@ -221,7 +226,12 @@ export const DASHBOARD_APP_JS = `"use strict";
       errSessionExpired: "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
       errSessionExpiredDraft: "Phiên đăng nhập đã hết hạn. Nội dung đang soạn đã được giữ lại — hãy đăng nhập lại để tiếp tục.",
       errInvalidJson: "File đã chọn không phải JSON hợp lệ.",
-      importSummary: "Đã nhập: {imported} | Bỏ qua trùng: {skipped} | Secret Guard chặn: {blocked}",
+      importSummary: "Đã nhập: {imported} | Bỏ qua trùng: {skipped} | Xung đột: {conflicted} | Secret Guard chặn: {blocked}",
+      conflictGroupLine: "Nhóm xung đột {groupId} ({size} mục, bỏ qua các chỉ số: {indices})",
+      conflictReason_target_active_import_superseded: "kho đích đang hiệu lực, file nhập đánh dấu đã thay thế",
+      conflictReason_target_superseded_import_active: "kho đích đã thay thế, file nhập coi là đang hiệu lực",
+      conflictReason_different_replacement: "kho đích và file nhập trỏ tới hai bản thay thế khác nhau",
+      conflictReason_in_file_conflicting_states: "xung đột trạng thái ngay bên trong file nhập",
       expiresPrefix: "Hết hạn: ",
       neverText: "không giới hạn",
       neverUsedText: "chưa dùng",
@@ -1356,9 +1366,38 @@ export const DASHBOARD_APP_JS = `"use strict";
           summary.textContent = t("importSummary", {
             imported: res.data.imported || 0,
             skipped: res.data.skipped || 0,
+            conflicted: res.data.conflicted || 0,
             blocked: res.data.blocked || 0
           });
           resultBox.appendChild(summary);
+          var conflictGroups = res.data.conflict_groups || [];
+          for (var g = 0; g < conflictGroups.length; g++) {
+            var grp = conflictGroups[g];
+            var grpLine = document.createElement("p");
+            grpLine.className = "field-help";
+            grpLine.textContent = t("conflictGroupLine", {
+              groupId: String(grp.group_id || ("grp_" + (g + 1))),
+              size: Number(grp.group_size || 0),
+              indices: (grp.skipped_source_indices || []).map(function (idx) {
+                return "#" + String(idx);
+              }).join(", ")
+            });
+            resultBox.appendChild(grpLine);
+            var cItems = grp.conflicting_items || [];
+            for (var ci = 0; ci < cItems.length; ci++) {
+              var item = cItems[ci];
+              var reasonKey = "conflictReason_" + String(item.reason || "");
+              var reasonLabel = t(reasonKey);
+              if (reasonLabel === reasonKey) reasonLabel = String(item.reason || "");
+              var detailLine = document.createElement("p");
+              detailLine.className = "field-help";
+              detailLine.textContent =
+                "  #" + String(item.source_index) +
+                " [" + String(item.scene || "") + "]: " +
+                reasonLabel;
+              resultBox.appendChild(detailLine);
+            }
+          }
           var blockedItems = res.data.blocked_items || [];
           for (var b = 0; b < blockedItems.length; b++) {
             var line = document.createElement("p");

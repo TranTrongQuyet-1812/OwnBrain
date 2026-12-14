@@ -327,14 +327,21 @@ export async function executeBasicMerge(
       }
     } else if (externalByIdMap.has(occ.rawSupersededBy)) {
       const ext = externalByIdMap.get(occ.rawSupersededBy)!;
-      if (ext.superseded_by === null) {
+      const extQ3Key = `${ext.scene_key}\u0000${ext.content_hash}`;
+      if (extQ3Key === occ.q3Key) {
+        resolved = { kind: "none", targetKey: null, externalId: null };
+      } else {
+        // Distinguish an existing DB record (active OR superseded in history) from a missing ID:
+        // preserve the direct link (`ext.id`), AND union into the file's connected component
+        // whenever that Q3 key also appears in the import file so conflict groups stay unified.
         resolved = {
           kind: "external",
-          targetKey: `${ext.scene_key}\u0000${ext.content_hash}`,
+          targetKey: extQ3Key,
           externalId: ext.id,
         };
-      } else {
-        resolved = { kind: "none", targetKey: null, externalId: null };
+        if (occurrencesByKey.has(extQ3Key)) {
+          dsu.union(occ.q3Key, extQ3Key);
+        }
       }
     } else {
       resolved = { kind: "none", targetKey: null, externalId: null };
