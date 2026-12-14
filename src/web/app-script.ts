@@ -789,6 +789,10 @@ export const DASHBOARD_APP_JS = `"use strict";
     return article;
   }
 
+  function normalizeTextareaLineEndings(text) {
+    return String(text == null ? "" : text).replace(/\\r\\n|\\r/g, "\\n");
+  }
+
   function openEditor(item) {
     state.lastCreatedMemoryId = null;
     $("editor-error").hidden = true;
@@ -798,19 +802,21 @@ export const DASHBOARD_APP_JS = `"use strict";
     $("btn-editor-cancel").textContent = t("cancel");
 
     if (item) {
-      state.editingOriginal = {
-        id: item.id,
-        content: item.content,
-        scene: item.scene,
-        type: item.type,
-        priority: Number(item.priority)
-      };
       $("editor-title").textContent = t("editMemoryTitle");
       $("edit-id").value = item.id;
       $("edit-content").value = item.content;
       $("edit-scene").value = item.scene;
       $("edit-type").value = item.type;
       $("edit-priority").value = String(item.priority);
+      // Capture baseline AFTER assigning control values and normalize CRLF/CR to LF
+      // so <textarea>.value normalization never causes false content diffs.
+      state.editingOriginal = {
+        id: item.id,
+        content: normalizeTextareaLineEndings($("edit-content").value),
+        scene: $("edit-scene").value.trim(),
+        type: $("edit-type").value,
+        priority: Number(item.priority)
+      };
     } else {
       state.editingOriginal = null;
       $("editor-title").textContent = t("newMemoryTitle");
@@ -827,7 +833,15 @@ export const DASHBOARD_APP_JS = `"use strict";
 
   function restoreEditorDraft(draft) {
     state.lastCreatedMemoryId = null;
-    state.editingOriginal = draft.original || null;
+    state.editingOriginal = draft.original
+      ? {
+          id: draft.original.id,
+          content: normalizeTextareaLineEndings(draft.original.content),
+          scene: String(draft.original.scene == null ? "" : draft.original.scene).trim(),
+          type: draft.original.type,
+          priority: Number(draft.original.priority)
+        }
+      : null;
     $("editor-error").hidden = true;
     $("similar-panel").hidden = true;
     clearChildren($("similar-list"));
@@ -1220,7 +1234,11 @@ export const DASHBOARD_APP_JS = `"use strict";
             ? state.editingOriginal
             : null;
         var patch = {};
-        if (!orig || currentContent !== orig.content) {
+        if (
+          !orig ||
+          normalizeTextareaLineEndings(currentContent) !==
+            normalizeTextareaLineEndings(orig.content)
+        ) {
           patch.content = currentContent;
         }
         if (!orig || currentScene !== orig.scene) {

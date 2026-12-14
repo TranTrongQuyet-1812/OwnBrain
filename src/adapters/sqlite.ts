@@ -30,6 +30,8 @@ import {
   type MergeLookupSnapshot,
   type PublishMergeRecordsInput,
   type PublishMergeRecordsResult,
+  type RememberMemoryAtomicInput,
+  type RememberMemoryAtomicResult,
   type RestoreSnapshotResult,
   type SearchMemoriesQuery,
   type StartOrResumeRestoreInput,
@@ -314,6 +316,129 @@ export class SQLiteAdapter implements StorageAdapter {
       throw err;
     }
     return { ...record, superseded_by: supersededBy };
+  }
+
+  async rememberMemoryAtomic(
+    input: RememberMemoryAtomicInput,
+  ): Promise<RememberMemoryAtomicResult> {
+    const db = this.requireDb();
+    const { record, sceneKey, supersedesId, expectedSupersedesSceneKey } = input;
+    await execWithBusyRetry(db, "BEGIN IMMEDIATE");
+    try {
+      this.assertNoActiveRestoreInTx(db);
+
+      let supersedesTarget: {
+        id: string;
+        superseded_by: string | null;
+      } | null = null;
+      if (supersedesId !== undefined) {
+        const targetRow = db
+          .prepare("SELECT id, scene_key, superseded_by FROM memories WHERE id = ?")
+          .get(supersedesId) as SqlRow | undefined;
+        if (
+          !targetRow ||
+          (expectedSupersedesSceneKey !== undefined &&
+            String(targetRow.scene_key) !== expectedSupersedesSceneKey)
+        ) {
+          db.exec("COMMIT");
+          return { status: "supersedes_not_found" };
+        }
+        supersedesTarget = {
+          id: String(targetRow.id),
+          superseded_by:
+            targetRow.superseded_by == null
+              ? null
+              : String(targetRow.superseded_by),
+        };
+      }
+
+      const existingRow = db
+        .prepare(
+          `SELECT m.row_id, ${MEMORY_COLUMNS}
+           FROM memories m
+           WHERE m.scene_key = ? AND m.content_hash = ?
+           ORDER BY (m.superseded_by IS NOT NULL) ASC, m.row_id ASC
+           LIMIT 1`,
+        )
+        .get(sceneKey, record.content_hash) as SqlRow | undefined;
+
+      let status: "created" | "reactivated" | "duplicate";
+      let winner: Memory;
+
+      if (!existingRow) {
+        // Plain INSERT (never OR IGNORE) so unexpected constraint errors such as a
+        // colliding ID on a different Q3 key abort and roll back the entire transaction.
+        db.prepare(
+          `INSERT INTO memories (
+            id, content, type, scene, scene_key, priority, device, client,
+            content_normalized, content_hash, superseded_by, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        ).run(
+          record.id,
+          record.content,
+          record.type,
+          record.scene,
+          sceneKey,
+          record.priority,
+          record.device,
+          record.client,
+          record.content_normalized,
+          record.content_hash,
+          record.created_at,
+          record.updated_at,
+        );
+        status = "created";
+        winner = { ...record, superseded_by: null };
+      } else if (existingRow.superseded_by != null) {
+        db.prepare(
+          `UPDATE memories
+           SET type = ?, priority = ?, superseded_by = NULL, updated_at = ?
+           WHERE row_id = ?`,
+        ).run(
+          record.type,
+          record.priority,
+          record.updated_at,
+          Number(existingRow.row_id),
+        );
+        status = "reactivated";
+        winner = {
+          ...mapMemoryRow(existingRow),
+          type: record.type,
+          priority: record.priority,
+          superseded_by: null,
+          updated_at: record.updated_at,
+        };
+      } else {
+        status = "duplicate";
+        winner = mapMemoryRow(existingRow);
+      }
+
+      let supersededUpdated = false;
+      // Skip superfluous UPDATE when the target already points to `winner.id` (or self)
+      // so idempotent retries preserve `updated_at`, `memories_version`, and snapshot hash.
+      if (
+        supersedesTarget !== null &&
+        supersedesTarget.id !== winner.id &&
+        supersedesTarget.superseded_by !== winner.id
+      ) {
+        db.prepare(
+          `UPDATE memories
+           SET superseded_by = ?, updated_at = ?
+           WHERE id = ?`,
+        ).run(winner.id, record.updated_at, supersedesTarget.id);
+        supersededUpdated = true;
+      }
+
+      db.exec("COMMIT");
+      return { status, memory: winner, supersededUpdated };
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure when transaction is already closed.
+      }
+      throw err;
+    }
   }
 
   async createMemoriesBatch(

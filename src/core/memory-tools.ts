@@ -419,64 +419,8 @@ export async function rememberTool(
   const canonicalScene = await resolveWritableScene(ctx.adapter, input.scene);
   const nowIso = (ctx.now ?? (() => new Date()))().toISOString();
   const contentHash = await computeContentHash(input.content);
-  const existing = await ctx.adapter.findMemoryByHash(canonicalScene, contentHash);
-  if (existing) {
-    if (existing.superseded_by !== null) {
-      // Re-recording content identical to a previously superseded memory reactivates it
-      // so the caller's latest intent is immediately visible in recall/list_memories.
-      const reactivated = await ctx.adapter.updateMemory(existing.id, {
-        type: input.type,
-        priority: input.priority,
-        superseded_by: null,
-        updated_at: nowIso,
-      });
-      if (!reactivated) {
-        throw new MemoryNotFoundError();
-      }
-      if (supersededTarget && supersededTarget.id !== reactivated.id) {
-        await ctx.adapter.updateMemory(supersededTarget.id, {
-          superseded_by: reactivated.id,
-          updated_at: nowIso,
-        });
-      }
-      const similar = await tryFindSimilarMemoriesForWrite(ctx, {
-        savedId: reactivated.id,
-        content: reactivated.content,
-        scene: reactivated.scene,
-        supersededId: supersededTarget?.id,
-      });
-      return {
-        duplicate: false,
-        id: reactivated.id,
-        memory: toMemoryView(reactivated),
-        ...(!similar.ok
-          ? {
-              similar_memories_unavailable: true,
-              similar_memories_notice: SIMILAR_MEMORIES_UNAVAILABLE_NOTICE,
-            }
-          : similar.items.length > 0
-            ? {
-                similar_memories_notice: SIMILAR_MEMORIES_NOTICE,
-                similar_memories: similar.items,
-              }
-            : {}),
-      };
-    }
 
-    if (supersededTarget && supersededTarget.id !== existing.id) {
-      await ctx.adapter.updateMemory(supersededTarget.id, {
-        superseded_by: existing.id,
-        updated_at: nowIso,
-      });
-    }
-    return {
-      duplicate: true,
-      id: existing.id,
-      memory: toMemoryView(existing),
-    };
-  }
-
-  const record: Memory = {
+  const candidate: Memory = {
     id: createMemoryId(),
     content: input.content,
     type: input.type,
@@ -491,53 +435,54 @@ export async function rememberTool(
     updated_at: nowIso,
   };
 
-  try {
-    const saved = await ctx.adapter.createMemory(record);
-    if (supersededTarget && supersededTarget.id !== saved.id) {
-      await ctx.adapter.updateMemory(supersededTarget.id, {
-        superseded_by: saved.id,
-        updated_at: nowIso,
-      });
-    }
-    const similar = await tryFindSimilarMemoriesForWrite(ctx, {
-      savedId: saved.id,
-      content: saved.content,
-      scene: saved.scene,
-      supersededId: supersededTarget?.id,
-    });
-    return {
-      duplicate: false,
-      id: saved.id,
-      memory: toMemoryView(saved),
-      ...(!similar.ok
-        ? {
-            similar_memories_unavailable: true,
-            similar_memories_notice: SIMILAR_MEMORIES_UNAVAILABLE_NOTICE,
-          }
-        : similar.items.length > 0
-          ? {
-              similar_memories_notice: SIMILAR_MEMORIES_NOTICE,
-              similar_memories: similar.items,
-            }
-          : {}),
-    };
-  } catch (err) {
-    // Handle concurrent duplicate insert race cleanly by returning the winning record.
-    if (err instanceof DuplicateMemoryError) {
-      const winner = await ctx.adapter.findMemoryByHash(
-        canonicalScene,
-        contentHash,
-      );
-      if (winner) {
-        return {
-          duplicate: true,
-          id: winner.id,
-          memory: toMemoryView(winner),
-        };
-      }
-    }
-    throw err;
+  // Atomically create, reactivate, or reuse the Q3 `(scene_key, content_hash)` winner
+  // and link `supersedes -> winner.id` inside one storage transaction / D1 batch.
+  const atomic = await ctx.adapter.rememberMemoryAtomic({
+    record: candidate,
+    sceneKey: canonicalizeScene(canonicalScene),
+    ...(supersededTarget
+      ? {
+          supersedesId: supersededTarget.id,
+          expectedSupersedesSceneKey: canonicalizeScene(supersededTarget.scene),
+        }
+      : {}),
+  });
+
+  if (atomic.status === "supersedes_not_found") {
+    throw new MemoryNotFoundError();
   }
+
+  if (atomic.status === "duplicate") {
+    return {
+      duplicate: true,
+      id: atomic.memory.id,
+      memory: toMemoryView(atomic.memory),
+    };
+  }
+
+  const saved = atomic.memory;
+  const similar = await tryFindSimilarMemoriesForWrite(ctx, {
+    savedId: saved.id,
+    content: saved.content,
+    scene: saved.scene,
+    supersededId: supersededTarget?.id,
+  });
+  return {
+    duplicate: false,
+    id: saved.id,
+    memory: toMemoryView(saved),
+    ...(!similar.ok
+      ? {
+          similar_memories_unavailable: true,
+          similar_memories_notice: SIMILAR_MEMORIES_UNAVAILABLE_NOTICE,
+        }
+      : similar.items.length > 0
+        ? {
+            similar_memories_notice: SIMILAR_MEMORIES_NOTICE,
+            similar_memories: similar.items,
+          }
+        : {}),
+  };
 }
 
 export async function recallTool(

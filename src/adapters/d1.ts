@@ -26,6 +26,8 @@ import {
   type MergeLookupSnapshot,
   type PublishMergeRecordsInput,
   type PublishMergeRecordsResult,
+  type RememberMemoryAtomicInput,
+  type RememberMemoryAtomicResult,
   type RestoreSnapshotResult,
   type SearchMemoriesQuery,
   type StartOrResumeRestoreInput,
@@ -198,6 +200,188 @@ export class D1Adapter implements StorageAdapter {
       throw err;
     }
     return { ...record, superseded_by: supersededBy };
+  }
+
+  async rememberMemoryAtomic(
+    input: RememberMemoryAtomicInput,
+  ): Promise<RememberMemoryAtomicResult> {
+    const { record, sceneKey, supersedesId, expectedSupersedesSceneKey } = input;
+    const hasSupersedes = supersedesId !== undefined;
+    const hasExpectedScene =
+      hasSupersedes && expectedSupersedesSceneKey !== undefined;
+
+    const supersedesExistsSql = hasExpectedScene
+      ? "EXISTS (SELECT 1 FROM memories WHERE id = ? AND scene_key = ?)"
+      : "EXISTS (SELECT 1 FROM memories WHERE id = ?)";
+    const supersedesExistsParams: SqlParam[] = hasSupersedes
+      ? hasExpectedScene
+        ? [supersedesId, expectedSupersedesSceneKey]
+        : [supersedesId]
+      : [];
+
+    const statements: D1PreparedStatementLike[] = [
+      this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+    ];
+
+    let targetCheckIdx = -1;
+    if (hasSupersedes) {
+      targetCheckIdx = statements.length;
+      statements.push(
+        this.db
+          .prepare("SELECT id, scene_key FROM memories WHERE id = ?")
+          .bind(supersedesId),
+      );
+    }
+
+    const reactivateIdx = statements.length;
+    statements.push(
+      this.db
+        .prepare(
+          `UPDATE memories
+           SET type = ?, priority = ?, superseded_by = NULL, updated_at = ?
+           WHERE row_id = (
+             SELECT row_id FROM memories
+             WHERE scene_key = ? AND content_hash = ?
+             ORDER BY (superseded_by IS NOT NULL) ASC, row_id ASC
+             LIMIT 1
+           )
+             AND superseded_by IS NOT NULL
+             AND ${NO_ACTIVE_RESTORE_PREDICATE}
+             ${hasSupersedes ? `AND ${supersedesExistsSql}` : ""}
+           RETURNING ${MEMORY_RETURNING_COLUMNS}`,
+        )
+        .bind(
+          record.type,
+          record.priority,
+          record.updated_at,
+          sceneKey,
+          record.content_hash,
+          ...supersedesExistsParams,
+        ),
+    );
+
+    const insertIdx = statements.length;
+    // Plain conditional INSERT (never OR IGNORE) so unexpected constraint violations
+    // such as a colliding ID with a different Q3 key roll back the entire D1 batch.
+    statements.push(
+      this.db
+        .prepare(
+          `INSERT INTO memories (
+             id, content, type, scene, scene_key, priority, device, client,
+             content_normalized, content_hash, superseded_by, created_at, updated_at
+           )
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?
+           WHERE ${NO_ACTIVE_RESTORE_PREDICATE}
+             AND NOT EXISTS (SELECT 1 FROM memories WHERE scene_key = ? AND content_hash = ?)
+             ${hasSupersedes ? `AND ${supersedesExistsSql}` : ""}
+           RETURNING ${MEMORY_RETURNING_COLUMNS}`,
+        )
+        .bind(
+          record.id,
+          record.content,
+          record.type,
+          record.scene,
+          sceneKey,
+          record.priority,
+          record.device,
+          record.client,
+          record.content_normalized,
+          record.content_hash,
+          record.created_at,
+          record.updated_at,
+          sceneKey,
+          record.content_hash,
+          ...supersedesExistsParams,
+        ),
+    );
+
+    let linkIdx = -1;
+    if (hasSupersedes) {
+      linkIdx = statements.length;
+      const winnerIdSubquery =
+        "SELECT id FROM memories WHERE scene_key = ? AND content_hash = ? AND superseded_by IS NULL ORDER BY row_id ASC LIMIT 1";
+      // `superseded_by IS NOT (...)` skips no-op writes when the target already points to C,
+      // preserving `updated_at`, `memories_version`, and snapshot hash on idempotent retries.
+      statements.push(
+        this.db
+          .prepare(
+            `UPDATE memories
+             SET superseded_by = (${winnerIdSubquery}), updated_at = ?
+             WHERE id = ?
+               ${hasExpectedScene ? "AND scene_key = ?" : ""}
+               AND ${NO_ACTIVE_RESTORE_PREDICATE}
+               AND EXISTS (
+                 SELECT 1 FROM memories
+                 WHERE scene_key = ? AND content_hash = ? AND superseded_by IS NULL
+               )
+               AND id != (${winnerIdSubquery})
+               AND superseded_by IS NOT (${winnerIdSubquery})
+             RETURNING id, superseded_by`,
+          )
+          .bind(
+            sceneKey,
+            record.content_hash,
+            record.updated_at,
+            supersedesId,
+            ...(hasExpectedScene ? [expectedSupersedesSceneKey] : []),
+            sceneKey,
+            record.content_hash,
+            sceneKey,
+            record.content_hash,
+            sceneKey,
+            record.content_hash,
+          ),
+      );
+    }
+
+    const readIdx = statements.length;
+    statements.push(
+      this.db
+        .prepare(
+          `SELECT ${MEMORY_COLUMNS}
+           FROM memories m
+           WHERE m.scene_key = ? AND m.content_hash = ?
+           ORDER BY (m.superseded_by IS NOT NULL) ASC, m.row_id ASC
+           LIMIT 1`,
+        )
+        .bind(sceneKey, record.content_hash),
+    );
+
+    const results = await this.db.batch<SqlRow>(statements);
+    this.throwIfRestoreActive(results[0]);
+
+    if (hasSupersedes) {
+      const targetRow = results[targetCheckIdx]?.results[0];
+      if (
+        !targetRow ||
+        (hasExpectedScene &&
+          String(targetRow.scene_key) !== expectedSupersedesSceneKey)
+      ) {
+        return { status: "supersedes_not_found" };
+      }
+    }
+
+    const reactivatedRow = results[reactivateIdx]?.results[0];
+    const insertedRow = results[insertIdx]?.results[0];
+    const linkedRow = hasSupersedes ? results[linkIdx]?.results[0] : undefined;
+    const winnerRow = insertedRow ?? reactivatedRow ?? results[readIdx]?.results[0];
+    if (!winnerRow) {
+      throw new Error(
+        "Atomic remember failed to resolve winning memory record",
+      );
+    }
+
+    const status: "created" | "reactivated" | "duplicate" = insertedRow
+      ? "created"
+      : reactivatedRow
+        ? "reactivated"
+        : "duplicate";
+
+    return {
+      status,
+      memory: mapMemoryRow(winnerRow),
+      supersededUpdated: Boolean(linkedRow),
+    };
   }
 
   async createMemoriesBatch(

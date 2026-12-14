@@ -272,12 +272,20 @@ describe("P4-05 independent fixes — Backup source preservation (Finding 2), Da
           classList: { add: () => void; remove: () => void; toggle: () => void };
         };
 
-        const makeEl = (tag = "div"): FakeEl => {
+        const makeEl = (tag = "div", normalizeTextarea = false): FakeEl => {
+          let rawValue = "";
           const el: FakeEl = {
             tagName: tag.toUpperCase(),
             className: "",
             textContent: "",
-            value: "",
+            get value() {
+              return rawValue;
+            },
+            set value(next: string) {
+              const str = String(next ?? "");
+              // Matches WHATWG HTML <textarea>.value API normalization: CRLF and standalone CR -> LF.
+              rawValue = normalizeTextarea ? str.replace(/\r\n|\r/g, "\n") : str;
+            },
             checked: false,
             hidden: false,
             disabled: false,
@@ -320,17 +328,29 @@ describe("P4-05 independent fixes — Backup source preservation (Finding 2), Da
         const getEl = (id: string) => {
           let el = elements.get(id);
           if (!el) {
-            el = makeEl("div");
+            el = makeEl(
+              id === "edit-content" ? "textarea" : "div",
+              id === "edit-content",
+            );
             elements.set(id, el);
           }
           return el;
         };
 
+        let forceNextWrite401 = false;
+        let activeCookie = sessionCookie;
         const recordedRequests: Array<{ method: string; path: string; body: unknown }> = [];
         const liveFetch = async (path: string, init?: RequestInit) => {
           const method = (init?.method ?? "GET").toUpperCase();
           const bodyStr = typeof init?.body === "string" ? init.body : undefined;
           if (path.startsWith("/api/memories")) {
+            if (forceNextWrite401 && method === "PATCH") {
+              forceNextWrite401 = false;
+              return new Response(JSON.stringify({ error: "Session expired" }), {
+                status: 401,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
             recordedRequests.push({
               method,
               path,
@@ -338,12 +358,21 @@ describe("P4-05 independent fixes — Backup source preservation (Finding 2), Da
             });
           }
           const headers = new Headers(init?.headers);
-          headers.set("Cookie", sessionCookie);
-          return app.request(`http://localhost${path}`, {
+          if (!path.startsWith("/api/auth/login")) {
+            headers.set("Cookie", activeCookie);
+          }
+          const res = await app.request(`http://localhost${path}`, {
             method,
             headers,
             body: bodyStr,
           });
+          if (path === "/api/auth/login" && res.status === 200) {
+            const setCookie = res.headers.get("set-cookie");
+            if (setCookie) {
+              activeCookie = setCookie.split(";")[0]!;
+            }
+          }
+          return res;
         };
 
         const sandbox = {
@@ -459,6 +488,168 @@ describe("P4-05 independent fixes — Backup source preservation (Finding 2), Da
         });
         const all = await listMemoriesTool({ adapter, auth }, { include_superseded: true });
         expect(all.items.some((m) => m.content === "Brand new Dashboard memory")).toBe(true);
+
+        // 3d. Review Round 1 CRLF / CR / LF multiline handling (using WHATWG <textarea> normalization)
+        const findEditButtonForContent = (expectedSnippet: string): FakeEl | null => {
+          const containsText = (node: FakeEl, needle: string): boolean => {
+            if (node.textContent.includes(needle)) return true;
+            return node.children.some((c) => containsText(c, needle));
+          };
+          for (const card of getEl("memory-list").children) {
+            if (containsText(card, expectedSnippet)) {
+              const btn = findEditButton(card);
+              if (btn) return btn;
+            }
+          }
+          return null;
+        };
+
+        const multilineCases = [
+          {
+            label: "LF",
+            initial: "Line 1 LF\nLine 2 LF",
+            aiUpdated: "Line 1 LF (AI updated)\nLine 2 LF",
+            marker: "Line 1 LF",
+            newPriority: 91,
+          },
+          {
+            label: "CRLF",
+            initial: "Line 1 CRLF\r\nLine 2 CRLF",
+            aiUpdated: "Line 1 CRLF (AI updated)\r\nLine 2 CRLF",
+            marker: "Line 1 CRLF",
+            newPriority: 95,
+          },
+          {
+            label: "CR",
+            initial: "Line 1 CR-only\rLine 2 CR-only",
+            aiUpdated: "Line 1 CR-only (AI updated)\rLine 2 CR-only",
+            marker: "Line 1 CR-only",
+            newPriority: 93,
+          },
+        ] as const;
+
+        for (const tc of multilineCases) {
+          const item = await rememberTool(
+            { adapter, auth, now: fixedNow },
+            {
+              content: tc.initial,
+              type: "fact",
+              scene: "OwnBrain",
+              priority: 75,
+            },
+          );
+
+          // Reload list in Dashboard so the new multiline item is rendered
+          getEl("btn-clear-search").listeners.click![0]!({});
+          await waitForCondition(() => findEditButtonForContent(tc.marker) !== null);
+
+          // (i) Open multiline memory -> make ZERO changes -> MUST NOT send PATCH and MUST preserve raw line endings in DB
+          findEditButtonForContent(tc.marker)!.listeners.click![0]!({});
+          expect(getEl("editor-dialog").open).toBe(true);
+          // Browser textarea always exposes LF regardless of stored CRLF/CR
+          expect(getEl("edit-content").value).toBe(tc.initial.replace(/\r\n|\r/g, "\n"));
+          recordedRequests.length = 0;
+          getEl("editor-form").listeners.submit![0]!({ preventDefault() {} });
+          await waitForCondition(() => !getEl("editor-dialog").open);
+          expect(recordedRequests.filter((r) => r.method === "PATCH")).toHaveLength(0);
+          expect((await adapter.getMemoryById(item.id))?.content).toBe(tc.initial);
+
+          // (ii) Open multiline memory -> AI updates content -> user ONLY changes priority -> PATCH MUST NOT include content!
+          findEditButtonForContent(tc.marker)!.listeners.click![0]!({});
+          await updateMemoryTool(
+            { adapter, auth, now: () => new Date("2026-12-14T10:02:00.000Z") },
+            { id: item.id, content: tc.aiUpdated },
+          );
+          getEl("edit-priority").value = String(tc.newPriority);
+          recordedRequests.length = 0;
+          getEl("editor-form").listeners.submit![0]!({ preventDefault() {} });
+          await waitForCondition(
+            () => !getEl("editor-dialog").open && recordedRequests.some((r) => r.method === "PATCH"),
+          );
+
+          const mlPatch = recordedRequests.find((r) => r.method === "PATCH");
+          expect(mlPatch?.body).toEqual({ priority: tc.newPriority });
+          const afterMl = await adapter.getMemoryById(item.id);
+          expect(afterMl?.content).toBe(tc.aiUpdated);
+          expect(afterMl?.priority).toBe(tc.newPriority);
+        }
+
+        // 3e. Draft restore after 401 session expiry on a CRLF memory:
+        // user only changed priority -> 401 saves draft -> re-login restores draft -> Save MUST send ONLY { priority }!
+        const crlfDraftItem = await rememberTool(
+          { adapter, auth, now: fixedNow },
+          {
+            content: "Draft CRLF line 1\r\nDraft CRLF line 2",
+            type: "decision",
+            scene: "OwnBrain",
+            priority: 70,
+          },
+        );
+        getEl("btn-clear-search").listeners.click![0]!({});
+        await waitForCondition(() => findEditButtonForContent("Draft CRLF line 1") !== null);
+
+        findEditButtonForContent("Draft CRLF line 1")!.listeners.click![0]!({});
+        expect(getEl("editor-dialog").open).toBe(true);
+        getEl("edit-priority").value = "89";
+        forceNextWrite401 = true;
+        recordedRequests.length = 0;
+        getEl("editor-form").listeners.submit![0]!({ preventDefault() {} });
+        await waitForCondition(() => !getEl("login-view").hidden);
+
+        // AI updates content while user is re-authenticating
+        await updateMemoryTool(
+          { adapter, auth, now: () => new Date("2026-12-14T10:03:00.000Z") },
+          {
+            id: crlfDraftItem.id,
+            content: "Draft CRLF line 1 (AI)\r\nDraft CRLF line 2",
+          },
+        );
+
+        // Re-login via Dashboard login form -> draft is automatically restored!
+        getEl("login-token").value = adminTok.token;
+        getEl("login-form").listeners.submit![0]!({ preventDefault() {} });
+        await waitForCondition(() => getEl("editor-dialog").open && getEl("login-view").hidden);
+        expect(getEl("edit-priority").value).toBe("89");
+
+        // Submit restored draft without touching content -> PATCH MUST contain ONLY { priority: 89 }!
+        recordedRequests.length = 0;
+        getEl("editor-form").listeners.submit![0]!({ preventDefault() {} });
+        await waitForCondition(
+          () => !getEl("editor-dialog").open && recordedRequests.some((r) => r.method === "PATCH"),
+        );
+        const draftPatch = recordedRequests.find((r) => r.method === "PATCH");
+        expect(draftPatch?.body).toEqual({ priority: 89 });
+        const afterDraft = await adapter.getMemoryById(crlfDraftItem.id);
+        expect(afterDraft?.content).toBe("Draft CRLF line 1 (AI)\r\nDraft CRLF line 2");
+        expect(afterDraft?.priority).toBe(89);
+
+        // 3f. Genuine content edit + Method 3A same-field conflict (last write wins)
+        await waitForCondition(
+          () => findEditButtonForContent("Draft CRLF line 1 (AI)") !== null,
+        );
+        findEditButtonForContent("Draft CRLF line 1 (AI)")!.listeners.click![0]!({});
+        // AI edits content concurrently
+        await updateMemoryTool(
+          { adapter, auth, now: () => new Date("2026-12-14T10:04:00.000Z") },
+          {
+            id: crlfDraftItem.id,
+            content: "AI same-field edit v2",
+          },
+        );
+        // User also edits content -> Method 3A: sends { content } only, last write wins!
+        getEl("edit-content").value = "User genuine content edit\nLine 2 edited";
+        recordedRequests.length = 0;
+        getEl("editor-form").listeners.submit![0]!({ preventDefault() {} });
+        await waitForCondition(
+          () => !getEl("editor-dialog").open && recordedRequests.some((r) => r.method === "PATCH"),
+        );
+        const sameFieldPatch = recordedRequests.find((r) => r.method === "PATCH");
+        expect(sameFieldPatch?.body).toEqual({
+          content: "User genuine content edit\nLine 2 edited",
+        });
+        const afterSameField = await adapter.getMemoryById(crlfDraftItem.id);
+        expect(afterSameField?.content).toBe("User genuine content edit\nLine 2 edited");
+        expect(afterSameField?.priority).toBe(89);
       } finally {
         await close();
       }
@@ -500,6 +691,19 @@ describe("P4-05 independent fixes — Backup source preservation (Finding 2), Da
                   throw new Error("Simulated FTS5 transient error");
                 }
                 return target.searchMemories(...args);
+              };
+            }
+            if (prop === "rememberMemoryAtomic") {
+              return async (
+                ...args: Parameters<StorageAdapter["rememberMemoryAtomic"]>
+              ) => {
+                if (failCreate) {
+                  throw new Error("Simulated disk write failure");
+                }
+                if (failUpdate) {
+                  throw new Error("Simulated reactivate update failure");
+                }
+                return target.rememberMemoryAtomic(...args);
               };
             }
             if (prop === "createMemory") {

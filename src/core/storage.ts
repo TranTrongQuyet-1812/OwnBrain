@@ -138,6 +138,27 @@ export type CreateMemoryRecord = Omit<Memory, "superseded_by"> & {
   superseded_by?: string | null;
 };
 
+export interface RememberMemoryAtomicInput {
+  /** Candidate record to insert if no Q3 `(scene_key, content_hash)` match exists. */
+  record: CreateMemoryRecord;
+  /** Canonical lowercase NFC scene key (`canonicalizeScene(record.scene)`). */
+  sceneKey: string;
+  /** Optional existing memory ID to mark as superseded by the winning active record. */
+  supersedesId?: string;
+  /** Expected `scene_key` of `supersedesId` verified by Core authorization before write. */
+  expectedSupersedesSceneKey?: string;
+}
+
+export type RememberMemoryAtomicResult =
+  | {
+      status: "created" | "reactivated" | "duplicate";
+      memory: Memory;
+      supersededUpdated: boolean;
+    }
+  | {
+      status: "supersedes_not_found";
+    };
+
 export interface UpdateMemoryMetadata {
   type?: MemoryType;
   scene?: string;
@@ -362,6 +383,15 @@ export interface StorageAdapter {
 
   /** Inserts a memory; throws `DuplicateMemoryError` on `UNIQUE(scene, content_hash)` violation. */
   createMemory(record: CreateMemoryRecord): Promise<Memory>;
+  /**
+   * Atomically creates, reactivates, or reuses the Q3 `(scene_key, content_hash)` winner
+   * and links an optional `supersedesId -> winner.id` inside a single storage transaction
+   * (`BEGIN IMMEDIATE` on SQLite, single `db.batch()` on Cloudflare D1).
+   * Skips no-op `supersedes` updates when the target already points to the winning record.
+   */
+  rememberMemoryAtomic(
+    input: RememberMemoryAtomicInput,
+  ): Promise<RememberMemoryAtomicResult>;
   /**
    * Bulk-inserts memories while skipping `UNIQUE(scene, content_hash)` duplicates.
    * Uses `D1.batch()` on Cloudflare D1 so large imports stay well below the 50-query free-tier limit.
