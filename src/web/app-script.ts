@@ -96,6 +96,8 @@ export const DASHBOARD_APP_JS = `"use strict";
       statusExpired: "expired",
       statusRevoked: "revoked",
       toastSaved: "Memory saved.",
+      toastSavedNoSuggestions: "Memory saved (similar suggestions temporarily unavailable).",
+      toastNoChanges: "No changes to save.",
       toastDeleted: "Memory deleted.",
       toastRestored: "Superseded mark cleared.",
       toastSuperseded: "Old memory marked as superseded.",
@@ -211,6 +213,8 @@ export const DASHBOARD_APP_JS = `"use strict";
       statusExpired: "hết hạn",
       statusRevoked: "đã thu hồi",
       toastSaved: "Đã lưu ký ức.",
+      toastSavedNoSuggestions: "Đã lưu ký ức (gợi ý ký ức tương tự tạm thời không khả dụng).",
+      toastNoChanges: "Không có thay đổi để lưu.",
       toastDeleted: "Đã xóa ký ức.",
       toastRestored: "Đã gỡ đánh dấu thay thế.",
       toastSuperseded: "Đã đánh dấu bản cũ là đã thay.",
@@ -263,6 +267,7 @@ export const DASHBOARD_APP_JS = `"use strict";
     toastTimer: null,
     confirmAction: null,
     lastCreatedMemoryId: null,
+    editingOriginal: null,
     pendingDraft: null,
     restoreInProgress: false
   };
@@ -375,7 +380,8 @@ export const DASHBOARD_APP_JS = `"use strict";
         content: $("edit-content").value,
         scene: $("edit-scene").value,
         type: $("edit-type").value,
-        priority: $("edit-priority").value
+        priority: $("edit-priority").value,
+        original: state.editingOriginal
       };
       closeEditor();
     }
@@ -792,6 +798,13 @@ export const DASHBOARD_APP_JS = `"use strict";
     $("btn-editor-cancel").textContent = t("cancel");
 
     if (item) {
+      state.editingOriginal = {
+        id: item.id,
+        content: item.content,
+        scene: item.scene,
+        type: item.type,
+        priority: Number(item.priority)
+      };
       $("editor-title").textContent = t("editMemoryTitle");
       $("edit-id").value = item.id;
       $("edit-content").value = item.content;
@@ -799,6 +812,7 @@ export const DASHBOARD_APP_JS = `"use strict";
       $("edit-type").value = item.type;
       $("edit-priority").value = String(item.priority);
     } else {
+      state.editingOriginal = null;
       $("editor-title").textContent = t("newMemoryTitle");
       $("edit-id").value = "";
       $("edit-content").value = "";
@@ -813,6 +827,7 @@ export const DASHBOARD_APP_JS = `"use strict";
 
   function restoreEditorDraft(draft) {
     state.lastCreatedMemoryId = null;
+    state.editingOriginal = draft.original || null;
     $("editor-error").hidden = true;
     $("similar-panel").hidden = true;
     clearChildren($("similar-list"));
@@ -829,6 +844,7 @@ export const DASHBOARD_APP_JS = `"use strict";
   }
 
   function closeEditor() {
+    state.editingOriginal = null;
     if ($("editor-dialog").open) {
       $("editor-dialog").close();
     }
@@ -1189,25 +1205,56 @@ export const DASHBOARD_APP_JS = `"use strict";
     $("editor-form").addEventListener("submit", function (ev) {
       ev.preventDefault();
       var id = $("edit-id").value;
-      var payload = {
-        content: $("edit-content").value,
-        scene: $("edit-scene").value.trim(),
-        type: $("edit-type").value,
-        priority: Number.parseInt($("edit-priority").value, 10)
-      };
+      var currentContent = $("edit-content").value;
+      var currentScene = $("edit-scene").value.trim();
+      var currentType = $("edit-type").value;
+      var currentPriority = Number.parseInt($("edit-priority").value, 10);
       var errEl = $("editor-error");
       errEl.hidden = true;
-      $("btn-editor-save").disabled = true;
 
-      var req = id
-        ? apiFetch("/api/memories/" + encodeURIComponent(id), {
-            method: "PATCH",
-            body: JSON.stringify(payload)
-          })
-        : apiFetch("/api/memories", {
-            method: "POST",
-            body: JSON.stringify(payload)
-          });
+      var req;
+      if (id) {
+        // Send ONLY fields the user actually modified so concurrent AI edits to other fields are preserved.
+        var orig =
+          state.editingOriginal && state.editingOriginal.id === id
+            ? state.editingOriginal
+            : null;
+        var patch = {};
+        if (!orig || currentContent !== orig.content) {
+          patch.content = currentContent;
+        }
+        if (!orig || currentScene !== orig.scene) {
+          patch.scene = currentScene;
+        }
+        if (!orig || currentType !== orig.type) {
+          patch.type = currentType;
+        }
+        if (!orig || currentPriority !== orig.priority) {
+          patch.priority = currentPriority;
+        }
+        if (Object.keys(patch).length === 0) {
+          showToast(t("toastNoChanges"));
+          closeEditor();
+          return;
+        }
+        $("btn-editor-save").disabled = true;
+        req = apiFetch("/api/memories/" + encodeURIComponent(id), {
+          method: "PATCH",
+          body: JSON.stringify(patch)
+        });
+      } else {
+        var payload = {
+          content: currentContent,
+          scene: currentScene,
+          type: currentType,
+          priority: currentPriority
+        };
+        $("btn-editor-save").disabled = true;
+        req = apiFetch("/api/memories", {
+          method: "POST",
+          body: JSON.stringify(payload)
+        });
+      }
 
       req.then(function (res) {
         $("btn-editor-save").disabled = false;
@@ -1234,7 +1281,11 @@ export const DASHBOARD_APP_JS = `"use strict";
           );
           return;
         }
-        showToast(t("toastSaved"));
+        showToast(
+          !id && res.data.similar_memories_unavailable
+            ? t("toastSavedNoSuggestions")
+            : t("toastSaved")
+        );
         closeEditor();
       });
     });

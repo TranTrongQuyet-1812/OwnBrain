@@ -13,6 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import { formatMessage, type Messages } from "../i18n/index.js";
 import { reportParseArgsError } from "./args-helper.js";
+import { areSameFilePath } from "./sqlite-readonly.js";
 import { resolveDbPath, type CliIo } from "./token.js";
 
 export const DEFAULT_BACKUP_KEEP = 14;
@@ -148,10 +149,17 @@ export async function createBackup(
   }
 
   // Rotate oldest prior OwnBrain backups only; NEVER prune the backup just created
-  // (even if the system clock stepped backwards), keeping at most `keep - 1` prior backups.
+  // (even if the system clock stepped backwards) and NEVER prune the source DB file itself
+  // (even when the source DB is a prior backup inside `outDir`), keeping at most `keep - 1`
+  // other prior backups.
   const createdFileName = basename(backupPath);
   const priorBackups = readdirSync(options.outDir)
-    .filter((name) => BACKUP_FILE_PATTERN.test(name) && name !== createdFileName)
+    .filter(
+      (name) =>
+        BACKUP_FILE_PATTERN.test(name) &&
+        name !== createdFileName &&
+        !areSameFilePath(join(options.outDir, name), options.dbPath),
+    )
     .sort(compareBackupFileNames);
 
   const maxPriorToKeep = keep - 1;
