@@ -293,7 +293,7 @@ Khi chạy ở chế độ công khai (`OWNBRAIN_PUBLIC=true` — Cloudflare Tun
 | `remember` | `read_write` | Lưu ký ức mới (Secret Guard + chống trùng + gợi ý ký ức tương đồng + `supersedes`) |
 | `update_memory` | `read_write` | Sửa nội dung, scene, loại, độ ưu tiên hoặc `superseded_by` |
 | `forget_memory` | `read_write` | Tìm trước theo từ khóa hoặc xóa thật theo đúng `id` (tự nối lại chuỗi superseded) |
-| `import_memory` | `admin` | Nhập file JSON xuất từ OwnBrain (tự lọc trùng & kiểm tra Secret Guard) |
+| `import_memory` | `admin` | Gộp (Merge) file JSON vào kho sẵn có (tối đa 20.000 mục/lần gọi; lọc trùng, Secret Guard, bỏ qua nhóm xung đột) |
 | `clear_memory` | `admin` | Xóa toàn bộ ký ức (giữ nguyên danh sách token thiết bị) |
 
 ### Lệnh CLI cơ bản
@@ -317,6 +317,15 @@ node dist/cli/index.js init-client --client <antigravity|claude-code|cursor|all>
 
 # Sao lưu SQLite an toàn khi đang chạy WAL (mặc định giữ 14 bản gần nhất)
 node dist/cli/index.js backup [--db <đường-dẫn>] [--out <thư-mục>] [--keep 14]
+
+# Xuất file JSON di động (mở SQLite chỉ đọc hoặc gọi HTTP/D1, không ghi đè file có sẵn)
+node dist/cli/index.js export --out <file-moi.json> [--db <đường-dẫn> | --url <url> --token <token>] [--scene <scene>]
+
+# Phục hồi (Restore) có khóa, tiếp tục sau gián đoạn và đối chiếu vào kho đích trống (SQLite <-> D1; đã kiểm cục bộ tới 20.001 mục)
+node dist/cli/index.js restore <file.json> [--db <đường-dẫn> | --url <url> --token <token>] [--source-db <đường-dẫn> | --source-url <url> --source-token <token>]
+node dist/cli/index.js restore status [--db <đường-dẫn> | --url <url> --token <token>]
+node dist/cli/index.js restore finalize [--standalone | --source-db <đường-dẫn> | --source-url <url> --source-token <token>] [--db <đường-dẫn> | --url <url> --token <token>]
+node dist/cli/index.js restore abort --confirm [--db <đường-dẫn> | --url <url> --token <token>]
 
 # Chuyển dữ liệu cũ từ TencentDB Agent Memory vectors.db (chỉ đọc file nguồn)
 node dist/cli/index.js migrate-tencent <duong-dan/vectors.db> --dry-run [--scene-map <map.json>]

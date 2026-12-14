@@ -191,8 +191,11 @@ export const en = {
     "  ownbrain restore finalize [--standalone | --source-db <path> | --source-url <url> --source-token <token>] [--db <path> | --url <url> --token <token>]",
     "  ownbrain restore abort --confirm [--db <path> | --url <url> --token <token>]",
     "",
-    "Restores a validated OwnBrain JSON export into an empty target store with atomic locking, chunk resume, and post-restore verification.",
-    "Tokens may be passed via OWNBRAIN_TOKEN (target) and OWNBRAIN_SOURCE_TOKEN (source). Source A is never modified or stopped.",
+    "Restores a validated OwnBrain JSON export into an EMPTY target store B with atomic locking, chunk resume, and post-restore verification.",
+    "Restore vs Merge: `ownbrain restore` requires an empty target store and supports large chunked files (locally verified up to 20,001 items on SQLite and local D1). For adding into a non-empty store, use Merge (`import_memory` / `/api/import`, capped at 20,000 items/call; MCP request transport cap is 2 MiB).",
+    "Batch limits: default 1,000 items (--batch-size: 1-2,000) and 1,500,000 UTF-8 JSON bytes (--max-batch-bytes: 4,096-3,500,000 bytes; HTTP chunk cap 4 MiB).",
+    "Tokens may be passed via OWNBRAIN_TOKEN (target B) and OWNBRAIN_SOURCE_TOKEN (source A). Source A is never modified or stopped; you decide when to retire A.",
+    "Note: `--standalone` only confirms target B matches the export file (it does not verify source A).",
   ].join("\n"),
   restoreMutuallyExclusiveSource:
     "Specify either --source-db or --source-url, not both.",
@@ -214,15 +217,15 @@ export const en = {
   restoreScopeFullStore: "full store",
   restoreScopeScene: 'scene "{scene}"',
   restoreCompleteSourceVerified:
-    "Restore complete and target unlocked ({total} memories, snapshot_hash: {hash}). Target matches export file, and source A ({scope}) was verified unchanged at {checkedAt} (source A was not modified).",
+    "Restore complete and target unlocked ({total} memories, snapshot_hash: {hash}). Target B matches export file, and source A ({scope}) was verified unchanged at {checkedAt}. Source A was not modified or stopped — you decide when to switch writers to B and retire A.",
   restoreCompleteStandalone:
-    "Restore complete and target unlocked ({total} memories, snapshot_hash: {hash}). Target matches export file (standalone restore without live source A verification).",
+    "Restore complete and target unlocked ({total} memories, snapshot_hash: {hash}). Target B matches export file only (standalone restore; source A was not verified and was not modified or stopped).",
   restoreLockedSourceChanged:
-    "Target matches export file, but target remains LOCKED because source A changed after export (expected: {expected}, source actual: {actual}). Next step: run `ownbrain restore abort --confirm` and re-export from source A, OR run `ownbrain restore finalize --standalone` to explicitly accept this snapshot.",
+    "Target B matches export file, but target B remains LOCKED because source A changed after export (expected: {expected}, source actual: {actual}). To complete a clean cutover matching A: (1) pause writes to source A, (2) run `ownbrain restore abort --confirm` on target B, (3) export A to a NEW filename, and (4) re-run `ownbrain restore` with source verification before switching writers to B. OR run `ownbrain restore finalize --standalone` to unlock B accepting the file snapshot only (confirms B matches file, NOT latest A).",
   restoreLockedSourceUnreachable:
-    "Target matches export file, but target remains LOCKED because source A could not be reached ({detail}). Retry `ownbrain restore finalize --source-...` once source A is reachable, run `ownbrain restore finalize --standalone`, or run `ownbrain restore abort --confirm`.",
+    "Target B matches export file, but target B remains LOCKED because source A could not be reached ({detail}). Retry `ownbrain restore finalize --source-...` once source A is reachable, run `ownbrain restore finalize --standalone` (confirms B matches file only, NOT source A), or run `ownbrain restore abort --confirm` on target B.",
   restoreLockedSourceRequired:
-    "Target matches export file, but target remains LOCKED because this restore session requires source A verification. Pass `--source-db`/`--source-url` with `ownbrain restore finalize`, pass `--standalone` to explicitly accept the file snapshot without source verification, or run `ownbrain restore abort --confirm`.",
+    "Target B matches export file, but target B remains LOCKED because this restore session requires source A verification. Pass `--source-db`/`--source-url` with `ownbrain restore finalize`, pass `--standalone` to explicitly unlock B matching the file only (without verifying source A), or run `ownbrain restore abort --confirm` on target B.",
   restoreFailed: "Restore failed: {detail}",
 } as const;
 

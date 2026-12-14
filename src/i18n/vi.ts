@@ -194,8 +194,11 @@ export const vi: Messages = {
     "  ownbrain restore finalize [--standalone | --source-db <đường dẫn> | --source-url <url> --source-token <token>] [--db <đường dẫn> | --url <url> --token <token>]",
     "  ownbrain restore abort --confirm [--db <đường dẫn> | --url <url> --token <token>]",
     "",
-    "Phục hồi file JSON OwnBrain vào kho đích trống theo lô: kiểm tra file trước khi khóa, tiếp tục sau gián đoạn, đối chiếu toàn vẹn và kiểm tra nguồn A.",
-    "Có thể truyền token qua OWNBRAIN_TOKEN (đích B) và OWNBRAIN_SOURCE_TOKEN (nguồn A). Nguồn A không bao giờ bị sửa hay tắt.",
+    "Phục hồi file JSON OwnBrain vào kho đích TRỐNG B theo lô: tiền kiểm trước khi khóa, tiếp tục sau gián đoạn, đối chiếu toàn vẹn và kiểm tra nguồn A.",
+    "Phân biệt Restore với Merge: `ownbrain restore` yêu cầu kho đích trống và hỗ trợ file lớn chia lô (đã kiểm cục bộ tới 20.001 mục trên SQLite và D1 cục bộ). Muốn gộp vào kho đã có dữ liệu, dùng Merge (`import_memory` / `/api/import`, trần 20.000 mục/lần gọi; giới hạn truyền MCP là 2 MiB).",
+    "Giới hạn mỗi lô: mặc định 1.000 mục (--batch-size: 1–2.000) và 1.500.000 byte JSON UTF-8 (--max-batch-bytes: 4.096–3.500.000 byte; trần thân HTTP mỗi chunk là 4 MiB).",
+    "Có thể truyền token qua OWNBRAIN_TOKEN (đích B) và OWNBRAIN_SOURCE_TOKEN (nguồn A). Nguồn A không bao giờ bị sửa hay tắt; chủ dự án tự quyết định khi nào ngừng A.",
+    "Lưu ý: `--standalone` chỉ xác nhận kho đích B khớp file xuất (không xác minh nguồn A).",
   ].join("\n"),
   restoreMutuallyExclusiveSource:
     "Chỉ chọn một trong hai: --source-db hoặc --source-url, không dùng đồng thời.",
@@ -217,14 +220,14 @@ export const vi: Messages = {
   restoreScopeFullStore: "toàn kho",
   restoreScopeScene: 'scene "{scene}"',
   restoreCompleteSourceVerified:
-    "Phục hồi hoàn tất và đã mở khóa kho đích ({total} ký ức, snapshot_hash: {hash}). Kho đích khớp file xuất và nguồn A ({scope}) được xác nhận không đổi lúc {checkedAt} (không tác động nguồn A).",
+    "Phục hồi hoàn tất và đã mở khóa kho đích B ({total} ký ức, snapshot_hash: {hash}). Kho đích B khớp file xuất và nguồn A ({scope}) được xác nhận không đổi lúc {checkedAt}. Nguồn A không bị sửa hay tắt — bạn tự quyết định khi nào chuyển nơi ghi sang B và ngừng A.",
   restoreCompleteStandalone:
-    "Phục hồi hoàn tất và đã mở khóa kho đích ({total} ký ức, snapshot_hash: {hash}). Kho đích khớp file xuất (phục hồi độc lập từ file, không đối chiếu nguồn A trực tiếp).",
+    "Phục hồi hoàn tất và đã mở khóa kho đích B ({total} ký ức, snapshot_hash: {hash}). Chỉ xác nhận kho đích B khớp file xuất (phục hồi độc lập, không đối chiếu nguồn A và không tác động nguồn A).",
   restoreLockedSourceChanged:
-    "Kho đích khớp file xuất nhưng VẪN ĐANG KHÓA vì nguồn A đã thay đổi sau thời điểm export (kỳ vọng: {expected}, thực tế nguồn A: {actual}). Hãy chọn: chạy `ownbrain restore abort --confirm` rồi export lại từ A, HOẶC chạy `ownbrain restore finalize --standalone` để chủ động chốt theo bản file.",
+    "Kho đích B khớp file xuất nhưng VẪN ĐANG KHÓA vì nguồn A đã thay đổi sau thời điểm export (kỳ vọng: {expected}, thực tế nguồn A: {actual}). Để chốt bản khớp hoàn toàn với A: (1) tạm dừng ghi ở nguồn A, (2) chạy `ownbrain restore abort --confirm` đúng kho đích B, (3) xuất A sang tên file MỚI, rồi (4) chạy lại `ownbrain restore` có đối chiếu nguồn trước khi chuyển nơi ghi sang B. HOẶC chạy `ownbrain restore finalize --standalone` để chủ động mở khóa B theo bản file (chỉ xác nhận B khớp file, KHÔNG xác nhận khớp bản mới nhất của A).",
   restoreLockedSourceUnreachable:
-    "Kho đích khớp file xuất nhưng VẪN ĐANG KHÓA vì không liên hệ được nguồn A ({detail}). Hãy thử lại `ownbrain restore finalize --source-...` khi A truy cập được, chạy `ownbrain restore finalize --standalone`, hoặc hủy bằng `ownbrain restore abort --confirm`.",
+    "Kho đích B khớp file xuất nhưng VẪN ĐANG KHÓA vì không liên hệ được nguồn A ({detail}). Hãy thử lại `ownbrain restore finalize --source-...` khi A truy cập được, chạy `ownbrain restore finalize --standalone` (chỉ xác nhận B khớp file, KHÔNG đối chiếu A), hoặc chạy `ownbrain restore abort --confirm` đúng kho đích B.",
   restoreLockedSourceRequired:
-    "Kho đích khớp file xuất nhưng VẪN ĐANG KHÓA vì phiên này yêu cầu đối chiếu nguồn A. Hãy truyền `--source-db`/`--source-url` cùng `ownbrain restore finalize`, truyền `--standalone` để chủ động mở khóa theo bản file, hoặc hủy bằng `ownbrain restore abort --confirm`.",
+    "Kho đích B khớp file xuất nhưng VẪN ĐANG KHÓA vì phiên này yêu cầu đối chiếu nguồn A. Hãy truyền `--source-db`/`--source-url` cùng `ownbrain restore finalize`, truyền `--standalone` để chủ động mở khóa B chỉ xác nhận khớp file (không đối chiếu nguồn A), hoặc chạy `ownbrain restore abort --confirm` đúng kho đích B.",
   restoreFailed: "Phục hồi thất bại: {detail}",
 };

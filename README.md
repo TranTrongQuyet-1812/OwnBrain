@@ -295,7 +295,7 @@ Whenever `OWNBRAIN_PUBLIC=true` (Cloudflare Tunnel, Tailscale Funnel, Cloudflare
 | `remember` | `read_write` | Save a memory (Secret Guard + dedup + write-time similar-memory suggestions + `supersedes`) |
 | `update_memory` | `read_write` | Update content, scene, type, priority, or `superseded_by` |
 | `forget_memory` | `read_write` | Preview by keyword or delete strictly by `id` (auto-relinks superseded chains) |
-| `import_memory` | `admin` | Import OwnBrain JSON export with dedup & Secret Guard |
+| `import_memory` | `admin` | Merge OwnBrain JSON into an existing store (up to 20,000 items/call; dedup, Secret Guard, skips conflicting groups) |
 | `clear_memory` | `admin` | Delete all memories (preserves device tokens) |
 
 ### Essential CLI Commands
@@ -319,6 +319,15 @@ node dist/cli/index.js init-client --client <antigravity|claude-code|cursor|all>
 
 # Create a WAL-safe SQLite backup (keeps newest 14 snapshots by default)
 node dist/cli/index.js backup [--db <path>] [--out <dir>] [--keep 14]
+
+# Portable JSON export (read-only SQLite or remote HTTP/D1, never overwrites existing files)
+node dist/cli/index.js export --out <new-file.json> [--db <path> | --url <url> --token <token>] [--scene <scene>]
+
+# Resumable locked Restore into an empty target store (SQLite <-> D1; verified locally up to 20,001 items)
+node dist/cli/index.js restore <file.json> [--db <path> | --url <url> --token <token>] [--source-db <path> | --source-url <url> --source-token <token>]
+node dist/cli/index.js restore status [--db <path> | --url <url> --token <token>]
+node dist/cli/index.js restore finalize [--standalone | --source-db <path> | --source-url <url> --source-token <token>] [--db <path> | --url <url> --token <token>]
+node dist/cli/index.js restore abort --confirm [--db <path> | --url <url> --token <token>]
 
 # Migrate legacy TencentDB Agent Memory vectors.db (read-only source)
 node dist/cli/index.js migrate-tencent <path/to/vectors.db> --dry-run [--scene-map <map.json>]
