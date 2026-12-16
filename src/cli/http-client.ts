@@ -103,12 +103,15 @@ async function requestJson<T>(
   }
 
   let parsed: unknown = null;
+  let jsonParseFailed = false;
   const text = await res.text();
-  if (text.length > 0) {
+  const trimmed = text.trim();
+  if (trimmed.length > 0) {
     try {
-      parsed = JSON.parse(text);
+      parsed = JSON.parse(trimmed);
     } catch {
       parsed = null;
+      jsonParseFailed = true;
     }
   }
 
@@ -147,6 +150,30 @@ async function requestJson<T>(
       throw new RestoreConflictError(code, message);
     }
     throw new RemoteApiError(res.status, code, message);
+  }
+
+  // Strictly reject empty bodies, HTML proxy/login pages, or non-object payloads on HTTP 2xx
+  // so unconfirmed remote responses are never mistaken for successful OwnBrain API responses.
+  if (trimmed.length === 0) {
+    throw new RemoteApiError(
+      res.status,
+      "INVALID_RESPONSE",
+      `Unconfirmed remote response on ${path}: server returned HTTP ${res.status} with an empty body`,
+    );
+  }
+  if (jsonParseFailed) {
+    throw new RemoteApiError(
+      res.status,
+      "INVALID_RESPONSE",
+      `Unconfirmed remote response on ${path}: server returned non-JSON HTTP ${res.status} (possible proxy/auth intercept)`,
+    );
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new RemoteApiError(
+      res.status,
+      "INVALID_RESPONSE",
+      `Unconfirmed remote response on ${path}: server returned an unexpected JSON payload`,
+    );
   }
 
   return parsed as T;

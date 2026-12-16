@@ -95,6 +95,7 @@ export const en = {
     "Creates a consistent WAL-safe SQLite snapshot and keeps the newest N backups (default: 14).",
   ].join("\n"),
   backupSourceNotFound: "Database file not found: {path}",
+  backupFailed: "Backup failed: {detail}",
   invalidKeepCount: "Invalid --keep value: {keep}. Must be an integer >= 1.",
   backupCreated: "Backup created: {path} (kept up to {keep} snapshots, removed {pruned} old).",
   backupPlaintextWarning:
@@ -199,6 +200,8 @@ export const en = {
   ].join("\n"),
   restoreMutuallyExclusiveSource:
     "Specify either --source-db or --source-url, not both.",
+  restoreSameSourceTarget:
+    "Refused: target database ({path}) points to the same file as the source database. Choose a separate target path with --db or OWNBRAIN_DB_PATH.",
   restoreSourceTokenRequired:
     "--source-url requires a source admin token via --source-token or OWNBRAIN_SOURCE_TOKEN.",
   restoreFileNotFound: "Restore file not found: {path}",

@@ -98,6 +98,7 @@ export const vi: Messages = {
     "Tạo bản sao lưu SQLite nhất quán ngay cả khi đang chạy WAL và giữ lại N bản gần nhất (mặc định: 14).",
   ].join("\n"),
   backupSourceNotFound: "Không tìm thấy file cơ sở dữ liệu: {path}",
+  backupFailed: "Sao lưu thất bại: {detail}",
   invalidKeepCount: "Giá trị --keep không hợp lệ: {keep}. Phải là số nguyên >= 1.",
   backupCreated: "Đã tạo bản sao lưu: {path} (giữ tối đa {keep} bản, đã dọn {pruned} bản cũ).",
   backupPlaintextWarning:
@@ -202,6 +203,8 @@ export const vi: Messages = {
   ].join("\n"),
   restoreMutuallyExclusiveSource:
     "Chỉ chọn một trong hai: --source-db hoặc --source-url, không dùng đồng thời.",
+  restoreSameSourceTarget:
+    "Từ chối phục hồi: kho đích ({path}) trùng với chính file DB nguồn. Hãy chọn đường dẫn kho đích riêng bằng --db hoặc OWNBRAIN_DB_PATH.",
   restoreSourceTokenRequired:
     "Dùng --source-url yêu cầu token admin của nguồn qua --source-token hoặc biến môi trường OWNBRAIN_SOURCE_TOKEN.",
   restoreFileNotFound: "Không tìm thấy file phục hồi: {path}",

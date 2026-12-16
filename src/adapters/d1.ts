@@ -828,43 +828,127 @@ export class D1Adapter implements StorageAdapter {
     assignments.push("updated_at = ?");
     params.push(patch.updated_at);
 
-    try {
-      if (typeof patch.superseded_by === "string") {
-        // Atomically enforce BOTH no active restore session AND active replacement target
-        // in the exact same D1 batch transaction as the UPDATE.
-        const [lockRes, updateRes, selfRes, targetRes] =
-          await this.db.batch<SqlRow>([
-            this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
-            this.db
-              .prepare(
-                `UPDATE memories
-                 SET ${assignments.join(", ")}
-                 WHERE id = ?
-                   AND ${NO_ACTIVE_RESTORE_PREDICATE}
-                   AND EXISTS (
-                     SELECT 1 FROM memories target
-                     WHERE target.id = ?
-                       AND target.id <> memories.id
-                       AND target.superseded_by IS NULL
-                   )
-                 RETURNING ${MEMORY_RETURNING_COLUMNS}`,
-              )
-              .bind(...params, id, patch.superseded_by),
-            this.db.prepare("SELECT id FROM memories WHERE id = ?").bind(id),
-            this.db
-              .prepare("SELECT id, superseded_by FROM memories WHERE id = ?")
-              .bind(patch.superseded_by),
-          ]);
+    const checksQ3 = patch.scene !== undefined || patch.content !== undefined;
+    const targetSceneKey =
+      patch.scene !== undefined ? canonicalizeScene(patch.scene) : undefined;
+    const targetHash =
+      patch.content !== undefined ? patch.content_hash : undefined;
+    const dupWhereScene = targetSceneKey !== undefined ? "?" : "memories.scene_key";
+    const dupWhereHash = targetHash !== undefined ? "?" : "memories.content_hash";
+    const dupDiagScene = targetSceneKey !== undefined ? "?" : "self.scene_key";
+    const dupDiagHash = targetHash !== undefined ? "?" : "self.content_hash";
+    const dupParams: SqlParam[] = [
+      ...(targetSceneKey !== undefined ? [targetSceneKey] : []),
+      ...(targetHash !== undefined ? [targetHash] : []),
+    ];
+    const q3GuardSql = checksQ3
+      ? `AND NOT EXISTS (
+           SELECT 1 FROM memories dup
+           WHERE dup.id <> memories.id
+             AND dup.scene_key = ${dupWhereScene}
+             AND dup.content_hash = ${dupWhereHash}
+         )`
+      : "";
 
-        this.throwIfRestoreActive(lockRes);
-        const updatedRow = updateRes?.results[0];
-        if (updatedRow) {
-          return mapMemoryRow(updatedRow);
-        }
-        if ((selfRes?.results.length ?? 0) === 0) {
-          return null;
-        }
-        if ((targetRes?.results.length ?? 0) === 0) {
+    try {
+      const statements: D1PreparedStatementLike[] = [
+        this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+      ];
+
+      if (typeof patch.superseded_by === "string") {
+        // Atomically enforce no active restore, Q3 uniqueness, and active replacement target
+        // in the exact same D1 batch transaction as the UPDATE.
+        statements.push(
+          this.db
+            .prepare(
+              `UPDATE memories
+               SET ${assignments.join(", ")}
+               WHERE id = ?
+                 AND ${NO_ACTIVE_RESTORE_PREDICATE}
+                 ${q3GuardSql}
+                 AND EXISTS (
+                   SELECT 1 FROM memories target
+                   WHERE target.id = ?
+                     AND target.id <> memories.id
+                     AND target.superseded_by IS NULL
+                 )
+               RETURNING ${MEMORY_RETURNING_COLUMNS}`,
+            )
+            .bind(...params, id, ...dupParams, patch.superseded_by),
+        );
+      } else {
+        statements.push(
+          this.db
+            .prepare(
+              `UPDATE memories
+               SET ${assignments.join(", ")}
+               WHERE id = ?
+                 AND ${NO_ACTIVE_RESTORE_PREDICATE}
+                 ${q3GuardSql}
+               RETURNING ${MEMORY_RETURNING_COLUMNS}`,
+            )
+            .bind(...params, id, ...dupParams),
+        );
+      }
+
+      const selfIdx = statements.length;
+      statements.push(
+        this.db
+          .prepare("SELECT id, scene, content_hash FROM memories WHERE id = ?")
+          .bind(id),
+      );
+
+      let dupIdx = -1;
+      if (checksQ3) {
+        dupIdx = statements.length;
+        statements.push(
+          this.db
+            .prepare(
+              `SELECT dup.id
+               FROM memories self
+               JOIN memories dup
+                 ON dup.id <> self.id
+                AND dup.scene_key = ${dupDiagScene}
+                AND dup.content_hash = ${dupDiagHash}
+               WHERE self.id = ?
+               LIMIT 1`,
+            )
+            .bind(...dupParams, id),
+        );
+      }
+
+      let targetIdx = -1;
+      if (typeof patch.superseded_by === "string") {
+        targetIdx = statements.length;
+        statements.push(
+          this.db
+            .prepare("SELECT id, superseded_by FROM memories WHERE id = ?")
+            .bind(patch.superseded_by),
+        );
+      }
+
+      const results = await this.db.batch<SqlRow>(statements);
+      this.throwIfRestoreActive(results[0]);
+
+      const updatedRow = results[1]?.results[0];
+      if (updatedRow) {
+        return mapMemoryRow(updatedRow);
+      }
+
+      const selfRow = results[selfIdx]?.results[0];
+      if (!selfRow) {
+        return null;
+      }
+
+      if (dupIdx >= 0 && (results[dupIdx]?.results.length ?? 0) > 0) {
+        throw new DuplicateMemoryError(
+          patch.scene ?? String(selfRow.scene),
+          patch.content_hash ?? String(selfRow.content_hash),
+        );
+      }
+
+      if (targetIdx >= 0) {
+        if ((results[targetIdx]?.results.length ?? 0) === 0) {
           throw new MemoryNotFoundError();
         }
         throw new InvalidSupersedeError(
@@ -872,21 +956,11 @@ export class D1Adapter implements StorageAdapter {
         );
       }
 
-      const [lockRes, updateRes] = await this.db.batch<SqlRow>([
-        this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
-        this.db
-          .prepare(
-            `UPDATE memories
-             SET ${assignments.join(", ")}
-             WHERE id = ? AND ${NO_ACTIVE_RESTORE_PREDICATE}
-             RETURNING ${MEMORY_RETURNING_COLUMNS}`,
-          )
-          .bind(...params, id),
-      ]);
-      this.throwIfRestoreActive(lockRes);
-      const updatedRow = updateRes?.results[0];
-      return updatedRow ? mapMemoryRow(updatedRow) : null;
+      return null;
     } catch (err) {
+      if (err instanceof DuplicateMemoryError) {
+        throw err;
+      }
       if (isDuplicateMemoryConstraintError(err)) {
         const existing = await this.getMemoryById(id);
         const targetScene = patch.scene ?? existing?.scene ?? "";
@@ -1155,7 +1229,7 @@ export class D1Adapter implements StorageAdapter {
   async startOrResumeRestoreSession(
     input: StartOrResumeRestoreInput,
   ): Promise<StartOrResumeRestoreResult> {
-    const [insertRes, activeRes, countRes] = await this.db.batch<SqlRow>([
+    const statements: D1PreparedStatementLike[] = [
       this.db
         .prepare(
           `INSERT INTO restore_sessions (
@@ -1185,16 +1259,40 @@ export class D1Adapter implements StorageAdapter {
           input.now_iso,
           input.now_iso,
         ),
+    ];
+
+    // If resuming an active standalone session with source verification added, atomically
+    // persist the upgraded require_source_check flag (never downgrade 1 -> 0).
+    if (input.require_source_check) {
+      statements.push(
+        this.db
+          .prepare(
+            `UPDATE restore_sessions
+             SET require_source_check = 1,
+                 source_scope_scene = COALESCE(source_scope_scene, ?),
+                 updated_at = ?
+             WHERE status = 'in_progress'
+               AND file_fingerprint = ?
+               AND require_source_check = 0`,
+          )
+          .bind(input.source_scope_scene, input.now_iso, input.file_fingerprint),
+      );
+    }
+
+    const activeIdx = statements.length;
+    statements.push(
       this.db.prepare(
         `SELECT ${RESTORE_SESSION_COLUMNS}
          FROM restore_sessions
          WHERE status = 'in_progress'
          LIMIT 1`,
       ),
-      this.db.prepare("SELECT COUNT(*) AS total FROM memories"),
-    ]);
+    );
+    const countIdx = statements.length;
+    statements.push(this.db.prepare("SELECT COUNT(*) AS total FROM memories"));
 
-    const insertedRow = insertRes?.results[0];
+    const results = await this.db.batch<SqlRow>(statements);
+    const insertedRow = results[0]?.results[0];
     if (insertedRow) {
       return {
         session: mapRestoreSessionRow(insertedRow),
@@ -1203,8 +1301,8 @@ export class D1Adapter implements StorageAdapter {
       };
     }
 
-    const activeRow = activeRes?.results[0];
-    const currentMemoryCount = Number(countRes?.results[0]?.total ?? 0);
+    const activeRow = results[activeIdx]?.results[0];
+    const currentMemoryCount = Number(results[countIdx]?.results[0]?.total ?? 0);
     if (activeRow) {
       const existing = mapRestoreSessionRow(activeRow);
       if (existing.file_fingerprint !== input.file_fingerprint) {

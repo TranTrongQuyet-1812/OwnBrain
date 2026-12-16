@@ -6,6 +6,7 @@ import {
   abortRestoreTool,
   applyRestoreChunkTool,
   assertRestoreScopeMatches,
+  assertValidRestoreCompleteResult,
   completeRestoreTool,
   computeSnapshotFingerprint,
   getRestoreStatusTool,
@@ -26,7 +27,11 @@ import {
   normalizeServerUrl,
   type RemoteClientConfig,
 } from "./http-client.js";
-import { readOwnBrainSqliteReadOnly } from "./sqlite-readonly.js";
+import {
+  areSameFilePath,
+  assertValidRestoreTargetSqlite,
+  readOwnBrainSqliteReadOnly,
+} from "./sqlite-readonly.js";
 import { resolveDbPath, type CliIo } from "./token.js";
 
 export interface RestoreCommandDeps {
@@ -113,6 +118,8 @@ async function resolveTargetTransport(
     rawToken?: string;
     cfAccessClientId?: string;
     cfAccessClientSecret?: string;
+    sourceDb?: string;
+    restoreFilePath?: string;
   },
   deps: RestoreCommandDeps,
 ): Promise<ResolvedTarget> {
@@ -137,6 +144,24 @@ async function resolveTargetTransport(
     };
   }
   const dbPath = resolveDbPath(opts.explicitDb, opts.defaultDbPath, deps.env);
+  // Refuse BEFORE opening for write whenever target resolves to the same file as --source-db
+  // (including default DB path, OWNBRAIN_DB_PATH, --db, relative paths, and symlink/hardlink aliases)
+  // or the restore JSON file itself.
+  if (opts.sourceDb) {
+    const resolvedSource = resolve(opts.sourceDb.trim());
+    if (areSameFilePath(dbPath, resolvedSource)) {
+      throw new Error(
+        formatMessage(deps.messages.restoreSameSourceTarget, { path: dbPath }),
+      );
+    }
+  }
+  if (opts.restoreFilePath && areSameFilePath(dbPath, opts.restoreFilePath)) {
+    throw new Error(
+      formatMessage(deps.messages.restoreSameSourceTarget, { path: dbPath }),
+    );
+  }
+  // Never open or mutate an existing foreign/non-OwnBrain SQLite file as a restore target.
+  assertValidRestoreTargetSqlite(dbPath);
   const adapter = new SQLiteAdapter(dbPath);
   await adapter.init();
   return {
@@ -272,6 +297,7 @@ export async function runRestoreCommand(
           rawToken,
           cfAccessClientId,
           cfAccessClientSecret,
+          sourceDb,
         },
         deps,
       );
@@ -321,6 +347,7 @@ export async function runRestoreCommand(
           rawToken,
           cfAccessClientId,
           cfAccessClientSecret,
+          sourceDb,
         },
         deps,
       );
@@ -358,6 +385,7 @@ export async function runRestoreCommand(
           rawToken,
           cfAccessClientId,
           cfAccessClientSecret,
+          sourceDb,
         },
         deps,
       );
@@ -383,9 +411,15 @@ export async function runRestoreCommand(
       }
 
       if (standalone) {
-        const done = await target.transport.complete({
+        const rawDone = await target.transport.complete({
           session_id: session.id,
           standalone: true,
+        });
+        const done = assertValidRestoreCompleteResult(rawDone, {
+          sessionId: session.id,
+          totalItems: session.total_items,
+          snapshotHash: verified.actual.snapshot_hash,
+          mode: "standalone",
         });
         io.stdout(
           `${formatMessage(messages.restoreCompleteStandalone, {
@@ -412,9 +446,15 @@ export async function runRestoreCommand(
           io.stderr(`${messages.restoreLockedSourceRequired}\n`);
           return 2;
         }
-        const done = await target.transport.complete({
+        const rawDone = await target.transport.complete({
           session_id: session.id,
           standalone: true,
+        });
+        const done = assertValidRestoreCompleteResult(rawDone, {
+          sessionId: session.id,
+          totalItems: session.total_items,
+          snapshotHash: verified.actual.snapshot_hash,
+          mode: "standalone",
         });
         io.stdout(
           `${formatMessage(messages.restoreCompleteStandalone, {
@@ -449,9 +489,15 @@ export async function runRestoreCommand(
         return 2;
       }
 
-      const done = await target.transport.complete({
+      const rawDone = await target.transport.complete({
         session_id: session.id,
         source_verified: true,
+      });
+      const done = assertValidRestoreCompleteResult(rawDone, {
+        sessionId: session.id,
+        totalItems: session.total_items,
+        snapshotHash: verified.actual.snapshot_hash,
+        mode: "source_verified",
       });
       const scopeLabel =
         session.source_scope_scene === null
@@ -551,6 +597,8 @@ export async function runRestoreCommand(
         rawToken,
         cfAccessClientId,
         cfAccessClientSecret,
+        sourceDb,
+        restoreFilePath: filePath,
       },
       deps,
     );
@@ -605,7 +653,7 @@ export async function runRestoreCommand(
     if (outcome.status === "locked_source_changed") {
       io.stderr(
         `${formatMessage(messages.restoreLockedSourceChanged, {
-          expected: plan.expectedManifestHash,
+          expected: outcome.expectedManifestHash,
           actual: outcome.sourceSnapshot?.snapshot_hash ?? "unknown",
         })}\n`,
       );

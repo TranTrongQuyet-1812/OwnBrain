@@ -167,13 +167,46 @@ export function getDefaultDbPath(): string {
   return join(homedir(), ".ownbrain", "brain.db");
 }
 
+export interface SQLiteAdapterOptions {
+  /** SQLite busy_timeout pragma in milliseconds (default: 5000). */
+  busyTimeoutMs?: number;
+  /** Maximum attempts to acquire a write transaction when SQLITE_BUSY occurs (default: 20). */
+  busyMaxAttempts?: number;
+  /** Base backoff delay in milliseconds between busy retries (default: 15). */
+  busyRetryBaseDelayMs?: number;
+}
+
 export class SQLiteAdapter implements StorageAdapter {
   readonly driver = "sqlite" as const;
   private readonly dbPath: string;
+  private readonly busyTimeoutMs: number;
+  private readonly busyMaxAttempts: number;
+  private readonly busyRetryBaseDelayMs: number;
   private db: DatabaseSync | null = null;
 
-  constructor(dbPath: string = getDefaultDbPath()) {
+  constructor(
+    dbPath: string = getDefaultDbPath(),
+    options?: SQLiteAdapterOptions,
+  ) {
     this.dbPath = dbPath;
+    this.busyTimeoutMs =
+      options?.busyTimeoutMs !== undefined &&
+      Number.isSafeInteger(options.busyTimeoutMs) &&
+      options.busyTimeoutMs >= 0
+        ? options.busyTimeoutMs
+        : 5000;
+    this.busyMaxAttempts =
+      options?.busyMaxAttempts !== undefined &&
+      Number.isSafeInteger(options.busyMaxAttempts) &&
+      options.busyMaxAttempts >= 1
+        ? options.busyMaxAttempts
+        : INIT_BUSY_MAX_ATTEMPTS;
+    this.busyRetryBaseDelayMs =
+      options?.busyRetryBaseDelayMs !== undefined &&
+      Number.isSafeInteger(options.busyRetryBaseDelayMs) &&
+      options.busyRetryBaseDelayMs >= 0
+        ? options.busyRetryBaseDelayMs
+        : 15;
   }
 
   private requireDb(): DatabaseSync {
@@ -196,7 +229,7 @@ export class SQLiteAdapter implements StorageAdapter {
     if (this.dbPath !== ":memory:") {
       // Configure busy_timeout BEFORE switching journal_mode to WAL, and retry
       // WAL + schema DDL when multiple processes initialize a brand-new DB simultaneously.
-      this.db.exec("PRAGMA busy_timeout = 5000;");
+      this.db.exec(`PRAGMA busy_timeout = ${this.busyTimeoutMs};`);
       await execWithBusyRetry(this.db, "PRAGMA journal_mode = WAL;");
     }
 
@@ -280,36 +313,33 @@ export class SQLiteAdapter implements StorageAdapter {
   async createMemory(record: CreateMemoryRecord): Promise<Memory> {
     const db = this.requireDb();
     const supersededBy = record.superseded_by ?? null;
-    db.exec("BEGIN IMMEDIATE");
     try {
-      this.assertNoActiveRestoreInTx(db);
-      db.prepare(
-        `INSERT INTO memories (
-          id, content, type, scene, scene_key, priority, device, client,
-          content_normalized, content_hash, superseded_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        record.id,
-        record.content,
-        record.type,
-        record.scene,
-        canonicalizeScene(record.scene),
-        record.priority,
-        record.device,
-        record.client,
-        record.content_normalized,
-        record.content_hash,
-        supersededBy,
-        record.created_at,
-        record.updated_at,
-      );
-      db.exec("COMMIT");
+      await this.runImmediateTxWithBusyRetry(db, (txDb) => {
+        this.assertNoActiveRestoreInTx(txDb);
+        txDb
+          .prepare(
+            `INSERT INTO memories (
+              id, content, type, scene, scene_key, priority, device, client,
+              content_normalized, content_hash, superseded_by, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            record.id,
+            record.content,
+            record.type,
+            record.scene,
+            canonicalizeScene(record.scene),
+            record.priority,
+            record.device,
+            record.client,
+            record.content_normalized,
+            record.content_hash,
+            supersededBy,
+            record.created_at,
+            record.updated_at,
+          );
+      });
     } catch (err) {
-      try {
-        db.exec("ROLLBACK");
-      } catch {
-        // Ignore rollback failure.
-      }
       if (isDuplicateMemoryConstraintError(err)) {
         throw new DuplicateMemoryError(record.scene, record.content_hash);
       }
@@ -322,16 +352,19 @@ export class SQLiteAdapter implements StorageAdapter {
     db: DatabaseSync,
     fn: (db: DatabaseSync) => T,
   ): Promise<T> {
-    for (let attempt = 0; attempt < INIT_BUSY_MAX_ATTEMPTS; attempt++) {
+    for (let attempt = 0; attempt < this.busyMaxAttempts; attempt++) {
       let txOpen = false;
       try {
         db.exec("BEGIN IMMEDIATE");
         txOpen = true;
       } catch (err) {
-        if (!isSqliteBusyError(err) || attempt === INIT_BUSY_MAX_ATTEMPTS - 1) {
+        if (!isSqliteBusyError(err) || attempt === this.busyMaxAttempts - 1) {
           throw err;
         }
-        const delayMs = 15 + attempt * 10 + Math.floor(Math.random() * 15);
+        const delayMs =
+          this.busyRetryBaseDelayMs +
+          attempt * 10 +
+          Math.floor(Math.random() * 15);
         await new Promise((resolve) => setTimeout(resolve, delayMs));
         continue;
       }
@@ -477,14 +510,12 @@ export class SQLiteAdapter implements StorageAdapter {
     records: readonly CreateMemoryRecord[],
   ): Promise<BatchCreateMemoriesResult> {
     const db = this.requireDb();
-    db.exec("BEGIN IMMEDIATE;");
-    try {
-      this.assertNoActiveRestoreInTx(db);
+    return this.runImmediateTxWithBusyRetry(db, (txDb) => {
+      this.assertNoActiveRestoreInTx(txDb);
       if (records.length === 0) {
-        db.exec("COMMIT;");
         return { imported: 0, skipped: 0 };
       }
-      const stmt = db.prepare(
+      const stmt = txDb.prepare(
         `INSERT OR IGNORE INTO memories (
           id, content, type, scene, scene_key, priority, device, client,
           content_normalized, content_hash, superseded_by, created_at, updated_at
@@ -515,16 +546,8 @@ export class SQLiteAdapter implements StorageAdapter {
           skipped++;
         }
       }
-      db.exec("COMMIT;");
       return { imported, skipped };
-    } catch (err) {
-      try {
-        db.exec("ROLLBACK;");
-      } catch {
-        // Ignore rollback failure.
-      }
-      throw err;
-    }
+    });
   }
 
   async getMemoryById(id: string): Promise<Memory | null> {
@@ -808,104 +831,121 @@ export class SQLiteAdapter implements StorageAdapter {
     }
 
     const db = this.requireDb();
-    let existing: Memory | null = null;
-    db.exec("BEGIN IMMEDIATE");
+    let existingScene = "";
+    let existingHash = "";
     try {
-      this.assertNoActiveRestoreInTx(db);
-      const existingRow = db
-        .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.id = ?`)
-        .get(id) as SqlRow | undefined;
-      if (!existingRow) {
-        db.exec("COMMIT");
-        return null;
-      }
-      existing = mapMemoryRow(existingRow);
+      return await this.runImmediateTxWithBusyRetry(db, (txDb) => {
+        this.assertNoActiveRestoreInTx(txDb);
+        const existingRow = txDb
+          .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.id = ?`)
+          .get(id) as SqlRow | undefined;
+        if (!existingRow) {
+          return null;
+        }
+        const existing = mapMemoryRow(existingRow);
+        existingScene = existing.scene;
+        existingHash = existing.content_hash;
 
-      const assignments: string[] = [];
-      const params: SqlParam[] = [];
-
-      if (patch.content !== undefined) {
-        assignments.push(
-          "content = ?",
-          "content_normalized = ?",
-          "content_hash = ?",
-        );
-        params.push(
-          patch.content,
-          patch.content_normalized,
-          patch.content_hash,
-        );
-      }
-      if (patch.type !== undefined) {
-        assignments.push("type = ?");
-        params.push(patch.type);
-      }
-      if (patch.scene !== undefined) {
-        assignments.push("scene = ?", "scene_key = ?");
-        params.push(patch.scene, canonicalizeScene(patch.scene));
-      }
-      if (patch.priority !== undefined) {
-        assignments.push("priority = ?");
-        params.push(patch.priority);
-      }
-      if (patch.superseded_by !== undefined) {
-        assignments.push("superseded_by = ?");
-        params.push(patch.superseded_by);
-      }
-
-      assignments.push("updated_at = ?");
-      params.push(patch.updated_at);
-
-      if (typeof patch.superseded_by === "string") {
-        // Enforce replacement activity atomically inside the write transaction so
-        // concurrent updates (e.g. A -> B and B -> A) can never create a cycle.
-        const info = db
-          .prepare(
-            `UPDATE memories
-             SET ${assignments.join(", ")}
-             WHERE id = ?
-               AND EXISTS (
-                 SELECT 1 FROM memories target
-                 WHERE target.id = ?
-                   AND target.id <> memories.id
-                   AND target.superseded_by IS NULL
-               )`,
-          )
-          .run(...params, id, patch.superseded_by);
-
-        if (Number(info.changes) === 0) {
-          const targetRow = db
-            .prepare("SELECT id, superseded_by FROM memories WHERE id = ?")
-            .get(patch.superseded_by) as SqlRow | undefined;
-          db.exec("COMMIT");
-          if (!targetRow) {
-            throw new MemoryNotFoundError();
+        // Enforce Q3 `(scene_key, content_hash)` uniqueness atomically inside the write
+        // transaction so concurrent moves to case-variant scenes (e.g. `Work` vs `work`)
+        // can never create duplicate Q3 keys.
+        if (patch.scene !== undefined || patch.content !== undefined) {
+          const nextScene = patch.scene ?? existing.scene;
+          const nextSceneKey = canonicalizeScene(nextScene);
+          const nextHash = patch.content_hash ?? existing.content_hash;
+          const dupRow = txDb
+            .prepare(
+              `SELECT id FROM memories
+               WHERE scene_key = ? AND content_hash = ? AND id <> ?
+               LIMIT 1`,
+            )
+            .get(nextSceneKey, nextHash, id) as SqlRow | undefined;
+          if (dupRow) {
+            throw new DuplicateMemoryError(nextScene, nextHash);
           }
-          throw new InvalidSupersedeError(
-            "Replacement memory is already superseded and cannot supersede another memory",
+        }
+
+        const assignments: string[] = [];
+        const params: SqlParam[] = [];
+
+        if (patch.content !== undefined) {
+          assignments.push(
+            "content = ?",
+            "content_normalized = ?",
+            "content_hash = ?",
+          );
+          params.push(
+            patch.content,
+            patch.content_normalized,
+            patch.content_hash,
           );
         }
-      } else {
-        db.prepare(`UPDATE memories SET ${assignments.join(", ")} WHERE id = ?`).run(
-          ...params,
-          id,
-        );
-      }
+        if (patch.type !== undefined) {
+          assignments.push("type = ?");
+          params.push(patch.type);
+        }
+        if (patch.scene !== undefined) {
+          assignments.push("scene = ?", "scene_key = ?");
+          params.push(patch.scene, canonicalizeScene(patch.scene));
+        }
+        if (patch.priority !== undefined) {
+          assignments.push("priority = ?");
+          params.push(patch.priority);
+        }
+        if (patch.superseded_by !== undefined) {
+          assignments.push("superseded_by = ?");
+          params.push(patch.superseded_by);
+        }
 
-      const updatedRow = db
-        .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.id = ?`)
-        .get(id) as SqlRow | undefined;
-      db.exec("COMMIT");
-      return updatedRow ? mapMemoryRow(updatedRow) : null;
+        assignments.push("updated_at = ?");
+        params.push(patch.updated_at);
+
+        if (typeof patch.superseded_by === "string") {
+          // Enforce replacement activity atomically inside the write transaction so
+          // concurrent updates (e.g. A -> B and B -> A) can never create a cycle.
+          const info = txDb
+            .prepare(
+              `UPDATE memories
+               SET ${assignments.join(", ")}
+               WHERE id = ?
+                 AND EXISTS (
+                   SELECT 1 FROM memories target
+                   WHERE target.id = ?
+                     AND target.id <> memories.id
+                     AND target.superseded_by IS NULL
+                 )`,
+            )
+            .run(...params, id, patch.superseded_by);
+
+          if (Number(info.changes) === 0) {
+            const targetRow = txDb
+              .prepare("SELECT id, superseded_by FROM memories WHERE id = ?")
+              .get(patch.superseded_by) as SqlRow | undefined;
+            if (!targetRow) {
+              throw new MemoryNotFoundError();
+            }
+            throw new InvalidSupersedeError(
+              "Replacement memory is already superseded and cannot supersede another memory",
+            );
+          }
+        } else {
+          txDb
+            .prepare(`UPDATE memories SET ${assignments.join(", ")} WHERE id = ?`)
+            .run(...params, id);
+        }
+
+        const updatedRow = txDb
+          .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories m WHERE m.id = ?`)
+          .get(id) as SqlRow | undefined;
+        return updatedRow ? mapMemoryRow(updatedRow) : null;
+      });
     } catch (err) {
-      try {
-        db.exec("ROLLBACK");
-      } catch {
-        // Ignore rollback failure when transaction is already closed.
+      if (err instanceof DuplicateMemoryError) {
+        throw err;
       }
       if (isDuplicateMemoryConstraintError(err)) {
-        const targetScene = patch.scene ?? existing?.scene ?? "";
-        const targetHash = patch.content_hash ?? existing?.content_hash ?? "";
+        const targetScene = patch.scene ?? existingScene;
+        const targetHash = patch.content_hash ?? existingHash;
         throw new DuplicateMemoryError(targetScene, targetHash);
       }
       throw err;
@@ -914,63 +954,42 @@ export class SQLiteAdapter implements StorageAdapter {
 
   async deleteMemory(id: string): Promise<boolean> {
     const db = this.requireDb();
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      this.assertNoActiveRestoreInTx(db);
+    return this.runImmediateTxWithBusyRetry(db, (txDb) => {
+      this.assertNoActiveRestoreInTx(txDb);
       // Relink any memories that pointed to the deleted record onto its own replacement
       // (so deleting B in A -> B -> C relinks A -> C; deleting head C restores A/B to NULL).
-      db.prepare(
-        `UPDATE memories
-         SET superseded_by = CASE
-           WHEN (SELECT superseded_by FROM memories WHERE id = ?) = id THEN NULL
-           ELSE (SELECT superseded_by FROM memories WHERE id = ?)
-         END
-         WHERE superseded_by = ?`,
-      ).run(id, id, id);
-      const info = db.prepare("DELETE FROM memories WHERE id = ?").run(id);
-      db.exec("COMMIT");
+      txDb
+        .prepare(
+          `UPDATE memories
+           SET superseded_by = CASE
+             WHEN (SELECT superseded_by FROM memories WHERE id = ?) = id THEN NULL
+             ELSE (SELECT superseded_by FROM memories WHERE id = ?)
+           END
+           WHERE superseded_by = ?`,
+        )
+        .run(id, id, id);
+      const info = txDb.prepare("DELETE FROM memories WHERE id = ?").run(id);
       return Number(info.changes) > 0;
-    } catch (err) {
-      try {
-        db.exec("ROLLBACK");
-      } catch {
-        // Ignore rollback failure.
-      }
-      throw err;
-    }
+    });
   }
 
   async clearMemories(scene?: string): Promise<number> {
     const db = this.requireDb();
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      this.assertNoActiveRestoreInTx(db);
+    return this.runImmediateTxWithBusyRetry(db, (txDb) => {
+      this.assertNoActiveRestoreInTx(txDb);
       if (scene === undefined) {
-        const info = db.prepare("DELETE FROM memories").run();
-        db.exec("COMMIT");
+        const info = txDb.prepare("DELETE FROM memories").run();
         return Number(info.changes);
       }
       const targetKey = canonicalizeScene(scene);
-      db.prepare(RELINK_SUPERSEDED_BEFORE_SCENE_CLEAR_SQL).run(
-        targetKey,
-        targetKey,
-        targetKey,
-        targetKey,
-        targetKey,
-      );
-      const info = db
+      txDb
+        .prepare(RELINK_SUPERSEDED_BEFORE_SCENE_CLEAR_SQL)
+        .run(targetKey, targetKey, targetKey, targetKey, targetKey);
+      const info = txDb
         .prepare("DELETE FROM memories WHERE scene_key = ?")
         .run(targetKey);
-      db.exec("COMMIT");
       return Number(info.changes);
-    } catch (err) {
-      try {
-        db.exec("ROLLBACK");
-      } catch {
-        // Ignore rollback failure.
-      }
-      throw err;
-    }
+    });
   }
 
   async getMemoryStats(allowedScenes: readonly string[]): Promise<MemoryStats> {
@@ -1031,26 +1050,30 @@ export class SQLiteAdapter implements StorageAdapter {
 
   async createToken(record: CreateDeviceTokenRecord): Promise<DeviceToken> {
     const db = this.requireDb();
-    db.prepare(
-      `INSERT INTO device_tokens (
-        id, name, token_hash, allowed_scenes, permissions,
-        expires_at, revoked_at, last_used_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      record.id,
-      record.name,
-      record.token_hash,
-      JSON.stringify(record.allowed_scenes),
-      record.permissions,
-      record.expires_at,
-      record.revoked_at,
-      record.last_used_at,
-      record.created_at,
-    );
-    return {
-      ...record,
-      allowed_scenes: [...record.allowed_scenes],
-    };
+    return this.runImmediateTxWithBusyRetry(db, (txDb) => {
+      txDb
+        .prepare(
+          `INSERT INTO device_tokens (
+            id, name, token_hash, allowed_scenes, permissions,
+            expires_at, revoked_at, last_used_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          record.id,
+          record.name,
+          record.token_hash,
+          JSON.stringify(record.allowed_scenes),
+          record.permissions,
+          record.expires_at,
+          record.revoked_at,
+          record.last_used_at,
+          record.created_at,
+        );
+      return {
+        ...record,
+        allowed_scenes: [...record.allowed_scenes],
+      };
+    });
   }
 
   async getTokenByHash(tokenHash: string): Promise<DeviceToken | null> {
@@ -1073,49 +1096,45 @@ export class SQLiteAdapter implements StorageAdapter {
 
   async revokeToken(id: string, revokedAt: string): Promise<boolean> {
     const db = this.requireDb();
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const info = db
+    return this.runImmediateTxWithBusyRetry(db, (txDb) => {
+      const info = txDb
         .prepare(
           "UPDATE device_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
         )
         .run(revokedAt, id);
       // Immediately terminate every web session linked to this token.
-      db.prepare("DELETE FROM web_sessions WHERE token_id = ?").run(id);
-      db.exec("COMMIT");
+      txDb.prepare("DELETE FROM web_sessions WHERE token_id = ?").run(id);
       return Number(info.changes) > 0;
-    } catch (err) {
-      try {
-        db.exec("ROLLBACK");
-      } catch {
-        // Ignore rollback failure.
-      }
-      throw err;
-    }
+    });
   }
 
   async touchTokenLastUsed(id: string, usedAt: string): Promise<void> {
     const db = this.requireDb();
-    db.prepare("UPDATE device_tokens SET last_used_at = ? WHERE id = ?").run(
-      usedAt,
-      id,
-    );
+    await this.runImmediateTxWithBusyRetry(db, (txDb) => {
+      txDb
+        .prepare("UPDATE device_tokens SET last_used_at = ? WHERE id = ?")
+        .run(usedAt, id);
+    });
   }
 
   async createWebSession(record: CreateWebSessionRecord): Promise<WebSession> {
     const db = this.requireDb();
-    db.prepare(
-      `INSERT INTO web_sessions (
-        id, session_hash, token_id, expires_at, created_at
-      ) VALUES (?, ?, ?, ?, ?)`,
-    ).run(
-      record.id,
-      record.session_hash,
-      record.token_id,
-      record.expires_at,
-      record.created_at,
-    );
-    return { ...record };
+    return this.runImmediateTxWithBusyRetry(db, (txDb) => {
+      txDb
+        .prepare(
+          `INSERT INTO web_sessions (
+            id, session_hash, token_id, expires_at, created_at
+          ) VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(
+          record.id,
+          record.session_hash,
+          record.token_id,
+          record.expires_at,
+          record.created_at,
+        );
+      return { ...record };
+    });
   }
 
   async getWebSessionByHash(sessionHash: string): Promise<WebSession | null> {
@@ -1130,26 +1149,32 @@ export class SQLiteAdapter implements StorageAdapter {
 
   async deleteWebSessionByHash(sessionHash: string): Promise<boolean> {
     const db = this.requireDb();
-    const info = db
-      .prepare("DELETE FROM web_sessions WHERE session_hash = ?")
-      .run(sessionHash);
-    return Number(info.changes) > 0;
+    return this.runImmediateTxWithBusyRetry(db, (txDb) => {
+      const info = txDb
+        .prepare("DELETE FROM web_sessions WHERE session_hash = ?")
+        .run(sessionHash);
+      return Number(info.changes) > 0;
+    });
   }
 
   async deleteWebSessionsByTokenId(tokenId: string): Promise<number> {
     const db = this.requireDb();
-    const info = db
-      .prepare("DELETE FROM web_sessions WHERE token_id = ?")
-      .run(tokenId);
-    return Number(info.changes);
+    return this.runImmediateTxWithBusyRetry(db, (txDb) => {
+      const info = txDb
+        .prepare("DELETE FROM web_sessions WHERE token_id = ?")
+        .run(tokenId);
+      return Number(info.changes);
+    });
   }
 
   async deleteExpiredWebSessions(nowIso: string): Promise<number> {
     const db = this.requireDb();
-    const info = db
-      .prepare("DELETE FROM web_sessions WHERE expires_at <= ?")
-      .run(nowIso);
-    return Number(info.changes);
+    return this.runImmediateTxWithBusyRetry(db, (txDb) => {
+      const info = txDb
+        .prepare("DELETE FROM web_sessions WHERE expires_at <= ?")
+        .run(nowIso);
+      return Number(info.changes);
+    });
   }
 
   async getActiveRestoreSession(): Promise<ActiveRestoreSessionInfo | null> {
@@ -1190,9 +1215,8 @@ export class SQLiteAdapter implements StorageAdapter {
     input: StartOrResumeRestoreInput,
   ): Promise<StartOrResumeRestoreResult> {
     const db = this.requireDb();
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const activeRow = db
+    return this.runImmediateTxWithBusyRetry(db, (txDb) => {
+      const activeRow = txDb
         .prepare(
           `SELECT ${RESTORE_SESSION_COLUMNS}
            FROM restore_sessions
@@ -1200,19 +1224,38 @@ export class SQLiteAdapter implements StorageAdapter {
            LIMIT 1`,
         )
         .get() as SqlRow | undefined;
-      const countRow = db
+      const countRow = txDb
         .prepare("SELECT COUNT(*) AS total FROM memories")
         .get() as SqlRow;
       const currentMemoryCount = Number(countRow.total ?? 0);
 
       if (activeRow) {
-        const existing = mapRestoreSessionRow(activeRow);
-        db.exec("COMMIT");
+        let existing = mapRestoreSessionRow(activeRow);
         if (existing.file_fingerprint !== input.file_fingerprint) {
           throw new RestoreConflictError(
             "RESTORE_IN_PROGRESS_DIFFERENT_FILE",
             `Another restore session (${existing.id}) is already in progress for a different file. Resume with the same file or abort that session first.`,
           );
+        }
+        // Persist upgraded source-verification requirement when added on resume (never downgrade 1 -> 0).
+        if (input.require_source_check && !existing.require_source_check) {
+          txDb
+            .prepare(
+              `UPDATE restore_sessions
+               SET require_source_check = 1,
+                   source_scope_scene = COALESCE(source_scope_scene, ?),
+                   updated_at = ?
+               WHERE id = ? AND status = 'in_progress' AND require_source_check = 0`,
+            )
+            .run(input.source_scope_scene, input.now_iso, existing.id);
+          const upgradedRow = txDb
+            .prepare(
+              `SELECT ${RESTORE_SESSION_COLUMNS} FROM restore_sessions WHERE id = ?`,
+            )
+            .get(existing.id) as SqlRow | undefined;
+          if (upgradedRow) {
+            existing = mapRestoreSessionRow(upgradedRow);
+          }
         }
         return {
           session: existing,
@@ -1222,63 +1265,55 @@ export class SQLiteAdapter implements StorageAdapter {
       }
 
       if (currentMemoryCount > 0) {
-        db.exec("COMMIT");
         throw new RestoreTargetNotEmptyError();
       }
 
-      db.prepare(
-        `INSERT INTO restore_sessions (
-          id, file_fingerprint, status, batch_size, max_batch_bytes,
-          total_items, total_batches, next_batch_index,
-          expected_active_count, expected_links_count, expected_manifest_hash,
-          require_source_check, source_scope_scene,
-          started_at, updated_at, finished_at
-        ) VALUES (?, ?, 'in_progress', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-      ).run(
-        input.id,
-        input.file_fingerprint,
-        input.batch_size,
-        input.max_batch_bytes,
-        input.total_items,
-        input.total_batches,
-        input.expected_active_count,
-        input.expected_links_count,
-        input.expected_manifest_hash,
-        input.require_source_check ? 1 : 0,
-        input.source_scope_scene,
-        input.now_iso,
-        input.now_iso,
-      );
+      txDb
+        .prepare(
+          `INSERT INTO restore_sessions (
+            id, file_fingerprint, status, batch_size, max_batch_bytes,
+            total_items, total_batches, next_batch_index,
+            expected_active_count, expected_links_count, expected_manifest_hash,
+            require_source_check, source_scope_scene,
+            started_at, updated_at, finished_at
+          ) VALUES (?, ?, 'in_progress', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        )
+        .run(
+          input.id,
+          input.file_fingerprint,
+          input.batch_size,
+          input.max_batch_bytes,
+          input.total_items,
+          input.total_batches,
+          input.expected_active_count,
+          input.expected_links_count,
+          input.expected_manifest_hash,
+          input.require_source_check ? 1 : 0,
+          input.source_scope_scene,
+          input.now_iso,
+          input.now_iso,
+        );
 
-      const createdRow = db
+      const createdRow = txDb
         .prepare(
           `SELECT ${RESTORE_SESSION_COLUMNS} FROM restore_sessions WHERE id = ?`,
         )
         .get(input.id) as SqlRow;
-      db.exec("COMMIT");
 
       return {
         session: mapRestoreSessionRow(createdRow),
         resumed: false,
         currentMemoryCount: 0,
       };
-    } catch (err) {
-      try {
-        db.exec("ROLLBACK");
-      } catch {
-        // Ignore rollback failure.
-      }
-      throw err;
-    }
+    });
   }
 
   async applyRestoreChunk(
     input: ApplyRestoreChunkInput,
   ): Promise<ApplyRestoreChunkResult> {
     const db = this.requireDb();
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const sessionRow = db
+    return this.runImmediateTxWithBusyRetry(db, (txDb) => {
+      const sessionRow = txDb
         .prepare(
           `SELECT ${RESTORE_SESSION_COLUMNS}
            FROM restore_sessions
@@ -1287,7 +1322,6 @@ export class SQLiteAdapter implements StorageAdapter {
         )
         .get(input.session_id, input.file_fingerprint) as SqlRow | undefined;
       if (!sessionRow) {
-        db.exec("COMMIT");
         throw new RestoreConflictError(
           "RESTORE_SESSION_NOT_ACTIVE",
           "Restore session is not active or does not match the provided file_fingerprint",
@@ -1299,7 +1333,6 @@ export class SQLiteAdapter implements StorageAdapter {
         input.batch_index < 0 ||
         input.batch_index >= session.total_batches
       ) {
-        db.exec("COMMIT");
         throw new RestoreConflictError(
           "RESTORE_BATCH_OUT_OF_ORDER",
           `Restore batch_index ${input.batch_index} is out of valid range 0..${session.total_batches - 1}`,
@@ -1307,7 +1340,6 @@ export class SQLiteAdapter implements StorageAdapter {
       }
 
       if (input.batch_index < session.next_batch_index) {
-        db.exec("COMMIT");
         return {
           status: "already_applied",
           imported: 0,
@@ -1318,7 +1350,6 @@ export class SQLiteAdapter implements StorageAdapter {
       }
 
       if (input.batch_index > session.next_batch_index) {
-        db.exec("COMMIT");
         throw new RestoreConflictError(
           "RESTORE_BATCH_OUT_OF_ORDER",
           `Expected restore batch_index ${session.next_batch_index}, received ${input.batch_index}`,
@@ -1335,7 +1366,7 @@ export class SQLiteAdapter implements StorageAdapter {
       const priorDbTargets: Memory[] = [];
       if (externalHashes.size > 0) {
         const hashList = Array.from(externalHashes);
-        const stmt = db.prepare(
+        const stmt = txDb.prepare(
           `SELECT ${MEMORY_COLUMNS}
            FROM memories m
            WHERE m.content_hash IN (SELECT value FROM json_each(?))`,
@@ -1355,7 +1386,7 @@ export class SQLiteAdapter implements StorageAdapter {
         priorDbTargets,
       );
 
-      const insertStmt = db.prepare(
+      const insertStmt = txDb.prepare(
         `INSERT OR IGNORE INTO memories (
           id, content, type, scene, scene_key, priority, device, client,
           content_normalized, content_hash, superseded_by, created_at, updated_at
@@ -1386,7 +1417,7 @@ export class SQLiteAdapter implements StorageAdapter {
         }
       }
 
-      const updateInfo = db
+      const updateInfo = txDb
         .prepare(
           `UPDATE restore_sessions
            SET next_batch_index = next_batch_index + 1, updated_at = ?
@@ -1409,7 +1440,6 @@ export class SQLiteAdapter implements StorageAdapter {
         );
       }
 
-      db.exec("COMMIT");
       return {
         status: "applied",
         imported,
@@ -1417,14 +1447,7 @@ export class SQLiteAdapter implements StorageAdapter {
         next_batch_index: input.batch_index + 1,
         total_batches: session.total_batches,
       };
-    } catch (err) {
-      try {
-        db.exec("ROLLBACK");
-      } catch {
-        // Ignore rollback failure.
-      }
-      throw err;
-    }
+    });
   }
 
   async readRestoreSnapshot(
@@ -1472,9 +1495,8 @@ export class SQLiteAdapter implements StorageAdapter {
     finishedAt: string,
   ): Promise<boolean> {
     const db = this.requireDb();
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const info = db
+    return this.runImmediateTxWithBusyRetry(db, (txDb) => {
+      const info = txDb
         .prepare(
           `UPDATE restore_sessions
            SET status = 'completed', finished_at = ?, updated_at = ?
@@ -1484,16 +1506,8 @@ export class SQLiteAdapter implements StorageAdapter {
              AND (SELECT COUNT(*) FROM memories) = total_items`,
         )
         .run(finishedAt, finishedAt, sessionId);
-      db.exec("COMMIT");
       return Number(info.changes) > 0;
-    } catch (err) {
-      try {
-        db.exec("ROLLBACK");
-      } catch {
-        // Ignore rollback failure.
-      }
-      throw err;
-    }
+    });
   }
 
   async abortRestoreSession(
@@ -1501,32 +1515,25 @@ export class SQLiteAdapter implements StorageAdapter {
     finishedAt: string,
   ): Promise<boolean> {
     const db = this.requireDb();
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      db.prepare(
-        `DELETE FROM memories
-         WHERE EXISTS (
-           SELECT 1 FROM restore_sessions
-           WHERE id = ? AND status = 'in_progress'
-         )`,
-      ).run(sessionId);
-      const info = db
+    return this.runImmediateTxWithBusyRetry(db, (txDb) => {
+      txDb
+        .prepare(
+          `DELETE FROM memories
+           WHERE EXISTS (
+             SELECT 1 FROM restore_sessions
+             WHERE id = ? AND status = 'in_progress'
+           )`,
+        )
+        .run(sessionId);
+      const info = txDb
         .prepare(
           `UPDATE restore_sessions
            SET status = 'aborted', finished_at = ?, updated_at = ?
            WHERE id = ? AND status = 'in_progress'`,
         )
         .run(finishedAt, finishedAt, sessionId);
-      db.exec("COMMIT");
       return Number(info.changes) > 0;
-    } catch (err) {
-      try {
-        db.exec("ROLLBACK");
-      } catch {
-        // Ignore rollback failure.
-      }
-      throw err;
-    }
+    });
   }
 
   async readMergeLookupSnapshot(
@@ -1596,22 +1603,20 @@ export class SQLiteAdapter implements StorageAdapter {
     }
 
     const db = this.requireDb();
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      this.assertNoActiveRestoreInTx(db);
+    return this.runImmediateTxWithBusyRetry(db, (txDb) => {
+      this.assertNoActiveRestoreInTx(txDb);
 
-      const verRow = db
+      const verRow = txDb
         .prepare(MEMORIES_VERSION_SELECT_SQL)
         .get() as SqlRow | undefined;
       const actualVersion = Number(verRow?.version ?? 0);
       if (actualVersion !== input.expectedVersion) {
-        db.exec("ROLLBACK");
         throw new MergeConflictRetryError();
       }
 
       // Plain INSERT (never OR IGNORE): any unexpected duplicate or constraint anomaly aborts
       // the entire BEGIN IMMEDIATE transaction with 0 partial rows committed.
-      const insertStmt = db.prepare(
+      const insertStmt = txDb.prepare(
         `INSERT INTO memories (
           id, content, type, scene, scene_key, priority, device, client,
           content_normalized, content_hash, superseded_by, created_at, updated_at
@@ -1635,26 +1640,17 @@ export class SQLiteAdapter implements StorageAdapter {
         );
       }
 
-      const afterVerRow = db
+      const afterVerRow = txDb
         .prepare(MEMORIES_VERSION_SELECT_SQL)
         .get() as SqlRow | undefined;
       const versionAfter = Number(afterVerRow?.version ?? 0);
       if (versionAfter !== actualVersion + input.records.length) {
-        db.exec("ROLLBACK");
         throw new MergeStagingIncompleteError(
           `Expected ${input.records.length} published merge rows, but version advanced by ${versionAfter - actualVersion}`,
         );
       }
 
-      db.exec("COMMIT");
       return { imported: input.records.length, versionAfter };
-    } catch (err) {
-      try {
-        db.exec("ROLLBACK");
-      } catch {
-        // Ignore rollback failure if already rolled back.
-      }
-      throw err;
-    }
+    });
   }
 }

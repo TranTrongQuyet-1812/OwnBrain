@@ -8,6 +8,25 @@ import {
   type MemoryType,
 } from "../core/index.js";
 
+const CORE_MEMORY_COLUMNS = [
+  "id",
+  "content",
+  "type",
+  "scene",
+  "priority",
+  "content_normalized",
+  "content_hash",
+  "created_at",
+  "updated_at",
+] as const;
+
+const REQUIRED_TOKEN_COLUMNS = [
+  "id",
+  "token_hash",
+  "allowed_scenes",
+  "permissions",
+] as const;
+
 const REQUIRED_MEMORY_COLUMNS = [
   "id",
   "content",
@@ -26,7 +45,7 @@ const REQUIRED_MEMORY_COLUMNS = [
 
 const LEGACY_ONLY_MISSING_COLUMNS = new Set(["superseded_by", "scene_key"]);
 
-function canonicalPathForComparison(rawPath: string): string {
+export function canonicalPathForComparison(rawPath: string): string {
   const abs = resolve(rawPath);
   let resolved = abs;
   try {
@@ -63,6 +82,174 @@ export function areSameFilePath(pathA: string, pathB: string): boolean {
     }
   }
   return false;
+}
+
+export interface ValidatedOwnBrainSqliteInfo {
+  memoryCount: number;
+  backupSourceTag: number | null;
+}
+
+function getTableColumnsReadOnly(db: DatabaseSync, tableName: string): Set<string> | null {
+  const exists = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(tableName);
+  if (!exists) {
+    return null;
+  }
+  const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
+    name?: unknown;
+  }>;
+  return new Set(
+    rows
+      .map((r) => (typeof r.name === "string" ? r.name : ""))
+      .filter((n) => n.length > 0),
+  );
+}
+
+/**
+ * Strictly read-only validation that `dbPath` is a non-empty, readable OwnBrain SQLite
+ * database (including valid empty OwnBrain stores with 0 memories).
+ * Rejects 0-byte files, corrupt files, and non-OwnBrain SQLite databases without ever
+ * mutating `dbPath`.
+ */
+export function validateOwnBrainSqliteFile(
+  dbPath: string,
+  options?: { checkQuickIntegrity?: boolean },
+): ValidatedOwnBrainSqliteInfo {
+  if (!existsSync(dbPath)) {
+    throw new Error(`Database file not found: ${dbPath}`);
+  }
+  const stat = statSync(dbPath);
+  if (!stat.isFile()) {
+    throw new Error(`Database path is not a regular file: ${dbPath}`);
+  }
+  if (stat.size === 0) {
+    throw new Error(`Not a valid OwnBrain database (0-byte file): ${dbPath}`);
+  }
+
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    db.exec("PRAGMA query_only = ON;");
+    db.exec("PRAGMA busy_timeout = 5000;");
+
+    if (options?.checkQuickIntegrity) {
+      const checkRow = db.prepare("PRAGMA quick_check(1)").get() as
+        | Record<string, unknown>
+        | undefined;
+      const checkVal = checkRow ? String(Object.values(checkRow)[0] ?? "") : "";
+      if (checkVal.toLowerCase() !== "ok") {
+        throw new Error(
+          `SQLite integrity check failed (${checkVal || "unknown"}): ${dbPath}`,
+        );
+      }
+    }
+
+    const memCols = getTableColumnsReadOnly(db, "memories");
+    if (!memCols) {
+      throw new Error(
+        `Not a valid OwnBrain database (missing 'memories' table): ${dbPath}`,
+      );
+    }
+    const missingMemCols = CORE_MEMORY_COLUMNS.filter((c) => !memCols.has(c));
+    if (missingMemCols.length > 0) {
+      throw new Error(
+        `Not a valid OwnBrain database (missing memories columns: ${missingMemCols.join(", ")}): ${dbPath}`,
+      );
+    }
+
+    const tokenCols = getTableColumnsReadOnly(db, "device_tokens");
+    if (!tokenCols) {
+      throw new Error(
+        `Not a valid OwnBrain database (missing 'device_tokens' table): ${dbPath}`,
+      );
+    }
+    const missingTokenCols = REQUIRED_TOKEN_COLUMNS.filter(
+      (c) => !tokenCols.has(c),
+    );
+    if (missingTokenCols.length > 0) {
+      throw new Error(
+        `Not a valid OwnBrain database (missing device_tokens columns: ${missingTokenCols.join(", ")}): ${dbPath}`,
+      );
+    }
+
+    const countRow = db
+      .prepare("SELECT COUNT(*) AS total FROM memories")
+      .get() as { total?: unknown } | undefined;
+    const memoryCount = Number(countRow?.total ?? 0);
+
+    let backupSourceTag: number | null = null;
+    const metaCols = getTableColumnsReadOnly(db, "storage_meta");
+    if (metaCols && metaCols.has("key") && metaCols.has("int_value")) {
+      const tagRow = db
+        .prepare(
+          "SELECT int_value FROM storage_meta WHERE key = 'backup_source_tag'",
+        )
+        .get() as { int_value?: unknown } | undefined;
+      if (tagRow && typeof tagRow.int_value === "number" && Number.isSafeInteger(tagRow.int_value)) {
+        backupSourceTag = tagRow.int_value;
+      }
+    }
+
+    return { memoryCount, backupSourceTag };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Safely reads the embedded `backup_source_tag` from an existing backup file read-only,
+ * returning `null` if the file is untagged, unreadable, or not an OwnBrain backup.
+ */
+export function readBackupSourceTagSafe(dbPath: string): number | null {
+  try {
+    return validateOwnBrainSqliteFile(dbPath).backupSourceTag;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Validates a local Restore target SQLite path BEFORE opening it for writing:
+ * - Non-existent paths are allowed (a fresh OwnBrain DB will be initialized).
+ * - Existing files MUST be valid OwnBrain SQLite databases (never foreign SQLite
+ *   databases, 0-byte files, or non-SQLite files) so Restore never mutates unrelated data.
+ */
+export function assertValidRestoreTargetSqlite(dbPath: string): void {
+  if (!existsSync(dbPath)) {
+    return;
+  }
+  const stat = statSync(dbPath);
+  if (!stat.isFile()) {
+    throw new Error(`Target database path is not a regular file: ${dbPath}`);
+  }
+  if (stat.size === 0) {
+    throw new Error(
+      `Refused: existing target file is 0 bytes and not an OwnBrain database (${dbPath}). Choose a new path or an empty OwnBrain database.`,
+    );
+  }
+
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    db.exec("PRAGMA query_only = ON;");
+    db.exec("PRAGMA busy_timeout = 5000;");
+
+    const memCols = getTableColumnsReadOnly(db, "memories");
+    const tokenCols = getTableColumnsReadOnly(db, "device_tokens");
+    if (!memCols || !tokenCols) {
+      throw new Error(
+        `Refused: target path (${dbPath}) is not an OwnBrain database and was left untouched. Choose a separate target path with --db.`,
+      );
+    }
+    const missingMem = CORE_MEMORY_COLUMNS.filter((c) => !memCols.has(c));
+    const missingTok = REQUIRED_TOKEN_COLUMNS.filter((c) => !tokenCols.has(c));
+    if (missingMem.length > 0 || missingTok.length > 0) {
+      throw new Error(
+        `Refused: target path (${dbPath}) does not match OwnBrain schema and was left untouched. Choose a separate target path with --db.`,
+      );
+    }
+  } finally {
+    db.close();
+  }
 }
 
 /**

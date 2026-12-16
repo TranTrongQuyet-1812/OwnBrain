@@ -1074,9 +1074,66 @@ export interface RunRestoreFlowResult {
   skippedBatches: number;
   targetMatchesFile: boolean;
   sourceMatchesFile: boolean | null;
+  /** Authoritative expected manifest hash persisted on the active restore session. */
+  expectedManifestHash: string;
   targetSnapshotHash: string;
   sourceSnapshot?: SnapshotFingerprint;
   sourceError?: string;
+}
+
+/**
+ * Verifies that a `complete` response from a local or remote target genuinely confirms
+ * finalization of the exact expected session, item count, snapshot hash, and mode.
+ * Prevents HTTP 200 proxy/HTML pages, empty bodies, or mismatched payloads from being
+ * mistaken for a successful unlock while the target store remains locked.
+ */
+export function assertValidRestoreCompleteResult(
+  result: unknown,
+  expected: {
+    sessionId: string;
+    totalItems: number;
+    snapshotHash: string;
+    mode: "standalone" | "source_verified";
+  },
+): RestoreCompleteResult {
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
+    throw new RestoreConflictError(
+      "RESTORE_VERIFICATION_FAILED",
+      "Restore completion could not be confirmed: target returned an empty or malformed response. Check `ownbrain restore status` before switching writers.",
+    );
+  }
+  const r = result as Partial<RestoreCompleteResult>;
+  if (r.completed !== true) {
+    throw new RestoreConflictError(
+      "RESTORE_VERIFICATION_FAILED",
+      "Restore completion could not be confirmed: target did not report `completed: true`. Check `ownbrain restore status` before switching writers.",
+    );
+  }
+  if (r.session_id !== expected.sessionId) {
+    throw new RestoreConflictError(
+      "RESTORE_VERIFICATION_FAILED",
+      `Restore completion mismatch: expected session_id ${expected.sessionId}, got ${String(r.session_id)}. Check \`ownbrain restore status\` before switching writers.`,
+    );
+  }
+  if (r.total_items !== expected.totalItems) {
+    throw new RestoreConflictError(
+      "RESTORE_VERIFICATION_FAILED",
+      `Restore completion mismatch: expected total_items ${expected.totalItems}, got ${String(r.total_items)}. Check \`ownbrain restore status\` before switching writers.`,
+    );
+  }
+  if (r.snapshot_hash !== expected.snapshotHash) {
+    throw new RestoreConflictError(
+      "RESTORE_VERIFICATION_FAILED",
+      `Restore completion mismatch: expected snapshot_hash ${expected.snapshotHash}, got ${String(r.snapshot_hash)}. Check \`ownbrain restore status\` before switching writers.`,
+    );
+  }
+  if (r.mode !== expected.mode) {
+    throw new RestoreConflictError(
+      "RESTORE_VERIFICATION_FAILED",
+      `Restore completion mismatch: expected mode "${expected.mode}", got "${String(r.mode)}". Check \`ownbrain restore status\` before switching writers.`,
+    );
+  }
+  return r as RestoreCompleteResult;
 }
 
 /**
@@ -1183,11 +1240,21 @@ export async function runRestoreFlow(
           skippedBatches,
           targetMatchesFile: true,
           sourceMatchesFile: null,
+          expectedManifestHash: session.expected_manifest_hash,
           targetSnapshotHash: verification.actual.snapshot_hash,
         };
       }
       // Explicit standalone override requested by admin
-      await target.complete({ session_id: session.id, standalone: true });
+      const completeRes = await target.complete({
+        session_id: session.id,
+        standalone: true,
+      });
+      assertValidRestoreCompleteResult(completeRes, {
+        sessionId: session.id,
+        totalItems: session.total_items,
+        snapshotHash: verification.actual.snapshot_hash,
+        mode: "standalone",
+      });
       return {
         status: "completed_standalone",
         sessionId: session.id,
@@ -1198,6 +1265,7 @@ export async function runRestoreFlow(
         skippedBatches,
         targetMatchesFile: true,
         sourceMatchesFile: null,
+        expectedManifestHash: session.expected_manifest_hash,
         targetSnapshotHash: verification.actual.snapshot_hash,
       };
     }
@@ -1216,6 +1284,7 @@ export async function runRestoreFlow(
         skippedBatches,
         targetMatchesFile: true,
         sourceMatchesFile: null,
+        expectedManifestHash: session.expected_manifest_hash,
         targetSnapshotHash: verification.actual.snapshot_hash,
         sourceError: err instanceof Error ? err.message : "Source store unreachable",
       };
@@ -1232,13 +1301,23 @@ export async function runRestoreFlow(
         skippedBatches,
         targetMatchesFile: true,
         sourceMatchesFile: false,
+        expectedManifestHash: session.expected_manifest_hash,
         targetSnapshotHash: verification.actual.snapshot_hash,
         sourceSnapshot: sourceSnap,
       };
     }
 
-    // Step 6: Source matches file -> unlock B!
-    await target.complete({ session_id: session.id, source_verified: true });
+    // Step 6: Source matches file -> unlock B and verify target's completion confirmation!
+    const completeRes = await target.complete({
+      session_id: session.id,
+      source_verified: true,
+    });
+    assertValidRestoreCompleteResult(completeRes, {
+      sessionId: session.id,
+      totalItems: session.total_items,
+      snapshotHash: verification.actual.snapshot_hash,
+      mode: "source_verified",
+    });
     return {
       status: "completed_source_verified",
       sessionId: session.id,
@@ -1249,13 +1328,23 @@ export async function runRestoreFlow(
       skippedBatches,
       targetMatchesFile: true,
       sourceMatchesFile: true,
+      expectedManifestHash: session.expected_manifest_hash,
       targetSnapshotHash: verification.actual.snapshot_hash,
       sourceSnapshot: sourceSnap,
     };
   }
 
-  // Step 6 (standalone restore): unlock B!
-  await target.complete({ session_id: session.id, standalone: true });
+  // Step 6 (standalone restore): unlock B and verify target's completion confirmation!
+  const completeRes = await target.complete({
+    session_id: session.id,
+    standalone: true,
+  });
+  assertValidRestoreCompleteResult(completeRes, {
+    sessionId: session.id,
+    totalItems: session.total_items,
+    snapshotHash: verification.actual.snapshot_hash,
+    mode: "standalone",
+  });
   return {
     status: "completed_standalone",
     sessionId: session.id,
@@ -1266,6 +1355,7 @@ export async function runRestoreFlow(
     skippedBatches,
     targetMatchesFile: true,
     sourceMatchesFile: null,
+    expectedManifestHash: session.expected_manifest_hash,
     targetSnapshotHash: verification.actual.snapshot_hash,
   };
 }

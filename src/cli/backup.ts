@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -13,7 +14,12 @@ import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import { formatMessage, type Messages } from "../i18n/index.js";
 import { reportParseArgsError } from "./args-helper.js";
-import { areSameFilePath } from "./sqlite-readonly.js";
+import {
+  areSameFilePath,
+  canonicalPathForComparison,
+  readBackupSourceTagSafe,
+  validateOwnBrainSqliteFile,
+} from "./sqlite-readonly.js";
 import { resolveDbPath, type CliIo } from "./token.js";
 
 export const DEFAULT_BACKUP_KEEP = 14;
@@ -98,9 +104,51 @@ function chooseBackupPath(outDir: string, now: Date): string {
   );
 }
 
+const BACKUP_BUSY_MAX_ATTEMPTS = 12;
+
+function isSqliteBusyError(err: unknown): boolean {
+  if (!(err instanceof Error)) {
+    return false;
+  }
+  const errcode = (err as { errcode?: unknown }).errcode;
+  if (errcode === 5 || errcode === 6) {
+    return true;
+  }
+  const msg = err.message.toLowerCase();
+  return (
+    msg.includes("database is locked") ||
+    msg.includes("database table is locked") ||
+    msg.includes("sqlite_busy")
+  );
+}
+
+async function runWithBusyRetry<T>(fn: () => T): Promise<T> {
+  for (let attempt = 0; attempt < BACKUP_BUSY_MAX_ATTEMPTS; attempt++) {
+    try {
+      return fn();
+    } catch (err) {
+      if (!isSqliteBusyError(err) || attempt === BACKUP_BUSY_MAX_ATTEMPTS - 1) {
+        throw err;
+      }
+      const delayMs = 20 + attempt * 15 + Math.floor(Math.random() * 15);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw new Error("SQLite database remained busy after bounded retries");
+}
+
+function computeBackupSourceTag(canonicalSourcePath: string): number {
+  const digest = createHash("sha256").update(canonicalSourcePath).digest();
+  // Positive 48-bit safe integer (>= 1) identifying this source DB lineage for rotation.
+  return digest.readUIntBE(0, 6) || 1;
+}
+
 /**
  * Creates a self-contained, WAL-safe SQLite snapshot via parameterized `VACUUM INTO ?`,
- * tightens permissions to 0700 (dir) / 0600 (file) on POSIX, and rotates old snapshots.
+ * validates BOTH source and staged snapshot as OwnBrain SQLite databases before publishing
+ * or rotating, tags each snapshot with its source lineage so two DBs sharing a backup
+ * directory never prune each other's backups, tightens permissions to 0700 (dir) / 0600
+ * (file) on POSIX, and rotates old snapshots of the same source lineage.
  */
 export async function createBackup(
   options: CreateBackupOptions,
@@ -113,6 +161,18 @@ export async function createBackup(
     throw new Error(`Database file not found: ${options.dbPath}`);
   }
 
+  // Validate source DB strictly read-only BEFORE creating outDir, staging, or rotating.
+  // Rejects 0-byte files, corrupt files, and foreign non-OwnBrain SQLite databases while
+  // allowing valid empty OwnBrain stores (0 memories).
+  const sourceInfo = await runWithBusyRetry(() =>
+    validateOwnBrainSqliteFile(options.dbPath, { checkQuickIntegrity: true }),
+  );
+  const sourceTag =
+    BACKUP_FILE_PATTERN.test(basename(options.dbPath)) &&
+    sourceInfo.backupSourceTag !== null
+      ? sourceInfo.backupSourceTag
+      : computeBackupSourceTag(canonicalPathForComparison(options.dbPath));
+
   const dirExisted = existsSync(options.outDir);
   mkdirSync(options.outDir, { recursive: true, mode: 0o700 });
   if (!dirExisted && process.platform !== "win32") {
@@ -123,21 +183,47 @@ export async function createBackup(
 
   const backupPath = chooseBackupPath(options.outDir, options.now ?? new Date());
   // Stage the snapshot inside a private 0700 temp directory on the same filesystem,
-  // tighten it to 0600, and atomically rename into place so no other local user can
-  // read the backup file at any point — even when `outDir` is `/tmp` or `0755`.
+  // verify it, tighten it to 0600, and atomically rename into place so no other local user
+  // can read the backup file at any point — even when `outDir` is `/tmp` or `0755`.
   const stageDir = mkdtempSync(join(options.outDir, ".ownbrain-bak-"));
   const stagedPath = join(stageDir, "snapshot.db");
   try {
     if (process.platform !== "win32") {
       chmodSync(stageDir, 0o700);
     }
-    const db = new DatabaseSync(options.dbPath);
+    await runWithBusyRetry(() => {
+      rmSync(stagedPath, { force: true });
+      const db = new DatabaseSync(options.dbPath, { readOnly: true });
+      try {
+        db.exec("PRAGMA busy_timeout = 5000;");
+        // VACUUM INTO creates a consistent standalone snapshot safely even while WAL writers are active.
+        db.prepare("VACUUM INTO ?").run(stagedPath);
+      } finally {
+        db.close();
+      }
+    });
+
+    // Stamp source lineage tag ONLY inside the staged snapshot (never mutate source DB).
+    const stagedDb = new DatabaseSync(stagedPath);
     try {
-      db.exec("PRAGMA busy_timeout = 5000;");
-      // VACUUM INTO creates a consistent standalone snapshot safely even while WAL writers are active.
-      db.prepare("VACUUM INTO ?").run(stagedPath);
+      stagedDb.exec(
+        "CREATE TABLE IF NOT EXISTS storage_meta (key TEXT PRIMARY KEY, int_value INTEGER NOT NULL);",
+      );
+      stagedDb
+        .prepare(
+          "INSERT OR REPLACE INTO storage_meta (key, int_value) VALUES ('backup_source_tag', ?)",
+        )
+        .run(sourceTag);
     } finally {
-      db.close();
+      stagedDb.close();
+    }
+
+    // Verify staged snapshot strictly read-only BEFORE publishing or pruning any good backup.
+    const verifiedStage = validateOwnBrainSqliteFile(stagedPath, {
+      checkQuickIntegrity: true,
+    });
+    if (verifiedStage.backupSourceTag !== sourceTag) {
+      throw new Error("Staged backup snapshot failed source lineage verification");
     }
 
     if (process.platform !== "win32") {
@@ -148,18 +234,21 @@ export async function createBackup(
     rmSync(stageDir, { recursive: true, force: true });
   }
 
-  // Rotate oldest prior OwnBrain backups only; NEVER prune the backup just created
-  // (even if the system clock stepped backwards) and NEVER prune the source DB file itself
-  // (even when the source DB is a prior backup inside `outDir`), keeping at most `keep - 1`
-  // other prior backups.
+  // Rotate oldest prior OwnBrain backups belonging to the SAME source DB lineage only;
+  // NEVER prune the backup just created (even if the clock stepped backwards), NEVER prune
+  // the source DB file itself, and NEVER prune backups belonging to another DB sharing `outDir`.
   const createdFileName = basename(backupPath);
   const priorBackups = readdirSync(options.outDir)
-    .filter(
-      (name) =>
-        BACKUP_FILE_PATTERN.test(name) &&
-        name !== createdFileName &&
-        !areSameFilePath(join(options.outDir, name), options.dbPath),
-    )
+    .filter((name) => {
+      if (!BACKUP_FILE_PATTERN.test(name) || name === createdFileName) {
+        return false;
+      }
+      const candidatePath = join(options.outDir, name);
+      if (areSameFilePath(candidatePath, options.dbPath)) {
+        return false;
+      }
+      return readBackupSourceTagSafe(candidatePath) === sourceTag;
+    })
     .sort(compareBackupFileNames);
 
   const maxPriorToKeep = keep - 1;
@@ -247,20 +336,28 @@ export async function runBackupCommand(
   }
 
   const outDir = values.out?.trim() || join(dirname(dbPath), "backups");
-  const result = await createBackup({
-    dbPath,
-    outDir,
-    keep,
-    now: deps.now(),
-  });
+  try {
+    const result = await createBackup({
+      dbPath,
+      outDir,
+      keep,
+      now: deps.now(),
+    });
 
-  deps.io.stdout(
-    `${formatMessage(deps.messages.backupCreated, {
-      path: result.backupPath,
-      keep: result.keep,
-      pruned: result.prunedCount,
-    })}\n`,
-  );
-  deps.io.stderr(`${deps.messages.backupPlaintextWarning}\n`);
-  return 0;
+    deps.io.stdout(
+      `${formatMessage(deps.messages.backupCreated, {
+        path: result.backupPath,
+        keep: result.keep,
+        pruned: result.prunedCount,
+      })}\n`,
+    );
+    deps.io.stderr(`${deps.messages.backupPlaintextWarning}\n`);
+    return 0;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    deps.io.stderr(
+      `${formatMessage(deps.messages.backupFailed, { detail })}\n`,
+    );
+    return 1;
+  }
 }
