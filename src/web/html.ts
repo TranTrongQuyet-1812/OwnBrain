@@ -59,12 +59,13 @@ export function renderDashboardHtml(options: DashboardHtmlOptions): string {
         </svg>
       </button>
       <a class="brand" href="/" aria-label="OwnBrain Dashboard">
-        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
-          <rect width="32" height="32" rx="8" fill="currentColor"/>
-          <rect x="6" y="7" width="20" height="5" rx="2" fill="var(--brand-fg)"/>
-          <rect x="6" y="14" width="14" height="4" rx="1.75" fill="var(--brand-accent-soft)"/>
-          <rect x="6" y="20" width="20" height="5" rx="2" fill="var(--brand-fg)"/>
-          <circle cx="24" cy="16" r="2.25" fill="var(--brand-dot)"/>
+        <svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <g fill="#f0f0e6">
+            <path d="M29.6 10.9Q32 9.5 34.4 10.9L48.2 18.9Q50.4 20.2 48.2 21.5L43.2 24.4Q41.4 25.4 39.8 24A11.4 11.4 0 0 0 24.2 24Q22.6 25.4 20.8 24.4L15.8 21.5Q13.6 20.2 15.8 18.9Z"/>
+            <path d="M29.6 10.9Q32 9.5 34.4 10.9L48.2 18.9Q50.4 20.2 48.2 21.5L43.2 24.4Q41.4 25.4 39.8 24A11.4 11.4 0 0 0 24.2 24Q22.6 25.4 20.8 24.4L15.8 21.5Q13.6 20.2 15.8 18.9Z" transform="rotate(120 32 32)"/>
+            <path d="M29.6 10.9Q32 9.5 34.4 10.9L48.2 18.9Q50.4 20.2 48.2 21.5L43.2 24.4Q41.4 25.4 39.8 24A11.4 11.4 0 0 0 24.2 24Q22.6 25.4 20.8 24.4L15.8 21.5Q13.6 20.2 15.8 18.9Z" transform="rotate(240 32 32)"/>
+          </g>
+          <circle cx="32" cy="32" r="7.2" fill="#e5c683"/>
         </svg>
         <span class="brand-name">OwnBrain</span>
       </a>

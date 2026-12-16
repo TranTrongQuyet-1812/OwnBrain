@@ -1,18 +1,50 @@
-# OwnBrain
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-badge.png" />
+    <img alt="OwnBrain" src="assets/logo-badge.png" width="128" height="128" />
+  </picture>
 
-> **Ngôn ngữ:** [English](README.md) | **Tiếng Việt**
+  <h1>OwnBrain</h1>
 
-**OwnBrain** là máy chủ bộ nhớ dài hạn tự lưu trữ (self-hosted), mã nguồn mở cho các AI agent lập trình (**Claude Code**, **Antigravity**, **Cursor** và mọi client hỗ trợ MCP). Toàn bộ sở thích, quyết định kiến trúc và thông tin dự án được lưu trong file SQLite trên máy bạn (hoặc Cloudflare D1) — **server không gọi bất kỳ API LLM nào**, hỗ trợ tìm kiếm **tiếng Việt + tiếng Anh** không cần cấu hình thêm, có **Secret Guard**, **cô lập `scene` theo từng thiết bị**, và **Web Dashboard** nhẹ không cần bước build.
+  <p>
+    <strong>Bộ nhớ dài hạn tự lưu trữ, ưu tiên cục bộ cho các AI agent lập trình.</strong><br />
+    Hỗ trợ <strong>Claude Code</strong>, <strong>Antigravity</strong>, <strong>Cursor</strong> và mọi MCP client — lưu gọn trong SQLite trên máy bạn hoặc Cloudflare D1.
+  </p>
+
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-141917?style=flat-square&labelColor=1e2623" alt="Giấy phép MIT" /></a>
+    <img src="https://img.shields.io/badge/node-%3E%3D22.16-141917?style=flat-square&labelColor=1e2623" alt="Node.js >= 22.16" />
+    <img src="https://img.shields.io/badge/TypeScript-strict-141917?style=flat-square&labelColor=1e2623" alt="TypeScript" />
+    <img src="https://img.shields.io/badge/protocol-MCP-e5c683?style=flat-square&labelColor=141917" alt="MCP" />
+    <img src="https://img.shields.io/badge/storage-SQLite%20%7C%20D1-141917?style=flat-square&labelColor=1e2623" alt="SQLite | Cloudflare D1" />
+  </p>
+
+  <p>
+    <a href="README.md">English</a> &nbsp;·&nbsp; <strong>Tiếng Việt</strong>
+  </p>
+
+  <p>
+    <a href="#điểm-nổi-bật">Điểm nổi bật</a> &nbsp;·&nbsp;
+    <a href="#bắt-đầu-nhanh-mặc-định-chạy-trên-1-máy-qua-stdio-không-cần-server">Bắt đầu nhanh</a> &nbsp;·&nbsp;
+    <a href="#sơ-đồ-kiến-trúc">Kiến trúc</a> &nbsp;·&nbsp;
+    <a href="#so-sánh-cách-triển-khai-local--vps--cloudflare">Triển khai</a> &nbsp;·&nbsp;
+    <a href="#rủi-ro-bảo-mật-khi-chạy-public">Bảo mật</a> &nbsp;·&nbsp;
+    <a href="#10-công-cụ-mcp--lệnh-cli-thường-dùng">Công cụ &amp; CLI</a>
+  </p>
+</div>
 
 ---
 
 ## Điểm nổi bật
 
-- **Mặc định chạy ngay trên máy mình (`stdio`):** Không cần mở server, không mở cổng mạng, không cần tài khoản cloud, chi phí 0 đồng.
-- **Server không gọi LLM:** AI client lo suy luận; OwnBrain chỉ lưu trữ, tìm kiếm từ khóa nhanh và bảo vệ dữ liệu một cách tất định.
-- **Tối ưu cho tiếng Việt & tiếng Anh:** Xử lý chuẩn dấu tiếng Việt (kể cả `đ`/`Đ`), câu hỏi trộn Việt–Anh, không cần cài model nặng.
-- **Bảo mật từ thiết kế:** Secret Guard chặn API key / private key / JWT / token trước khi lưu; phân quyền `read` / `read_write` / `admin` và giới hạn `scene` cho từng thiết bị; không bao giờ lưu token dạng thô; Web Dashboard dùng CSP chặt.
-- **Không bị khóa nền tảng:** Xuất JSON/Markdown một bấm, sao lưu SQLite an toàn khi đang chạy WAL, tùy chọn đồng bộ nhiều máy qua Tailscale, Cloudflare Tunnel hoặc Cloudflare Workers + D1.
+| Nguyên tắc | Lợi ích thực tế |
+|---|---|
+| **Mặc định chạy cục bộ (`stdio`)** | Chạy thẳng trên máy cá nhân — không cần bật server, không mở cổng mạng, không tài khoản cloud, chi phí 0 đồng. |
+| **Server không gọi LLM** | AI client lo suy luận; OwnBrain chỉ lưu trữ, xếp hạng từ khóa tất định bằng SQLite FTS5 và bảo vệ dữ liệu. |
+| **Tối ưu tiếng Việt & tiếng Anh** | Xử lý chuẩn dấu tiếng Việt (kể cả `đ`/`Đ`), truy vấn không dấu và câu hỏi trộn Việt–Anh mà không cần cài model nặng. |
+| **Bảo mật từ thiết kế** | **Secret Guard** chặn API key, private key, JWT, token; phân quyền `read` / `read_write` / `admin` và cô lập `scene` theo thiết bị; không lưu token thô; Web Dashboard dùng CSP chặt. |
+| **Không bị khóa nền tảng** | Xuất JSON/Markdown một bấm, sao lưu SQLite an toàn khi đang chạy WAL, phục hồi tiếp tục được giữa SQLite & D1, tùy chọn đồng bộ qua Tailscale, Cloudflare Tunnel hoặc Cloudflare Workers. |
 
 ---
 
@@ -26,27 +58,28 @@
 
 ### 1. Tải mã nguồn và build
 
-**Cài đầy đủ** (kèm `wrangler` và `vitest` để chạy test/Cloudflare, `node_modules` khoảng 377 MB):
-
 ```bash
-git clone https://github.com/<ten-github-cua-ban>/ownbrain.git
-cd ownbrain
+git clone https://github.com/TranTrongQuyet-1812/OwnBrain.git
+cd OwnBrain
 npm install
 npm run build
 # (Tùy chọn) Giải phóng ~350 MB sau khi build nếu bạn chỉ chạy cục bộ:
 # npm prune --omit=dev
 ```
 
-**Cài gọn chỉ chạy cục bộ** (không tải `wrangler` hay `vitest` — tải tổng ~61 MB, sau khi dọn chỉ còn ~27 MB trong `node_modules`):
+<details>
+<summary><strong>Cài gọn chỉ chạy cục bộ</strong> (bỏ qua <code>wrangler</code> và <code>vitest</code> — tải tổng ~61 MB, sau khi dọn chỉ còn ~27 MB trong <code>node_modules</code>)</summary>
 
 ```bash
-git clone https://github.com/<ten-github-cua-ban>/ownbrain.git
-cd ownbrain
+git clone https://github.com/TranTrongQuyet-1812/OwnBrain.git
+cd OwnBrain
 npm install --omit=dev
 npm install --prefix .build-tools typescript @types/node
 node .build-tools/node_modules/typescript/bin/tsc -p tsconfig.build.json --typeRoots .build-tools/node_modules/@types
 rm -rf .build-tools
 ```
+
+</details>
 
 *(Tùy chọn)* Nếu muốn gõ lệnh `ownbrain` ở bất kỳ thư mục nào thay vì `node dist/cli/index.js`:
 
@@ -80,7 +113,8 @@ node dist/cli/index.js init-client --client all --install-rules --dir /duong/dan
 
 Cờ `--global` đi kèm `--install-rules` **chỉ** cài khối rule và `SKILL.md` ở cấp người dùng (`~/.claude/`, `~/.gemini/`, `~/.cursor/`). Cấu hình máy chủ MCP do `init-client` sinh ra vẫn nằm ở **cấp dự án** (`--dir`).
 
-> **Lưu ý quan trọng:** Chỉ dùng `--global` khi bạn cũng đăng ký OwnBrain làm **máy chủ MCP cấp người dùng** theo hướng dẫn bên dưới — nếu không, rule toàn cục sẽ bảo AI gọi các công cụ OwnBrain ở những dự án chưa nối MCP.
+> [!IMPORTANT]
+> Chỉ dùng `--global` khi bạn cũng đăng ký OwnBrain làm **máy chủ MCP cấp người dùng** theo hướng dẫn bên dưới — nếu không, rule toàn cục sẽ bảo AI gọi các công cụ OwnBrain ở những dự án chưa nối MCP.
 
 Cách đăng ký OwnBrain một lần ở cấp người dùng cho mọi dự án:
 
@@ -160,7 +194,8 @@ Chỉ cần làm phần này nếu bạn muốn máy ở nhà, máy công ty, m�
 
 Khi mở OwnBrain qua tên miền riêng (Cloudflare Tunnel hoặc Worker có custom domain), hãy đặt **Cloudflare Zero Trust Access** chắn phía trước để mọi request lạ bị chặn ngay từ edge của Cloudflare trước khi chạm vào server của bạn.
 
-> **Thứ tự rất quan trọng:** Hãy tạo ứng dụng và chính sách **Cloudflare Access trước**, rồi *mới* gắn tên miền công khai vào Tunnel hoặc Worker, để endpoint không bị hở dù chỉ một phút.
+> [!IMPORTANT]
+> Hãy tạo ứng dụng và chính sách **Cloudflare Access trước**, rồi *mới* gắn tên miền công khai vào Tunnel hoặc Worker, để endpoint không bị hở dù chỉ một phút.
 
 1. Bật **xác thực hai yếu tố (2FA)** trên tài khoản Cloudflare.
 2. Vào **Cloudflare Zero Trust Dashboard → Access → Service Auth → Service Tokens → Create Service Token** (ví dụ `ownbrain-laptop`) và lưu lại hai giá trị:

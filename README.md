@@ -1,18 +1,50 @@
-# OwnBrain
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-badge.png" />
+    <img alt="OwnBrain" src="assets/logo-badge.png" width="128" height="128" />
+  </picture>
 
-> **Language:** **English** | [Tiếng Việt](README.vi.md)
+  <h1>OwnBrain</h1>
 
-**OwnBrain** is a self-hosted, open-source long-term memory server for AI coding agents (**Claude Code**, **Antigravity**, **Cursor**, and any MCP client). It stores your preferences, project decisions, and facts in a local SQLite database (or Cloudflare D1) with **zero external LLM calls**, built-in **Vietnamese + English** keyword search, **Secret Guard**, **per-device scene isolation**, and a zero-build **Web Dashboard**.
+  <p>
+    <strong>Self-hosted, local-first long-term memory for AI coding agents.</strong><br />
+    Works with <strong>Claude Code</strong>, <strong>Antigravity</strong>, <strong>Cursor</strong>, and any MCP client — stored in your own SQLite or Cloudflare D1 database.
+  </p>
+
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-141917?style=flat-square&labelColor=1e2623" alt="MIT License" /></a>
+    <img src="https://img.shields.io/badge/node-%3E%3D22.16-141917?style=flat-square&labelColor=1e2623" alt="Node.js >= 22.16" />
+    <img src="https://img.shields.io/badge/TypeScript-strict-141917?style=flat-square&labelColor=1e2623" alt="TypeScript" />
+    <img src="https://img.shields.io/badge/protocol-MCP-e5c683?style=flat-square&labelColor=141917" alt="MCP" />
+    <img src="https://img.shields.io/badge/storage-SQLite%20%7C%20D1-141917?style=flat-square&labelColor=1e2623" alt="SQLite | Cloudflare D1" />
+  </p>
+
+  <p>
+    <strong>English</strong> &nbsp;·&nbsp; <a href="README.vi.md">Tiếng Việt</a>
+  </p>
+
+  <p>
+    <a href="#why-ownbrain">Why OwnBrain</a> &nbsp;·&nbsp;
+    <a href="#quick-start-default-single-computer-local-stdio-no-server">Quick Start</a> &nbsp;·&nbsp;
+    <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
+    <a href="#deployment-comparison-local-vs-vps-vs-cloudflare">Deployment</a> &nbsp;·&nbsp;
+    <a href="#public-mode-security-risks">Security</a> &nbsp;·&nbsp;
+    <a href="#mcp-tools--cli-reference">Tools &amp; CLI</a>
+  </p>
+</div>
 
 ---
 
 ## Why OwnBrain?
 
-- **Local-first by default:** Runs directly on your computer over `stdio` — no web server, no open ports, no cloud account, and no monthly bills.
-- **No LLM API calls on the server:** Your AI client handles reasoning; OwnBrain only stores, searches, and protects memories deterministically.
-- **Built for Vietnamese & English:** Native handling of Vietnamese diacritics (including `đ`/`Đ`), bilingual queries, and mixed Vietnamese–English technical phrasing.
-- **Security by default:** Blocks common secrets (API keys, private keys, JWTs, tokens) via Secret Guard, isolates memories by `scene` per device token, never stores raw tokens, and ships with a strict-CSP Web Dashboard.
-- **Zero lock-in:** One-click JSON/Markdown export, WAL-safe SQLite backups, and optional sync across devices via Tailscale, Cloudflare Tunnel, or Cloudflare Workers + D1.
+| Principle | What it means for you |
+|---|---|
+| **Local-first by default** | Runs directly on your computer over `stdio` — no web server, no open ports, no cloud account, and zero monthly bills. |
+| **Zero server LLM calls** | Your AI client handles reasoning; OwnBrain stores, ranks, and protects memories deterministically with SQLite FTS5. |
+| **Native Vietnamese & English** | Handles Vietnamese diacritics (including `đ`/`Đ`), accentless queries, and mixed Vietnamese–English technical phrasing out of the box. |
+| **Security by default** | **Secret Guard** blocks API keys, private keys, JWTs, and tokens; per-device RBAC (`read` / `read_write` / `admin`) + `scene` isolation; SHA-256 hashed tokens; strict-CSP Web Dashboard. |
+| **Zero lock-in** | One-click JSON/Markdown export, WAL-safe SQLite backups, resumable restore across SQLite & D1, and optional multi-device sync via Tailscale, Cloudflare Tunnel, or Cloudflare Workers. |
 
 ---
 
@@ -26,27 +58,28 @@ This is the recommended starting point. Your memories stay in a single SQLite fi
 
 ### 1. Clone and build
 
-**Standard install** (includes `wrangler` and `vitest` for tests/Cloudflare, ~377 MB in `node_modules`):
-
 ```bash
-git clone https://github.com/<your-username>/ownbrain.git
-cd ownbrain
+git clone https://github.com/TranTrongQuyet-1812/OwnBrain.git
+cd OwnBrain
 npm install
 npm run build
 # (Optional) Reclaim ~350 MB after building if you only run locally:
 # npm prune --omit=dev
 ```
 
-**Slim local-only install** (skips `wrangler` and `vitest` completely — ~61 MB peak download, ~27 MB final `node_modules`):
+<details>
+<summary><strong>Slim local-only install</strong> (skips <code>wrangler</code> and <code>vitest</code> — ~61 MB peak download, ~27 MB final <code>node_modules</code>)</summary>
 
 ```bash
-git clone https://github.com/<your-username>/ownbrain.git
-cd ownbrain
+git clone https://github.com/TranTrongQuyet-1812/OwnBrain.git
+cd OwnBrain
 npm install --omit=dev
 npm install --prefix .build-tools typescript @types/node
 node .build-tools/node_modules/typescript/bin/tsc -p tsconfig.build.json --typeRoots .build-tools/node_modules/@types
 rm -rf .build-tools
 ```
+
+</details>
 
 *(Optional)* If you want to run `ownbrain` from any folder instead of `node dist/cli/index.js`:
 
@@ -80,7 +113,8 @@ node dist/cli/index.js init-client --client all --install-rules --dir /path/to/y
 
 Adding `--global` alongside `--install-rules` installs **only** the OwnBrain rule block and `SKILL.md` at user level (`~/.claude/`, `~/.gemini/`, `~/.cursor/`). The MCP server config generated by `init-client` is still written at **project level** (`--dir`).
 
-> **Important:** Do not install `--global` rules unless you also register OwnBrain as a **user-level MCP server** below — otherwise the global rule will tell your AI to call OwnBrain tools in projects where OwnBrain is not connected.
+> [!IMPORTANT]
+> Do not install `--global` rules unless you also register OwnBrain as a **user-level MCP server** below — otherwise the global rule will tell your AI to call OwnBrain tools in projects where OwnBrain is not connected.
 
 To connect OwnBrain once at user level for all projects:
 
@@ -160,7 +194,8 @@ Only set this up if you want your laptop, desktop, work PC, or phone to share th
 
 If you expose OwnBrain on a custom domain (via Cloudflare Tunnel or a Cloudflare Worker custom route), put **Cloudflare Zero Trust Access** in front of it so unauthorized internet traffic is blocked at Cloudflare's edge before ever reaching your server.
 
-> **Important order:** Create the Cloudflare Access application & policy **first**, *before* attaching the public hostname to your Tunnel or Worker, so the endpoint is never unprotected even for a minute.
+> [!IMPORTANT]
+> Create the Cloudflare Access application & policy **first**, *before* attaching the public hostname to your Tunnel or Worker, so the endpoint is never unprotected even for a minute.
 
 1. In **Cloudflare Zero Trust Dashboard**, enable **2FA** on your Cloudflare account.
 2. Go to **Access → Service Auth → Service Tokens → Create Service Token** (e.g. `ownbrain-laptop`). Copy both:
@@ -277,6 +312,7 @@ Whenever `OWNBRAIN_PUBLIC=true` (Cloudflare Tunnel, Tailscale Funnel, Cloudflare
 - **Enable 2FA** on your Cloudflare, Tailscale, and VPS accounts before exposing any endpoint.
 - **Never expose raw port `3777` directly to the internet** — `ownbrain start` speaks plain HTTP and is designed to bind to `127.0.0.1` or sit strictly behind Tailscale Serve / Cloudflare Tunnel TLS.
 
+> [!WARNING]
 > **Cảnh báo bảo mật (Tiếng Việt):** Khi chạy ở chế độ công khai (`OWNBRAIN_PUBLIC=true`), lộ token là lộ toàn bộ ký ức trong phạm vi token đó; nhà cung cấp hạ tầng về mặt kỹ thuật đọc được dữ liệu chưa mã hóa; Secret Guard không thể chặn 100% mọi bí mật. Luôn bật 2FA, dùng Cloudflare Zero Trust khi mở domain công khai, và chỉ cấp token tạm 2h/4h giới hạn scene cho máy chung.
 
 ---
