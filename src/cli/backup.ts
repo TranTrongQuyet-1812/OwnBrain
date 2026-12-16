@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
   closeSync,
@@ -10,11 +10,12 @@ import {
   mkdtempSync,
   openSync,
   readdirSync,
+  readFileSync,
   rmSync,
-  statSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
+import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
@@ -62,6 +63,7 @@ export interface CreateBackupOptions {
   outDir: string;
   keep?: number;
   now?: Date;
+  lockTimeoutMs?: number;
 }
 
 export interface CreateBackupResult {
@@ -154,70 +156,161 @@ function publishStagedBackupAtomically(
 const BACKUP_BUSY_MAX_ATTEMPTS = 12;
 const BACKUP_LOCK_FILE_NAME = ".ownbrain-bak-publish.lock";
 const BACKUP_LOCK_TIMEOUT_MS = 15_000;
-const BACKUP_LOCK_STALE_MS = 60_000;
+
+interface BackupLockMetadata {
+  ownerToken?: string;
+  pid?: number;
+  hostname?: string;
+  createdAtMs?: number;
+}
+
+function inspectBackupLock(lockPath: string): BackupLockMetadata | null {
+  try {
+    const raw = readFileSync(lockPath, "utf8").trim();
+    if (!raw) {
+      return null;
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    const rec = parsed as Record<string, unknown>;
+    return {
+      ownerToken:
+        typeof rec.ownerToken === "string" && rec.ownerToken.length > 0
+          ? rec.ownerToken
+          : undefined,
+      pid:
+        typeof rec.pid === "number" &&
+        Number.isSafeInteger(rec.pid) &&
+        rec.pid > 0
+          ? rec.pid
+          : undefined,
+      hostname:
+        typeof rec.hostname === "string" && rec.hostname.length > 0
+          ? rec.hostname
+          : undefined,
+      createdAtMs:
+        typeof rec.createdAtMs === "number" && Number.isFinite(rec.createdAtMs)
+          ? rec.createdAtMs
+          : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isPidConfirmedDead(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+function buildBackupLockTimeoutMessage(lockPath: string): string {
+  const meta = inspectBackupLock(lockPath);
+  const currentHost = hostname();
+  if (meta?.pid !== undefined) {
+    if (!meta.hostname || meta.hostname === currentHost) {
+      if (isPidConfirmedDead(meta.pid)) {
+        return (
+          `Backup directory is busy: lock file ${lockPath} appears stale ` +
+          `(owner PID ${meta.pid} is no longer running on ${currentHost}). ` +
+          `Confirm no OwnBrain backup process is running, then remove this lock file manually and retry.`
+        );
+      }
+      return (
+        `Backup directory is busy: lock file ${lockPath} is still held by active process PID ${meta.pid} on ${currentHost}. ` +
+        `Wait for it to finish and retry (remove the lock file manually only after confirming that process has exited).`
+      );
+    }
+    return (
+      `Backup directory is busy: lock file ${lockPath} is held by PID ${meta.pid} on host ${meta.hostname}. ` +
+      `Wait for it to finish, or remove this lock file manually only after confirming no OwnBrain backup process is running on ${meta.hostname}.`
+    );
+  }
+  return (
+    `Backup directory is busy: lock file ${lockPath} is held by another process (owner metadata unavailable). ` +
+    `Wait for any running OwnBrain backup to finish, or remove this lock file manually only after confirming no backup process is running.`
+  );
+}
 
 /**
  * Coordinates the short `[publish -> rotate]` critical section per output directory
  * across both same-process async calls and independent OS processes via an OS-atomic
- * `O_CREAT | O_EXCL` lock file (`openSync(..., "wx")`). Heavy snapshot work (`VACUUM INTO`,
- * integrity checks) stays outside the lock.
+ * `O_CREAT | O_EXCL` lock file (`openSync(..., "wx")`) carrying a unique `ownerToken`.
+ * Never steals or unlinks an existing lock based on file age; waits up to `lockTimeoutMs`
+ * and fails with actionable owner/recovery details if still busy. Heavy snapshot work
+ * (`VACUUM INTO`, integrity checks) stays outside the lock.
  */
 async function withBackupPublishLock<T>(
   outDir: string,
-  fn: () => T,
+  lockTimeoutMs: number,
+  fn: (stillOwnsLock: () => boolean) => T,
 ): Promise<T> {
   const lockPath = join(outDir, BACKUP_LOCK_FILE_NAME);
-  const deadline = Date.now() + BACKUP_LOCK_TIMEOUT_MS;
+  const ownerToken = randomBytes(16).toString("hex");
+  const lockPayload = JSON.stringify({
+    ownerToken,
+    pid: process.pid,
+    hostname: hostname(),
+    createdAtMs: Date.now(),
+  });
+  const deadline = Date.now() + lockTimeoutMs;
   let acquired = false;
 
   while (!acquired) {
     try {
       const fd = openSync(lockPath, "wx", 0o600);
       try {
-        writeSync(
-          fd,
-          JSON.stringify({ pid: process.pid, createdAtMs: Date.now() }),
-          null,
-          "utf8",
-        );
-      } finally {
-        closeSync(fd);
+        writeSync(fd, lockPayload, null, "utf8");
+      } catch (writeErr) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close error; rethrow original write failure below.
+        }
+        try {
+          unlinkSync(lockPath);
+        } catch {
+          // Best-effort cleanup of the partially written lock file we just created.
+        }
+        throw writeErr;
       }
+      closeSync(fd);
       acquired = true;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== "EEXIST") {
         throw err;
       }
-      // Recover from an abandoned lock file left by a crashed process.
-      try {
-        const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > BACKUP_LOCK_STALE_MS) {
-          unlinkSync(lockPath);
-          continue;
-        }
-      } catch {
-        // Lock was released concurrently; retry immediately.
-        continue;
-      }
       if (Date.now() >= deadline) {
-        throw new Error(
-          `Timed out waiting for backup directory lock in ${outDir}`,
-        );
+        throw new Error(buildBackupLockTimeoutMessage(lockPath));
       }
-      const delayMs = 15 + Math.floor(Math.random() * 25);
+      const remainingMs = deadline - Date.now();
+      const delayMs = Math.min(
+        Math.max(1, remainingMs),
+        15 + Math.floor(Math.random() * 25),
+      );
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
 
+  const stillOwnsLock = (): boolean =>
+    inspectBackupLock(lockPath)?.ownerToken === ownerToken;
+
   try {
-    return fn();
+    return fn(stillOwnsLock);
   } finally {
-    try {
-      unlinkSync(lockPath);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        // Ignore transient cleanup failure; stale-lock check handles recovery.
+    if (stillOwnsLock()) {
+      try {
+        unlinkSync(lockPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          // Ignore transient cleanup failure; next run reports the lock path cleanly.
+        }
       }
     }
   }
@@ -273,6 +366,10 @@ export async function createBackup(
   const keep = options.keep ?? DEFAULT_BACKUP_KEEP;
   if (!Number.isSafeInteger(keep) || keep < 1) {
     throw new Error(`Invalid keep count: ${String(keep)}`);
+  }
+  const lockTimeoutMs = options.lockTimeoutMs ?? BACKUP_LOCK_TIMEOUT_MS;
+  if (!Number.isSafeInteger(lockTimeoutMs) || lockTimeoutMs < 0) {
+    throw new Error(`Invalid lockTimeoutMs: ${String(lockTimeoutMs)}`);
   }
   if (!existsSync(options.dbPath)) {
     throw new Error(`Database file not found: ${options.dbPath}`);
@@ -350,52 +447,66 @@ export async function createBackup(
       chmodSync(stagedPath, 0o600);
     }
 
-    const published = await withBackupPublishLock(options.outDir, () => {
-      // Publish atomically without overwriting; throws before rotation if suffix slots are exhausted.
-      const publishedPath = publishStagedBackupAtomically(
-        stagedPath,
-        options.outDir,
-        backupNow,
-      );
-
-      // Rotate oldest prior OwnBrain backups belonging to the SAME source DB lineage only;
-      // NEVER prune the backup just created (even if the clock stepped backwards), NEVER prune
-      // the source DB file itself, and NEVER prune backups belonging to another DB sharing `outDir`.
-      const createdFileName = basename(publishedPath);
-      const priorBackups = readdirSync(options.outDir)
-        .filter((name) => {
-          if (!BACKUP_FILE_PATTERN.test(name) || name === createdFileName) {
-            return false;
-          }
-          const candidatePath = join(options.outDir, name);
-          if (areSameFilePath(candidatePath, options.dbPath)) {
-            return false;
-          }
-          return readBackupSourceTagSafe(candidatePath) === sourceTag;
-        })
-        .sort(compareBackupFileNames);
-
-      const maxPriorToKeep = keep - 1;
-      let removed = 0;
-      if (priorBackups.length > maxPriorToKeep) {
-        const toRemove = priorBackups.slice(
-          0,
-          priorBackups.length - maxPriorToKeep,
+    const published = await withBackupPublishLock(
+      options.outDir,
+      lockTimeoutMs,
+      (stillOwnsLock) => {
+        // Publish atomically without overwriting; throws before rotation if suffix slots are exhausted.
+        const publishedPath = publishStagedBackupAtomically(
+          stagedPath,
+          options.outDir,
+          backupNow,
         );
-        for (const fileName of toRemove) {
-          try {
-            unlinkSync(join(options.outDir, fileName));
-            removed++;
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-              throw err;
+
+        // Defense-in-depth: if the lock was manually removed while this process was paused,
+        // another backup may now own the directory. Skip rotation rather than risking
+        // deleting a newer backup published by the new lock owner.
+        if (!stillOwnsLock()) {
+          return { publishedPath, removed: 0 };
+        }
+
+        // Rotate oldest prior OwnBrain backups belonging to the SAME source DB lineage only;
+        // NEVER prune the backup just created (even if the clock stepped backwards), NEVER prune
+        // the source DB file itself, and NEVER prune backups belonging to another DB sharing `outDir`.
+        const createdFileName = basename(publishedPath);
+        const priorBackups = readdirSync(options.outDir)
+          .filter((name) => {
+            if (!BACKUP_FILE_PATTERN.test(name) || name === createdFileName) {
+              return false;
+            }
+            const candidatePath = join(options.outDir, name);
+            if (areSameFilePath(candidatePath, options.dbPath)) {
+              return false;
+            }
+            return readBackupSourceTagSafe(candidatePath) === sourceTag;
+          })
+          .sort(compareBackupFileNames);
+
+        const maxPriorToKeep = keep - 1;
+        let removed = 0;
+        if (priorBackups.length > maxPriorToKeep) {
+          const toRemove = priorBackups.slice(
+            0,
+            priorBackups.length - maxPriorToKeep,
+          );
+          for (const fileName of toRemove) {
+            if (!stillOwnsLock()) {
+              break;
+            }
+            try {
+              unlinkSync(join(options.outDir, fileName));
+              removed++;
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+                throw err;
+              }
             }
           }
         }
-      }
 
-      return { publishedPath, removed };
-    });
+        return { publishedPath, removed };
+      },
+    );
 
     backupPath = published.publishedPath;
     prunedCount = published.removed;
