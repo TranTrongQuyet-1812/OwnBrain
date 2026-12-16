@@ -544,24 +544,35 @@ describe("P3-02 Cloudflare Workers entry, wrangler.toml, rate limiting, and safe
         total: number;
         imported: number;
         skipped: number;
+        conflicted: number;
         blocked: number;
+        conflict_groups: Array<{
+          conflicting_items: Array<{ reason: string; missing_target_id?: string }>;
+        }>;
       };
       expect(supImport).toMatchObject({
         total: 165,
-        imported: 165,
+        imported: 160,
         skipped: 0,
+        conflicted: 5,
         blocked: 0,
       });
+      expect(supImport.conflict_groups).toHaveLength(5);
+      expect(
+        supImport.conflict_groups.every(
+          (g) => g.conflicting_items[0]?.reason === "missing_superseded_target",
+        ),
+      ).toBe(true);
       // Batched hash/id lookup + batched insert must take <= 12 D1 queries total (far below 50!)
       expect(d1QueryCount).toBeLessThanOrEqual(12);
 
-      // Verify active count in SupBatch = 80 active replacements + 5 active missing-ref items = 85
+      // Verify active count in SupBatch = 80 active replacements only (0 resurrected missing-ref items under Q10.4)
       const supList = await d1Adapter.listMemories({
         allowedScenes: ["SupBatch"],
         limit: 100,
         offset: 0,
       });
-      expect(supList.total).toBe(85);
+      expect(supList.total).toBe(80);
     } finally {
       await rawShim.close();
     }

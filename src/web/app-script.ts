@@ -119,6 +119,7 @@ export const DASHBOARD_APP_JS = `"use strict";
       conflictReason_target_superseded_import_active: "target is superseded, import marks it active",
       conflictReason_different_replacement: "target and import point to different replacements",
       conflictReason_in_file_conflicting_states: "conflicting states within the import file",
+      conflictReason_missing_superseded_target: "missing replacement target (not found in import file or target store)",
       expiresPrefix: "Expires: ",
       neverText: "never",
       neverUsedText: "never",
@@ -236,6 +237,7 @@ export const DASHBOARD_APP_JS = `"use strict";
       conflictReason_target_superseded_import_active: "kho đích đã thay thế, file nhập coi là đang hiệu lực",
       conflictReason_different_replacement: "kho đích và file nhập trỏ tới hai bản thay thế khác nhau",
       conflictReason_in_file_conflicting_states: "xung đột trạng thái ngay bên trong file nhập",
+      conflictReason_missing_superseded_target: "thiếu bản thay thế đích (không có trong file nhập lẫn kho nhận)",
       expiresPrefix: "Hết hạn: ",
       neverText: "không giới hạn",
       neverUsedText: "chưa dùng",
@@ -1460,10 +1462,12 @@ export const DASHBOARD_APP_JS = `"use strict";
               if (reasonLabel === reasonKey) reasonLabel = String(item.reason || "");
               var detailLine = document.createElement("p");
               detailLine.className = "field-help";
+              var missingSuffix = item.missing_target_id ? " (" + String(item.missing_target_id) + ")" : "";
               detailLine.textContent =
                 "  #" + String(item.source_index) +
                 " [" + String(item.scene || "") + "]: " +
-                reasonLabel;
+                reasonLabel +
+                missingSuffix;
               resultBox.appendChild(detailLine);
             }
           }

@@ -56,7 +56,12 @@ type ResolvedImportTarget =
   | { kind: "none"; targetKey: null; externalId: null }
   | { kind: "in_file"; targetKey: string; externalId: null }
   | { kind: "external"; targetKey: string; externalId: string }
-  | { kind: "ambiguous_id"; targetKeys: string[] };
+  | { kind: "ambiguous_id"; targetKeys: string[] }
+  | {
+      kind: "missing_target";
+      missingTargetId: string;
+      blockedBySecretGuard: boolean;
+    };
 
 function createMergeId(): string {
   const bytes = new Uint8Array(MERGE_ID_RANDOM_BYTES);
@@ -148,9 +153,9 @@ class DisjointSet {
  * 1. Keeps ALL non-blocked source occurrences and edges BEFORE deduplication (order-independent).
  * 2. Reads target DB matches + `memories_version` atomically via `readMergeLookupSnapshot`.
  * 3. Builds undirected connected components over Q3 keys via iterative Union-Find.
- * 4. Skips any component containing `in_file_conflicting_states` or DB-vs-import conflicts
- *    (`target_active_import_superseded`, `target_superseded_import_active`, `different_replacement`),
- *    while still importing independent clean components.
+ * 4. Skips any component containing `missing_superseded_target` (Q10.4), `in_file_conflicting_states`,
+ *    or DB-vs-import conflicts (`target_active_import_superseded`, `target_superseded_import_active`,
+ *    `different_replacement`), while still importing independent clean components.
  * 5. Publishes all clean new records atomically via `publishMergeRecordsAtomic` (1-statement
  *    guarded publish on D1; `BEGIN IMMEDIATE` on SQLite) so target mutations or incomplete
  *    staging never commit partial rows.
@@ -303,11 +308,14 @@ export async function executeBasicMerge(
 
   for (const occ of occurrences) {
     let resolved: ResolvedImportTarget;
-    if (
-      occ.rawSupersededBy === null ||
-      blockedSourceIds.has(occ.rawSupersededBy)
-    ) {
+    if (occ.rawSupersededBy === null) {
       resolved = { kind: "none", targetKey: null, externalId: null };
+    } else if (blockedSourceIds.has(occ.rawSupersededBy)) {
+      resolved = {
+        kind: "missing_target",
+        missingTargetId: occ.rawSupersededBy,
+        blockedBySecretGuard: true,
+      };
     } else if (sourceIdToKeys.has(occ.rawSupersededBy)) {
       const targetKeys = sourceIdToKeys.get(occ.rawSupersededBy)!;
       if (targetKeys.size > 1) {
@@ -344,7 +352,14 @@ export async function executeBasicMerge(
         }
       }
     } else {
-      resolved = { kind: "none", targetKey: null, externalId: null };
+      // Q10.4: Replacement ID exists in neither the import file nor the target DB.
+      // Never downgrade to active (`superseded_by: null`); record as missing target so
+      // the entire connected component is safely flagged and skipped.
+      resolved = {
+        kind: "missing_target",
+        missingTargetId: occ.rawSupersededBy,
+        blockedBySecretGuard: false,
+      };
     }
     resolvedByOccIndex.set(occ.sourceIndex, resolved);
   }
@@ -396,9 +411,13 @@ export async function executeBasicMerge(
       const keyOccs = occurrencesByKey.get(q3Key)!;
       compOccurrences.push(...keyOccs);
 
-      // 4a. Check in-file conflicting states (order-independent)
+      // 4a. Check missing replacement targets (Q10.4) & in-file conflicting states (order-independent)
       const distinctStates = new Set<string>();
       let hasAmbiguous = false;
+      const missingTargetOccs: Array<{
+        occ: MergeOccurrence;
+        missingTargetId: string;
+      }> = [];
       for (const occ of keyOccs) {
         if (occ.sourceId && ambiguousSourceIds.has(occ.sourceId)) {
           hasAmbiguous = true;
@@ -406,9 +425,47 @@ export async function executeBasicMerge(
         const res = resolvedByOccIndex.get(occ.sourceIndex)!;
         if (res.kind === "ambiguous_id") {
           hasAmbiguous = true;
+        } else if (res.kind === "missing_target") {
+          missingTargetOccs.push({ occ, missingTargetId: res.missingTargetId });
+          distinctStates.add(`__MISSING__:${res.missingTargetId}`);
         } else {
           distinctStates.add(res.targetKey ?? "__ACTIVE__");
         }
+      }
+
+      if (missingTargetOccs.length > 0) {
+        const dbMatch = dbByKey.get(q3Key);
+        const reportedIndices = new Set<number>();
+        for (const { occ, missingTargetId } of missingTargetOccs) {
+          reportedIndices.add(occ.sourceIndex);
+          conflictingItems.push({
+            source_index: occ.sourceIndex,
+            ...(occ.sourceId ? { source_id: occ.sourceId } : {}),
+            ...(dbMatch ? { target_id: dbMatch.id } : {}),
+            scene: canonicalSceneByKey.get(occ.sceneKey) ?? occ.rawScene,
+            reason: "missing_superseded_target",
+            target_superseded_by: dbMatch?.superseded_by ?? null,
+            import_superseded_by: occ.rawSupersededBy,
+            missing_target_id: missingTargetId,
+          });
+        }
+        if (hasAmbiguous || distinctStates.size > 1) {
+          for (const occ of keyOccs) {
+            if (reportedIndices.has(occ.sourceIndex)) {
+              continue;
+            }
+            conflictingItems.push({
+              source_index: occ.sourceIndex,
+              ...(occ.sourceId ? { source_id: occ.sourceId } : {}),
+              ...(dbMatch ? { target_id: dbMatch.id } : {}),
+              scene: canonicalSceneByKey.get(occ.sceneKey) ?? occ.rawScene,
+              reason: "in_file_conflicting_states",
+              target_superseded_by: dbMatch?.superseded_by ?? null,
+              import_superseded_by: occ.rawSupersededBy,
+            });
+          }
+        }
+        continue;
       }
 
       if (hasAmbiguous || distinctStates.size > 1) {
@@ -432,7 +489,10 @@ export async function executeBasicMerge(
       if (dbMatch) {
         const repOcc = keyOccs[0]!;
         const res = resolvedByOccIndex.get(repOcc.sourceIndex)!;
-        const impTargetKey = res.kind === "ambiguous_id" ? null : res.targetKey;
+        const impTargetKey =
+          res.kind === "in_file" || res.kind === "external"
+            ? res.targetKey
+            : null;
         const dbTargetKey = computeDbTargetKey(dbMatch);
 
         if (dbTargetKey !== impTargetKey) {

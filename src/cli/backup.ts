@@ -62,7 +62,7 @@ export interface CreateBackupOptions {
   dbPath: string;
   outDir: string;
   keep?: number;
-  now?: Date;
+  now?: Date | (() => Date);
   lockTimeoutMs?: number;
 }
 
@@ -238,17 +238,16 @@ function buildBackupLockTimeoutMessage(lockPath: string): string {
 }
 
 /**
- * Coordinates the short `[publish -> rotate]` critical section per output directory
- * across both same-process async calls and independent OS processes via an OS-atomic
- * `O_CREAT | O_EXCL` lock file (`openSync(..., "wx")`) carrying a unique `ownerToken`.
- * Never steals or unlinks an existing lock based on file age; waits up to `lockTimeoutMs`
- * and fails with actionable owner/recovery details if still busy. Heavy snapshot work
- * (`VACUUM INTO`, integrity checks) stays outside the lock.
+ * Coordinates the full `[snapshot -> validate -> publish -> rotate]` backup cycle per
+ * output directory across both same-process async calls and independent OS processes via
+ * an OS-atomic `O_CREAT | O_EXCL` lock file (`openSync(..., "wx")`) carrying a unique
+ * `ownerToken`. Never steals or unlinks an existing lock based on file age; waits up to
+ * `lockTimeoutMs` and fails with actionable owner/recovery details if still busy.
  */
 async function withBackupPublishLock<T>(
   outDir: string,
   lockTimeoutMs: number,
-  fn: (stillOwnsLock: () => boolean) => T,
+  fn: (stillOwnsLock: () => boolean) => T | Promise<T>,
 ): Promise<T> {
   const lockPath = join(outDir, BACKUP_LOCK_FILE_NAME);
   const ownerToken = randomBytes(16).toString("hex");
@@ -302,7 +301,7 @@ async function withBackupPublishLock<T>(
     inspectBackupLock(lockPath)?.ownerToken === ownerToken;
 
   try {
-    return fn(stillOwnsLock);
+    return await fn(stillOwnsLock);
   } finally {
     if (stillOwnsLock()) {
       try {
@@ -395,62 +394,72 @@ export async function createBackup(
     chmodSync(options.outDir, 0o700);
   }
 
-  const backupNow = options.now ?? new Date();
-  let backupPath: string;
-  let prunedCount = 0;
-  // Stage the snapshot inside a private 0700 temp directory on the same filesystem,
-  // verify it, tighten it to 0600, and coordinate `[publish -> rotate]` per output
-  // directory so concurrent backups (same store or different stores, same or different OS
-  // processes) never clobber each other's files or mutually delete every valid backup.
-  const stageDir = mkdtempSync(join(options.outDir, ".ownbrain-bak-"));
-  const stagedPath = join(stageDir, "snapshot.db");
-  try {
-    if (process.platform !== "win32") {
-      chmodSync(stageDir, 0o700);
-    }
-    await runWithBusyRetry(() => {
-      rmSync(stagedPath, { force: true });
-      const db = new DatabaseSync(options.dbPath, { readOnly: true });
+  // Stage, snapshot, validate, publish, and rotate strictly inside the per-directory lock
+  // so an earlier backup can NEVER finish last with a stale snapshot and prune a newer
+  // backup created while it was running. Read-only source validation already passed above
+  // before touching `outDir` or waiting on locks.
+  const published = await withBackupPublishLock(
+    options.outDir,
+    lockTimeoutMs,
+    async (stillOwnsLock) => {
+      const backupNow =
+        typeof options.now === "function"
+          ? options.now()
+          : (options.now ?? new Date());
+      const stageDir = mkdtempSync(join(options.outDir, ".ownbrain-bak-"));
+      const stagedPath = join(stageDir, "snapshot.db");
       try {
-        db.exec("PRAGMA busy_timeout = 5000;");
-        // VACUUM INTO creates a consistent standalone snapshot safely even while WAL writers are active.
-        db.prepare("VACUUM INTO ?").run(stagedPath);
-      } finally {
-        db.close();
-      }
-    });
+        if (process.platform !== "win32") {
+          chmodSync(stageDir, 0o700);
+        }
+        await runWithBusyRetry(() => {
+          rmSync(stagedPath, { force: true });
+          const db = new DatabaseSync(options.dbPath, { readOnly: true });
+          try {
+            db.exec("PRAGMA busy_timeout = 5000;");
+            // VACUUM INTO creates a consistent standalone snapshot safely even while WAL writers are active.
+            db.prepare("VACUUM INTO ?").run(stagedPath);
+          } finally {
+            db.close();
+          }
+        });
 
-    // Stamp source lineage tag ONLY inside the staged snapshot (never mutate source DB).
-    const stagedDb = new DatabaseSync(stagedPath);
-    try {
-      stagedDb.exec(
-        "CREATE TABLE IF NOT EXISTS storage_meta (key TEXT PRIMARY KEY, int_value INTEGER NOT NULL);",
-      );
-      stagedDb
-        .prepare(
-          "INSERT OR REPLACE INTO storage_meta (key, int_value) VALUES ('backup_source_tag', ?)",
-        )
-        .run(sourceTag);
-    } finally {
-      stagedDb.close();
-    }
+        // Stamp source lineage tag ONLY inside the staged snapshot (never mutate source DB).
+        const stagedDb = new DatabaseSync(stagedPath);
+        try {
+          stagedDb.exec(
+            "CREATE TABLE IF NOT EXISTS storage_meta (key TEXT PRIMARY KEY, int_value INTEGER NOT NULL);",
+          );
+          stagedDb
+            .prepare(
+              "INSERT OR REPLACE INTO storage_meta (key, int_value) VALUES ('backup_source_tag', ?)",
+            )
+            .run(sourceTag);
+        } finally {
+          stagedDb.close();
+        }
 
-    // Verify staged snapshot strictly read-only BEFORE publishing or pruning any good backup.
-    const verifiedStage = validateOwnBrainSqliteFile(stagedPath, {
-      checkQuickIntegrity: true,
-    });
-    if (verifiedStage.backupSourceTag !== sourceTag) {
-      throw new Error("Staged backup snapshot failed source lineage verification");
-    }
+        // Verify staged snapshot strictly read-only BEFORE publishing or pruning any good backup.
+        const verifiedStage = validateOwnBrainSqliteFile(stagedPath, {
+          checkQuickIntegrity: true,
+        });
+        if (verifiedStage.backupSourceTag !== sourceTag) {
+          throw new Error(
+            "Staged backup snapshot failed source lineage verification",
+          );
+        }
 
-    if (process.platform !== "win32") {
-      chmodSync(stagedPath, 0o600);
-    }
+        if (process.platform !== "win32") {
+          chmodSync(stagedPath, 0o600);
+        }
 
-    const published = await withBackupPublishLock(
-      options.outDir,
-      lockTimeoutMs,
-      (stillOwnsLock) => {
+        // Abort before publishing if the lock file was externally removed while staging.
+        if (!stillOwnsLock()) {
+          throw new Error(
+            "Backup directory lock ownership was lost before publishing snapshot; aborting without publishing or rotating.",
+          );
+        }
+
         // Publish atomically without overwriting; throws before rotation if suffix slots are exhausted.
         const publishedPath = publishStagedBackupAtomically(
           stagedPath,
@@ -505,16 +514,17 @@ export async function createBackup(
         }
 
         return { publishedPath, removed };
-      },
-    );
+      } finally {
+        rmSync(stageDir, { recursive: true, force: true });
+      }
+    },
+  );
 
-    backupPath = published.publishedPath;
-    prunedCount = published.removed;
-  } finally {
-    rmSync(stageDir, { recursive: true, force: true });
-  }
-
-  return { backupPath, keep, prunedCount };
+  return {
+    backupPath: published.publishedPath,
+    keep,
+    prunedCount: published.removed,
+  };
 }
 
 export async function runBackupCommand(
@@ -594,7 +604,7 @@ export async function runBackupCommand(
       dbPath,
       outDir,
       keep,
-      now: deps.now(),
+      now: deps.now,
     });
 
     deps.io.stdout(

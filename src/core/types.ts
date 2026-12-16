@@ -119,7 +119,8 @@ export type MergeConflictReason =
   | "target_active_import_superseded"
   | "target_superseded_import_active"
   | "different_replacement"
-  | "in_file_conflicting_states";
+  | "in_file_conflicting_states"
+  | "missing_superseded_target";
 
 export interface ImportConflictItem {
   source_index: number;
@@ -129,6 +130,7 @@ export interface ImportConflictItem {
   reason: MergeConflictReason;
   target_superseded_by: string | null;
   import_superseded_by: string | null;
+  missing_target_id?: string;
 }
 
 export interface ImportConflictGroup {

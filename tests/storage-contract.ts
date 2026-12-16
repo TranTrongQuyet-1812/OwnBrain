@@ -1049,7 +1049,7 @@ export function runStorageAdapterContractTests(
       const importRes = await importMemoryTool(ctx, {
         version: 1,
         memories: [
-          // 1. Replacement missing from file & DB (e.g. filtered by scene export) -> must import as active (null)
+          // 1. Q10.4: Replacement missing from file & DB (e.g. filtered by scene export) -> flagged missing_superseded_target and skipped (NEVER imported as active!)
           {
             id: "src_missing_old",
             content: "Old staging config pointing to filtered scene",
@@ -1057,7 +1057,7 @@ export function runStorageAdapterContractTests(
             scene: "ImportSup",
             superseded_by: "src_not_in_file_or_db",
           },
-          // 2. Replacement blocked by Secret Guard in the same batch -> old must import as active (null)
+          // 2. Q10.4: Replacement blocked by Secret Guard in the same batch -> flagged missing_superseded_target and skipped (NEVER imported as active!)
           {
             id: "src_secret_old",
             content: "Old webhook setup before secret rotation",
@@ -1088,19 +1088,34 @@ export function runStorageAdapterContractTests(
         ],
       });
 
-      expect(importRes.imported).toBe(3);
+      expect(importRes.imported).toBe(1);
       expect(importRes.skipped).toBe(1);
       expect(importRes.blocked).toBe(1);
+      expect(importRes.conflicted).toBe(2);
+      expect(importRes.conflict_groups).toHaveLength(2);
+      expect(
+        importRes.conflict_groups.every(
+          (g) =>
+            g.conflicting_items[0]?.reason === "missing_superseded_target",
+        ),
+      ).toBe(true);
+      expect(
+        new Set(
+          importRes.conflict_groups.map(
+            (g) => g.conflicting_items[0]?.missing_target_id,
+          ),
+        ),
+      ).toEqual(new Set(["src_not_in_file_or_db", "src_secret_new"]));
 
-      // Active memories in ImportSup must be: existingReplacement, src_missing_old, src_secret_old (3 total)
+      // Active memories in ImportSup must be ONLY existingReplacement (1 total; 0 resurrected old memories)
       const activeList = await listMemoriesTool(ctx, { scene: "ImportSup" });
-      expect(activeList.total).toBe(3);
+      expect(activeList.total).toBe(1);
       expect(
         activeList.items.some((m) => m.content.includes("filtered scene")),
-      ).toBe(true);
+      ).toBe(false);
       expect(
         activeList.items.some((m) => m.content.includes("Old webhook setup")),
-      ).toBe(true);
+      ).toBe(false);
       expect(
         activeList.items.some((m) => m.content.includes("MySQL 5.7")),
       ).toBe(false);

@@ -427,7 +427,21 @@ describe("P4-06 Review Round 3 Regressions — R4 safe backup lock (live owner p
       const oldTime = new Date(Date.now() - 300_000);
       utimesSync(lockPath, oldTime, oldTime);
 
-      const startMs = Date.now();
+      // Baseline read-only source validation cost (`lockTimeoutMs: 0`) so we measure
+      // lock-wait time cleanly separated from unrelated SQLite source check I/O.
+      const baseStartMs = Date.now();
+      await expect(
+        createBackup({
+          dbPath: dbMain,
+          outDir,
+          keep: 1,
+          now: new Date("2026-12-16T05:01:00.000Z"),
+          lockTimeoutMs: 0,
+        }),
+      ).rejects.toThrow(/lock/i);
+      const baselineIoMs = Date.now() - baseStartMs;
+
+      const waitStartMs = Date.now();
       await expect(
         createBackup({
           dbPath: dbMain,
@@ -437,7 +451,17 @@ describe("P4-06 Review Round 3 Regressions — R4 safe backup lock (live owner p
           lockTimeoutMs: 180,
         }),
       ).rejects.toThrow(/lock/i);
-      expect(Date.now() - startMs).toBeLessThan(3_000);
+      const totalElapsedMs = Date.now() - waitStartMs;
+      // Lock wait fails fast before any snapshot staging (.ownbrain-bak-*); pure wait time stays well under 3,000 ms.
+      const pureWaitMs = Math.max(0, totalElapsedMs - baselineIoMs);
+      expect(pureWaitMs).toBeLessThan(3_000);
+      expect(totalElapsedMs).toBeLessThan(3_000);
+      expect(
+        readdirSync(outDir).some(
+          (n) =>
+            n !== ".ownbrain-bak-publish.lock" && n.startsWith(".ownbrain-bak-"),
+        ),
+      ).toBe(false);
       expect(existsSync(goodBak.backupPath)).toBe(true);
     }
   }, 60_000);
