@@ -265,6 +265,7 @@ export const DASHBOARD_APP_JS = `"use strict";
     offset: 0,
     total: 0,
     loadSeq: 0,
+    sessionEpoch: 0,
     searchTimer: null,
     toastTimer: null,
     confirmAction: null,
@@ -374,10 +375,86 @@ export const DASHBOARD_APP_JS = `"use strict";
     $("token-reveal").hidden = true;
   }
 
+  function resetSessionUiState() {
+    if (state.searchTimer) {
+      clearTimeout(state.searchTimer);
+      state.searchTimer = null;
+    }
+    state.stats = null;
+    state.scene = "";
+    state.type = "";
+    state.device = "";
+    state.includeSuperseded = false;
+    state.query = "";
+    state.offset = 0;
+    state.total = 0;
+    state.loadSeq++;
+    state.lastCreatedMemoryId = null;
+    state.editingOriginal = null;
+    state.confirmAction = null;
+    state.restoreInProgress = false;
+
+    clearRevealedToken();
+    closeEditor();
+    closeConfirm();
+
+    var listIds = ["memory-list", "scene-list", "token-list", "similar-list"];
+    for (var i = 0; i < listIds.length; i++) {
+      var listEl = $(listIds[i]);
+      if (listEl) clearChildren(listEl);
+    }
+    var importResultEl = $("import-result");
+    if (importResultEl) {
+      clearChildren(importResultEl);
+      importResultEl.hidden = true;
+    }
+
+    var clearInputIds = [
+      "search-input",
+      "filter-type",
+      "filter-device",
+      "export-scene",
+      "tok-name",
+      "edit-id",
+      "edit-content",
+      "edit-scene"
+    ];
+    for (var j = 0; j < clearInputIds.length; j++) {
+      var inp = $(clearInputIds[j]);
+      if (inp) inp.value = "";
+    }
+    var supChk = $("filter-superseded");
+    if (supChk) supChk.checked = false;
+    var clearSearchBtn = $("btn-clear-search");
+    if (clearSearchBtn) clearSearchBtn.hidden = true;
+    var summaryEl = $("stream-summary");
+    if (summaryEl) summaryEl.textContent = "";
+    var emptyEl = $("memory-empty");
+    if (emptyEl) emptyEl.hidden = true;
+    var pageEl = $("pagination");
+    if (pageEl) pageEl.hidden = true;
+    var tokErrEl = $("token-form-error");
+    if (tokErrEl) {
+      tokErrEl.textContent = "";
+      tokErrEl.hidden = true;
+    }
+    var sName = $("session-name");
+    if (sName) sName.textContent = "";
+    var sPerm = $("session-perm");
+    if (sPerm) sPerm.textContent = "";
+    var mScope = $("meta-scope");
+    if (mScope) mScope.textContent = "";
+    var mDriver = $("meta-driver");
+    if (mDriver) mDriver.textContent = "—";
+  }
+
   function handleSessionExpired() {
     clearRevealedToken();
-    if ($("editor-dialog").open) {
-      state.pendingDraft = {
+    var ownerTokenId = state.session && state.session.token ? state.session.token.id : null;
+    var preservedDraft = null;
+    if ($("editor-dialog").open && ownerTokenId) {
+      preservedDraft = {
+        tokenId: ownerTokenId,
         id: $("edit-id").value,
         content: $("edit-content").value,
         scene: $("edit-scene").value,
@@ -387,6 +464,7 @@ export const DASHBOARD_APP_JS = `"use strict";
       };
       closeEditor();
     }
+    state.pendingDraft = preservedDraft;
     closeConfirm();
     showLoginView();
     var errEl = $("login-error");
@@ -409,9 +487,13 @@ export const DASHBOARD_APP_JS = `"use strict";
     opts.headers = headers;
     opts.credentials = "same-origin";
     var isAuthEndpoint = path.indexOf("/api/auth/") === 0;
+    var reqEpoch = state.sessionEpoch;
     return fetch(path, opts)
       .then(function (res) {
         return res.text().then(function (txt) {
+          if (!isAuthEndpoint && reqEpoch !== state.sessionEpoch) {
+            return { ok: false, status: 0, staleSession: true, sessionExpired: true, data: null };
+          }
           var data = null;
           try {
             data = txt ? JSON.parse(txt) : null;
@@ -428,6 +510,9 @@ export const DASHBOARD_APP_JS = `"use strict";
         });
       })
       .catch(function () {
+        if (!isAuthEndpoint && reqEpoch !== state.sessionEpoch) {
+          return { ok: false, status: 0, staleSession: true, sessionExpired: true, data: null };
+        }
         return {
           ok: false,
           status: 0,
@@ -451,9 +536,10 @@ export const DASHBOARD_APP_JS = `"use strict";
   }
 
   function showLoginView() {
+    state.sessionEpoch++;
     state.session = null;
     state.csrfToken = null;
-    state.restoreInProgress = false;
+    resetSessionUiState();
     renderRestoreBanner();
     $("login-view").hidden = false;
     $("app-view").hidden = true;
@@ -466,8 +552,10 @@ export const DASHBOARD_APP_JS = `"use strict";
   }
 
   function showAppView(sessionData) {
+    state.sessionEpoch++;
+    resetSessionUiState();
     state.session = sessionData;
-    state.csrfToken = sessionData.csrf_token || state.csrfToken;
+    state.csrfToken = sessionData.csrf_token || null;
 
     $("login-view").hidden = true;
     $("app-view").hidden = false;
@@ -485,14 +573,19 @@ export const DASHBOARD_APP_JS = `"use strict";
     $("danger-block").hidden = !isAdmin();
 
     setActiveTab("memories");
+    var loginEpoch = state.sessionEpoch;
     loadStatus().then(function () {
+      if (loginEpoch !== state.sessionEpoch) return;
       loadMemories();
     });
 
     if (state.pendingDraft) {
       var draft = state.pendingDraft;
       state.pendingDraft = null;
-      if (canWrite()) {
+      var sameIdentity =
+        Boolean(draft.tokenId) &&
+        Boolean(sessionData.token && sessionData.token.id === draft.tokenId);
+      if (canWrite() && sameIdentity) {
         restoreEditorDraft(draft);
       }
     }
@@ -537,8 +630,9 @@ export const DASHBOARD_APP_JS = `"use strict";
   }
 
   function loadStatus() {
+    var reqEpoch = state.sessionEpoch;
     return apiFetch("/api/status").then(function (res) {
-      if (res.sessionExpired || !res.ok || !res.data) return;
+      if (reqEpoch !== state.sessionEpoch || res.staleSession || res.sessionExpired || !res.ok || !res.data) return;
       state.stats = res.data;
       state.restoreInProgress = Boolean(res.data.restore_in_progress);
       renderRestoreBanner();
@@ -637,8 +731,9 @@ export const DASHBOARD_APP_JS = `"use strict";
     }
 
     var reqSeq = ++state.loadSeq;
+    var reqEpoch = state.sessionEpoch;
     return apiFetch(endpoint).then(function (res) {
-      if (reqSeq !== state.loadSeq || res.sessionExpired) {
+      if (reqEpoch !== state.sessionEpoch || reqSeq !== state.loadSeq || res.staleSession || res.sessionExpired) {
         return;
       }
       if (!res.ok || !res.data) {
@@ -861,6 +956,14 @@ export const DASHBOARD_APP_JS = `"use strict";
 
   function closeEditor() {
     state.editingOriginal = null;
+    $("edit-id").value = "";
+    $("edit-content").value = "";
+    $("edit-scene").value = "";
+    $("edit-type").value = "fact";
+    $("edit-priority").value = "85";
+    $("editor-error").hidden = true;
+    $("similar-panel").hidden = true;
+    clearChildren($("similar-list"));
     if ($("editor-dialog").open) {
       $("editor-dialog").close();
     }
@@ -966,8 +1069,9 @@ export const DASHBOARD_APP_JS = `"use strict";
   // ===== Token Management =====
   function loadTokens() {
     if (!isAdmin()) return;
+    var reqEpoch = state.sessionEpoch;
     apiFetch("/api/tokens").then(function (res) {
-      if (res.sessionExpired || !res.ok || !res.data) return;
+      if (reqEpoch !== state.sessionEpoch || res.staleSession || res.sessionExpired || !res.ok || !res.data) return;
       renderTokens(res.data.items || []);
     });
   }
@@ -1150,11 +1254,12 @@ export const DASHBOARD_APP_JS = `"use strict";
       });
     });
 
-    // Logout — wipe revealed token and reload so zero sensitive DOM/state lingers on shared machines
+    // Logout — invalidate server session, immediately wipe all client state/DOM/drafts, and reload
     $("btn-logout").addEventListener("click", function () {
       state.pendingDraft = null;
-      clearRevealedToken();
-      apiFetch("/api/auth/logout", { method: "POST" }).then(function () {
+      var logoutPromise = apiFetch("/api/auth/logout", { method: "POST" });
+      showLoginView();
+      logoutPromise.then(function () {
         window.location.reload();
       });
     });

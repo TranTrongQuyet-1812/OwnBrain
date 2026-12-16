@@ -20,6 +20,7 @@ import {
   type CreateDeviceTokenRecord,
   type CreateMemoryRecord,
   type CreateWebSessionRecord,
+  type DeleteMemoryOptions,
   type DeviceToken,
   type ListMemoriesQuery,
   type ListMemoriesResult,
@@ -847,6 +848,13 @@ export class SQLiteAdapter implements StorageAdapter {
         existingScene = existing.scene;
         existingHash = existing.content_hash;
 
+        if (
+          patch.expected_scene_key !== undefined &&
+          canonicalizeScene(existing.scene) !== patch.expected_scene_key
+        ) {
+          return null;
+        }
+
         // Enforce Q3 `(scene_key, content_hash)` uniqueness atomically inside the write
         // transaction so concurrent moves to case-variant scenes (e.g. `Work` vs `work`)
         // can never create duplicate Q3 keys.
@@ -902,8 +910,16 @@ export class SQLiteAdapter implements StorageAdapter {
         params.push(patch.updated_at);
 
         if (typeof patch.superseded_by === "string") {
-          // Enforce replacement activity atomically inside the write transaction so
-          // concurrent updates (e.g. A -> B and B -> A) can never create a cycle.
+          // Enforce replacement activity AND optional scene scope atomically inside the write
+          // transaction so concurrent scene moves or updates can never bypass checks or create cycles.
+          const targetScenePredicate =
+            patch.expected_superseded_by_scene_key !== undefined
+              ? "AND target.scene_key = ?"
+              : "";
+          const targetSceneArgs: SqlParam[] =
+            patch.expected_superseded_by_scene_key !== undefined
+              ? [patch.expected_superseded_by_scene_key]
+              : [];
           const info = txDb
             .prepare(
               `UPDATE memories
@@ -914,15 +930,23 @@ export class SQLiteAdapter implements StorageAdapter {
                    WHERE target.id = ?
                      AND target.id <> memories.id
                      AND target.superseded_by IS NULL
+                     ${targetScenePredicate}
                  )`,
             )
-            .run(...params, id, patch.superseded_by);
+            .run(...params, id, patch.superseded_by, ...targetSceneArgs);
 
           if (Number(info.changes) === 0) {
             const targetRow = txDb
-              .prepare("SELECT id, superseded_by FROM memories WHERE id = ?")
+              .prepare(
+                "SELECT id, scene_key, superseded_by FROM memories WHERE id = ?",
+              )
               .get(patch.superseded_by) as SqlRow | undefined;
-            if (!targetRow) {
+            if (
+              !targetRow ||
+              (patch.expected_superseded_by_scene_key !== undefined &&
+                String(targetRow.scene_key) !==
+                  patch.expected_superseded_by_scene_key)
+            ) {
               throw new MemoryNotFoundError();
             }
             throw new InvalidSupersedeError(
@@ -953,10 +977,24 @@ export class SQLiteAdapter implements StorageAdapter {
     }
   }
 
-  async deleteMemory(id: string): Promise<boolean> {
+  async deleteMemory(
+    id: string,
+    options?: DeleteMemoryOptions,
+  ): Promise<boolean> {
     const db = this.requireDb();
     return this.runImmediateTxWithBusyRetry(db, (txDb) => {
       this.assertNoActiveRestoreInTx(txDb);
+      if (options?.expectedSceneKey !== undefined) {
+        const existingRow = txDb
+          .prepare("SELECT scene_key FROM memories WHERE id = ?")
+          .get(id) as SqlRow | undefined;
+        if (
+          !existingRow ||
+          String(existingRow.scene_key) !== options.expectedSceneKey
+        ) {
+          return false;
+        }
+      }
       // Relink any memories that pointed to the deleted record onto its own replacement
       // (so deleting B in A -> B -> C relinks A -> C; deleting head C restores A/B to NULL).
       txDb
@@ -1075,6 +1113,14 @@ export class SQLiteAdapter implements StorageAdapter {
         allowed_scenes: [...record.allowed_scenes],
       };
     });
+  }
+
+  async getTokenById(id: string): Promise<DeviceToken | null> {
+    const db = this.requireDb();
+    const row = db
+      .prepare(`SELECT ${TOKEN_COLUMNS} FROM device_tokens WHERE id = ?`)
+      .get(id) as SqlRow | undefined;
+    return row ? mapTokenRow(row) : null;
   }
 
   async getTokenByHash(tokenHash: string): Promise<DeviceToken | null> {

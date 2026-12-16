@@ -562,10 +562,11 @@ export async function updateMemoryTool(
   if (!existing || !canAccessScene(ctx.auth, existing.scene)) {
     throw new MemoryNotFoundError();
   }
+  const expectedSceneKey = canonicalizeScene(existing.scene);
 
   let resolvedNewScene: string | undefined;
   if (input.scene !== undefined) {
-    if (canonicalizeScene(input.scene) !== canonicalizeScene(existing.scene)) {
+    if (canonicalizeScene(input.scene) !== expectedSceneKey) {
       assertSceneMoveAccess(ctx.auth, existing.scene, input.scene);
     }
     resolvedNewScene = await resolveWritableScene(ctx.adapter, input.scene);
@@ -574,6 +575,7 @@ export async function updateMemoryTool(
   // Marking superseded_by requires write access to an ACTIVE replacement memory;
   // out-of-scope or missing replacement IDs return MEMORY_NOT_FOUND to prevent ID probing,
   // and already-superseded replacements are rejected to prevent cycles.
+  let expectedSupersededBySceneKey: string | undefined;
   if (input.superseded_by !== undefined && input.superseded_by !== null) {
     const replacement = await ctx.adapter.getMemoryById(input.superseded_by);
     if (!replacement || !canAccessScene(ctx.auth, replacement.scene)) {
@@ -584,6 +586,7 @@ export async function updateMemoryTool(
         "Replacement memory is already superseded and cannot supersede another memory",
       );
     }
+    expectedSupersededBySceneKey = canonicalizeScene(replacement.scene);
   }
 
   const targetScene = resolvedNewScene ?? existing.scene;
@@ -612,6 +615,10 @@ export async function updateMemoryTool(
           priority: input.priority,
           superseded_by: input.superseded_by,
           updated_at: nowIso,
+          expected_scene_key: expectedSceneKey,
+          ...(expectedSupersededBySceneKey !== undefined
+            ? { expected_superseded_by_scene_key: expectedSupersededBySceneKey }
+            : {}),
         }
       : {
           type: input.type,
@@ -619,6 +626,10 @@ export async function updateMemoryTool(
           priority: input.priority,
           superseded_by: input.superseded_by,
           updated_at: nowIso,
+          expected_scene_key: expectedSceneKey,
+          ...(expectedSupersededBySceneKey !== undefined
+            ? { expected_superseded_by_scene_key: expectedSupersededBySceneKey }
+            : {}),
         };
 
   const updated = await ctx.adapter.updateMemory(existing.id, patch);
@@ -643,7 +654,9 @@ export async function forgetMemoryTool(
       throw new MemoryNotFoundError();
     }
 
-    const deleted = await ctx.adapter.deleteMemory(existing.id);
+    const deleted = await ctx.adapter.deleteMemory(existing.id, {
+      expectedSceneKey: canonicalizeScene(existing.scene),
+    });
     if (!deleted) {
       throw new MemoryNotFoundError();
     }

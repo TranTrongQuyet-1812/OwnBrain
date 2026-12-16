@@ -1,5 +1,6 @@
 export type SecretRuleId =
   | "ownbrain_token"
+  | "ownbrain_session_cookie"
   | "tailscale_key"
   | "cloudflare_tunnel_token"
   | "npm_token"
@@ -52,6 +53,7 @@ const INVISIBLE_CHAR_PATTERN = /[\u200B-\u200D\u2060\uFEFF\u00AD]/g;
 interface DirectSecretRule {
   id:
     | "ownbrain_token"
+    | "ownbrain_session_cookie"
     | "tailscale_key"
     | "cloudflare_tunnel_token"
     | "npm_token"
@@ -72,6 +74,11 @@ const DIRECT_SECRET_RULES: readonly DirectSecretRule[] = [
     id: "ownbrain_token",
     pattern: /(?<![A-Za-z0-9])ob_[A-Za-z0-9_-]{43}(?![A-Za-z0-9]|_[A-Za-z0-9])/,
     reason: "Blocked: content appears to contain an OwnBrain device token",
+  },
+  {
+    id: "ownbrain_session_cookie",
+    pattern: /(?<![A-Za-z0-9])obs_[A-Za-z0-9_-]{43}(?![A-Za-z0-9]|_[A-Za-z0-9])/,
+    reason: "Blocked: content appears to contain an OwnBrain session cookie",
   },
   {
     id: "tailscale_key",

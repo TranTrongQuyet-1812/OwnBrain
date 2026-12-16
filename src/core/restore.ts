@@ -243,7 +243,7 @@ export async function computeSnapshotFingerprint(
   const q3Keys: string[] = [];
   const rawHashes: string[] = [];
   const idToQ3Key = new Map<string, string>();
-  const byScene: Record<string, number> = {};
+  const byScene = new Map<string, number>();
   let active = 0;
   let superseded = 0;
 
@@ -257,7 +257,7 @@ export async function computeSnapshotFingerprint(
     if (m.id) {
       idToQ3Key.set(m.id, q3Key);
     }
-    byScene[normScene] = (byScene[normScene] ?? 0) + 1;
+    byScene.set(normScene, (byScene.get(normScene) ?? 0) + 1);
     if (m.superseded_by === null && (m.superseded_target_q3_key ?? null) === null) {
       active++;
     } else {
@@ -293,9 +293,15 @@ export async function computeSnapshotFingerprint(
   canonicalEntries.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const snapshotHash = await sha256Hex(canonicalEntries.join("\n"));
 
-  const sortedByScene: Record<string, number> = {};
-  for (const key of Object.keys(byScene).sort()) {
-    sortedByScene[key] = byScene[key]!;
+  // Null-prototype map ensures scene names like "__proto__" or "constructor" become own enumerable data properties.
+  const sortedByScene = Object.create(null) as Record<string, number>;
+  for (const key of Array.from(byScene.keys()).sort()) {
+    Object.defineProperty(sortedByScene, key, {
+      value: byScene.get(key)!,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
   }
 
   return {

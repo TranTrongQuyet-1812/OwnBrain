@@ -198,8 +198,7 @@ export async function verifySessionCookie(
     return null;
   }
 
-  const tokens = await adapter.listTokens();
-  const tokenRecord = tokens.find((t) => t.id === sessionRow.token_id);
+  const tokenRecord = await adapter.getTokenById(sessionRow.token_id);
   if (!tokenRecord) {
     return null;
   }

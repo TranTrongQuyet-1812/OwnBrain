@@ -399,6 +399,7 @@ describe("MCP Streamable HTTP app (auth, scope, origin, rate-limit, size limit, 
         throw err;
       },
       createToken: (r) => adapter.createToken(r),
+      getTokenById: (id) => adapter.getTokenById(id),
       getTokenByHash: (h) => adapter.getTokenByHash(h),
       listTokens: () => adapter.listTokens(),
       revokeToken: (id, at) => adapter.revokeToken(id, at),

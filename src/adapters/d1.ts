@@ -16,6 +16,7 @@ import {
   type CreateDeviceTokenRecord,
   type CreateMemoryRecord,
   type CreateWebSessionRecord,
+  type DeleteMemoryOptions,
   type DeviceToken,
   type ListMemoriesQuery,
   type ListMemoriesResult,
@@ -855,16 +856,29 @@ export class D1Adapter implements StorageAdapter {
       const statements: D1PreparedStatementLike[] = [
         this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
       ];
+      const expectedSceneGuardSql =
+        patch.expected_scene_key !== undefined ? "AND scene_key = ?" : "";
+      const expectedSceneParams: SqlParam[] =
+        patch.expected_scene_key !== undefined ? [patch.expected_scene_key] : [];
+      const targetSceneGuardSql =
+        patch.expected_superseded_by_scene_key !== undefined
+          ? "AND target.scene_key = ?"
+          : "";
+      const targetSceneParams: SqlParam[] =
+        patch.expected_superseded_by_scene_key !== undefined
+          ? [patch.expected_superseded_by_scene_key]
+          : [];
 
       if (typeof patch.superseded_by === "string") {
-        // Atomically enforce no active restore, Q3 uniqueness, and active replacement target
-        // in the exact same D1 batch transaction as the UPDATE.
+        // Atomically enforce no active restore, expected scene scope, Q3 uniqueness,
+        // and active replacement target (including scene scope) in the exact same D1 batch.
         statements.push(
           this.db
             .prepare(
               `UPDATE memories
                SET ${assignments.join(", ")}
                WHERE id = ?
+                 ${expectedSceneGuardSql}
                  AND ${NO_ACTIVE_RESTORE_PREDICATE}
                  ${q3GuardSql}
                  AND EXISTS (
@@ -872,10 +886,18 @@ export class D1Adapter implements StorageAdapter {
                    WHERE target.id = ?
                      AND target.id <> memories.id
                      AND target.superseded_by IS NULL
+                     ${targetSceneGuardSql}
                  )
                RETURNING ${MEMORY_RETURNING_COLUMNS}`,
             )
-            .bind(...params, id, ...dupParams, patch.superseded_by),
+            .bind(
+              ...params,
+              id,
+              ...expectedSceneParams,
+              ...dupParams,
+              patch.superseded_by,
+              ...targetSceneParams,
+            ),
         );
       } else {
         statements.push(
@@ -884,18 +906,21 @@ export class D1Adapter implements StorageAdapter {
               `UPDATE memories
                SET ${assignments.join(", ")}
                WHERE id = ?
+                 ${expectedSceneGuardSql}
                  AND ${NO_ACTIVE_RESTORE_PREDICATE}
                  ${q3GuardSql}
                RETURNING ${MEMORY_RETURNING_COLUMNS}`,
             )
-            .bind(...params, id, ...dupParams),
+            .bind(...params, id, ...expectedSceneParams, ...dupParams),
         );
       }
 
       const selfIdx = statements.length;
       statements.push(
         this.db
-          .prepare("SELECT id, scene, content_hash FROM memories WHERE id = ?")
+          .prepare(
+            "SELECT id, scene, scene_key, content_hash FROM memories WHERE id = ?",
+          )
           .bind(id),
       );
 
@@ -923,7 +948,9 @@ export class D1Adapter implements StorageAdapter {
         targetIdx = statements.length;
         statements.push(
           this.db
-            .prepare("SELECT id, superseded_by FROM memories WHERE id = ?")
+            .prepare(
+              "SELECT id, scene_key, superseded_by FROM memories WHERE id = ?",
+            )
             .bind(patch.superseded_by),
         );
       }
@@ -937,7 +964,11 @@ export class D1Adapter implements StorageAdapter {
       }
 
       const selfRow = results[selfIdx]?.results[0];
-      if (!selfRow) {
+      if (
+        !selfRow ||
+        (patch.expected_scene_key !== undefined &&
+          String(selfRow.scene_key) !== patch.expected_scene_key)
+      ) {
         return null;
       }
 
@@ -949,7 +980,13 @@ export class D1Adapter implements StorageAdapter {
       }
 
       if (targetIdx >= 0) {
-        if ((results[targetIdx]?.results.length ?? 0) === 0) {
+        const targetRow = results[targetIdx]?.results[0];
+        if (
+          !targetRow ||
+          (patch.expected_superseded_by_scene_key !== undefined &&
+            String(targetRow.scene_key) !==
+              patch.expected_superseded_by_scene_key)
+        ) {
           throw new MemoryNotFoundError();
         }
         throw new InvalidSupersedeError(
@@ -972,25 +1009,45 @@ export class D1Adapter implements StorageAdapter {
     }
   }
 
-  async deleteMemory(id: string): Promise<boolean> {
-    // Atomically enforce no active restore, relink superseded_by chains, and delete in 1 D1 batch.
-    const [lockRes, , deleteRes] = await this.db.batch<SqlRow>([
-      this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
-      this.db
-        .prepare(
-          `UPDATE memories
+  async deleteMemory(
+    id: string,
+    options?: DeleteMemoryOptions,
+  ): Promise<boolean> {
+    const expectedSceneKey = options?.expectedSceneKey;
+    const relinkSql =
+      expectedSceneKey !== undefined
+        ? `UPDATE memories
            SET superseded_by = CASE
              WHEN (SELECT superseded_by FROM memories WHERE id = ?) = id THEN NULL
              ELSE (SELECT superseded_by FROM memories WHERE id = ?)
            END
-           WHERE superseded_by = ? AND ${NO_ACTIVE_RESTORE_PREDICATE}`,
-        )
-        .bind(id, id, id),
-      this.db
-        .prepare(
-          `DELETE FROM memories WHERE id = ? AND ${NO_ACTIVE_RESTORE_PREDICATE} RETURNING id`,
-        )
-        .bind(id),
+           WHERE superseded_by = ?
+             AND EXISTS (
+               SELECT 1 FROM memories doomed
+               WHERE doomed.id = ? AND doomed.scene_key = ?
+             )
+             AND ${NO_ACTIVE_RESTORE_PREDICATE}`
+        : `UPDATE memories
+           SET superseded_by = CASE
+             WHEN (SELECT superseded_by FROM memories WHERE id = ?) = id THEN NULL
+             ELSE (SELECT superseded_by FROM memories WHERE id = ?)
+           END
+           WHERE superseded_by = ? AND ${NO_ACTIVE_RESTORE_PREDICATE}`;
+    const relinkParams: SqlParam[] =
+      expectedSceneKey !== undefined
+        ? [id, id, id, id, expectedSceneKey]
+        : [id, id, id];
+    const deleteSql =
+      expectedSceneKey !== undefined
+        ? `DELETE FROM memories WHERE id = ? AND scene_key = ? AND ${NO_ACTIVE_RESTORE_PREDICATE} RETURNING id`
+        : `DELETE FROM memories WHERE id = ? AND ${NO_ACTIVE_RESTORE_PREDICATE} RETURNING id`;
+    const deleteParams: SqlParam[] =
+      expectedSceneKey !== undefined ? [id, expectedSceneKey] : [id];
+    // Atomically enforce no active restore, expected scene scope, relink chains, and delete in 1 D1 batch.
+    const [lockRes, , deleteRes] = await this.db.batch<SqlRow>([
+      this.db.prepare(ACTIVE_RESTORE_CHECK_SQL),
+      this.db.prepare(relinkSql).bind(...relinkParams),
+      this.db.prepare(deleteSql).bind(...deleteParams),
     ]);
     this.throwIfRestoreActive(lockRes);
     return (deleteRes?.results.length ?? 0) > 0;
@@ -1114,6 +1171,14 @@ export class D1Adapter implements StorageAdapter {
       ...record,
       allowed_scenes: [...record.allowed_scenes],
     };
+  }
+
+  async getTokenById(id: string): Promise<DeviceToken | null> {
+    const row = await this.db
+      .prepare(`SELECT ${TOKEN_COLUMNS} FROM device_tokens WHERE id = ?`)
+      .bind(id)
+      .first<SqlRow>();
+    return row ? mapTokenRow(row) : null;
   }
 
   async getTokenByHash(tokenHash: string): Promise<DeviceToken | null> {

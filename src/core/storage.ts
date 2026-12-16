@@ -166,6 +166,15 @@ export interface UpdateMemoryMetadata {
   superseded_by?: string | null;
   /** Canonical ISO-8601 UTC timestamp (`toISOString()`). */
   updated_at: string;
+  /** Expected `scene_key` of the target row verified inside the write transaction against TOCTOU scene moves. */
+  expected_scene_key?: string;
+  /** Expected `scene_key` of `superseded_by` replacement verified atomically at write time. */
+  expected_superseded_by_scene_key?: string;
+}
+
+export interface DeleteMemoryOptions {
+  /** Expected `scene_key` verified atomically inside the delete+relink transaction. */
+  expectedSceneKey?: string;
 }
 
 /**
@@ -415,13 +424,14 @@ export interface StorageAdapter {
   listMemories(query: ListMemoriesQuery): Promise<ListMemoriesResult>;
   /** Updates a memory; throws `DuplicateMemoryError` on `UNIQUE(scene, content_hash)` violation. */
   updateMemory(id: string, patch: UpdateMemoryRecord): Promise<Memory | null>;
-  deleteMemory(id: string): Promise<boolean>;
+  deleteMemory(id: string, options?: DeleteMemoryOptions): Promise<boolean>;
   /** Deletes all memories (or only those matching `scene` case-insensitively) without modifying `device_tokens`. */
   clearMemories(scene?: string): Promise<number>;
   /** Returns counts scoped to `allowedScenes` (`"*"` = all, `[]` = all zeroes). */
   getMemoryStats(allowedScenes: readonly string[]): Promise<MemoryStats>;
 
   createToken(record: CreateDeviceTokenRecord): Promise<DeviceToken>;
+  getTokenById(id: string): Promise<DeviceToken | null>;
   getTokenByHash(tokenHash: string): Promise<DeviceToken | null>;
   listTokens(): Promise<DeviceToken[]>;
   revokeToken(id: string, revokedAt: string): Promise<boolean>;

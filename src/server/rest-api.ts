@@ -495,8 +495,9 @@ export function registerRestApiRoutes(app: Hono, deps: RestApiDeps): void {
       throw err;
     }
 
-    const tokens = await deps.adapter.listTokens();
-    const tokenRecord = tokens.find((t) => t.id === auth.tokenId);
+    const tokenRecord = auth.tokenId
+      ? await deps.adapter.getTokenById(auth.tokenId)
+      : null;
     if (!tokenRecord) {
       return rejectFailedAuth(c, originCheck.corsOrigin);
     }
