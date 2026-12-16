@@ -1,4 +1,5 @@
 import {
+  assertRestoreScopeMatches,
   canonicalizeScene,
   DuplicateMemoryError,
   InvalidSupersedeError,
@@ -1229,7 +1230,7 @@ export class D1Adapter implements StorageAdapter {
   async startOrResumeRestoreSession(
     input: StartOrResumeRestoreInput,
   ): Promise<StartOrResumeRestoreResult> {
-    const statements: D1PreparedStatementLike[] = [
+    const [insertRes, activeRes, countRes] = await this.db.batch<SqlRow>([
       this.db
         .prepare(
           `INSERT INTO restore_sessions (
@@ -1259,40 +1260,16 @@ export class D1Adapter implements StorageAdapter {
           input.now_iso,
           input.now_iso,
         ),
-    ];
-
-    // If resuming an active standalone session with source verification added, atomically
-    // persist the upgraded require_source_check flag (never downgrade 1 -> 0).
-    if (input.require_source_check) {
-      statements.push(
-        this.db
-          .prepare(
-            `UPDATE restore_sessions
-             SET require_source_check = 1,
-                 source_scope_scene = COALESCE(source_scope_scene, ?),
-                 updated_at = ?
-             WHERE status = 'in_progress'
-               AND file_fingerprint = ?
-               AND require_source_check = 0`,
-          )
-          .bind(input.source_scope_scene, input.now_iso, input.file_fingerprint),
-      );
-    }
-
-    const activeIdx = statements.length;
-    statements.push(
       this.db.prepare(
         `SELECT ${RESTORE_SESSION_COLUMNS}
          FROM restore_sessions
          WHERE status = 'in_progress'
          LIMIT 1`,
       ),
-    );
-    const countIdx = statements.length;
-    statements.push(this.db.prepare("SELECT COUNT(*) AS total FROM memories"));
+      this.db.prepare("SELECT COUNT(*) AS total FROM memories"),
+    ]);
 
-    const results = await this.db.batch<SqlRow>(statements);
-    const insertedRow = results[0]?.results[0];
+    const insertedRow = insertRes?.results[0];
     if (insertedRow) {
       return {
         session: mapRestoreSessionRow(insertedRow),
@@ -1301,15 +1278,45 @@ export class D1Adapter implements StorageAdapter {
       };
     }
 
-    const activeRow = results[activeIdx]?.results[0];
-    const currentMemoryCount = Number(results[countIdx]?.results[0]?.total ?? 0);
+    const activeRow = activeRes?.results[0];
+    const currentMemoryCount = Number(countRes?.results[0]?.total ?? 0);
     if (activeRow) {
-      const existing = mapRestoreSessionRow(activeRow);
+      let existing = mapRestoreSessionRow(activeRow);
       if (existing.file_fingerprint !== input.file_fingerprint) {
         throw new RestoreConflictError(
           "RESTORE_IN_PROGRESS_DIFFERENT_FILE",
           `Another restore session (${existing.id}) is already in progress for a different file. Resume with the same file or abort that session first.`,
         );
+      }
+      // Validate against the persisted session scope (including `null` = full store)
+      // BEFORE mutating anything on the session.
+      if (input.source_scope_scene_specified) {
+        assertRestoreScopeMatches(
+          existing.source_scope_scene,
+          input.source_scope_scene,
+        );
+      }
+      // Persist upgraded source-verification requirement when added on resume/finalize
+      // (never downgrade 1 -> 0 and NEVER alter `source_scope_scene`).
+      if (input.require_source_check && !existing.require_source_check) {
+        const [upgradeRes] = await this.db.batch<SqlRow>([
+          this.db
+            .prepare(
+              `UPDATE restore_sessions
+               SET require_source_check = 1,
+                   updated_at = ?
+               WHERE id = ?
+                 AND status = 'in_progress'
+                 AND file_fingerprint = ?
+                 AND require_source_check = 0
+               RETURNING ${RESTORE_SESSION_COLUMNS}`,
+            )
+            .bind(input.now_iso, existing.id, input.file_fingerprint),
+        ]);
+        const upgradedRow = upgradeRes?.results[0];
+        if (upgradedRow) {
+          existing = mapRestoreSessionRow(upgradedRow);
+        }
       }
       return {
         session: existing,

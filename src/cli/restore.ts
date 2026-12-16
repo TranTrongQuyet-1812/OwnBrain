@@ -11,6 +11,7 @@ import {
   computeSnapshotFingerprint,
   getRestoreStatusTool,
   prepareRestorePlan,
+  RestoreConflictError,
   RestoreFileInvalidError,
   runRestoreFlow,
   startRestoreTool,
@@ -463,6 +464,38 @@ export async function runRestoreCommand(
           })}\n`,
         );
         return 0;
+      }
+
+      // If source verification is introduced for the first time at `finalize`, persist
+      // `require_source_check = true` on the active session BEFORE contacting the source so
+      // a subsequent omitted-source finalize cannot unlock the store after drift/unreachability.
+      if (!session.require_source_check) {
+        const upgraded = await target.transport.startOrResume({
+          file_fingerprint: session.file_fingerprint,
+          batch_size: session.batch_size,
+          max_batch_bytes: session.max_batch_bytes,
+          total_items: session.total_items,
+          total_batches: session.total_batches,
+          expected_active_count: session.expected_active_count,
+          expected_links_count: session.expected_links_count,
+          expected_manifest_hash: session.expected_manifest_hash,
+          require_source_check: true,
+          source_scope_scene: session.source_scope_scene,
+          fallback_timestamp: session.started_at,
+        });
+        if (
+          !upgraded.resumed ||
+          upgraded.session.id !== session.id ||
+          !upgraded.session.require_source_check
+        ) {
+          if (!upgraded.resumed) {
+            await target.transport.abort(upgraded.session.id).catch(() => {});
+          }
+          throw new RestoreConflictError(
+            "RESTORE_SESSION_NOT_ACTIVE",
+            "Restore session state changed concurrently while persisting source verification requirement",
+          );
+        }
       }
 
       // Strictly query the persisted session scope (null = full store), NEVER an overridden CLI flag.

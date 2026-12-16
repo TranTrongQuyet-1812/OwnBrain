@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  assertRestoreScopeMatches,
   canonicalizeScene,
   DuplicateMemoryError,
   InvalidSupersedeError,
@@ -1237,17 +1238,25 @@ export class SQLiteAdapter implements StorageAdapter {
             `Another restore session (${existing.id}) is already in progress for a different file. Resume with the same file or abort that session first.`,
           );
         }
-        // Persist upgraded source-verification requirement when added on resume (never downgrade 1 -> 0).
+        // Validate against the persisted session scope (including `null` = full store)
+        // BEFORE mutating anything on the session.
+        if (input.source_scope_scene_specified) {
+          assertRestoreScopeMatches(
+            existing.source_scope_scene,
+            input.source_scope_scene,
+          );
+        }
+        // Persist upgraded source-verification requirement when added on resume/finalize
+        // (never downgrade 1 -> 0 and NEVER alter `source_scope_scene`).
         if (input.require_source_check && !existing.require_source_check) {
           txDb
             .prepare(
               `UPDATE restore_sessions
                SET require_source_check = 1,
-                   source_scope_scene = COALESCE(source_scope_scene, ?),
                    updated_at = ?
                WHERE id = ? AND status = 'in_progress' AND require_source_check = 0`,
             )
-            .run(input.source_scope_scene, input.now_iso, existing.id);
+            .run(input.now_iso, existing.id);
           const upgradedRow = txDb
             .prepare(
               `SELECT ${RESTORE_SESSION_COLUMNS} FROM restore_sessions WHERE id = ?`,

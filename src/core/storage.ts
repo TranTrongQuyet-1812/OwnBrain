@@ -286,6 +286,8 @@ export interface StartOrResumeRestoreInput {
   expected_manifest_hash: string;
   require_source_check: boolean;
   source_scope_scene: string | null;
+  /** True when the caller explicitly requested a verification scope (`null` = full store, or scene name). */
+  source_scope_scene_specified?: boolean;
   now_iso: string;
 }
 

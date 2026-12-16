@@ -825,6 +825,7 @@ export async function startRestoreTool(
     expected_manifest_hash: input.expected_manifest_hash,
     require_source_check: input.require_source_check,
     source_scope_scene: input.source_scope_scene ?? null,
+    source_scope_scene_specified: input.source_scope_scene !== undefined,
     now_iso: nowIso,
   });
 

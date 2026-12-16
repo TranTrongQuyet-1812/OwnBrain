@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  constants as fsConstants,
+  copyFileSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
-  renameSync,
   rmSync,
   unlinkSync,
 } from "node:fs";
@@ -80,10 +82,32 @@ function formatUtcStamp(date: Date): string {
   );
 }
 
-function chooseBackupPath(outDir: string, now: Date): string {
+function formatBackupCandidatePath(
+  outDir: string,
+  stamp: string,
+  suffix: number,
+): string {
+  return suffix === 0
+    ? join(outDir, `ownbrain-backup-${stamp}.db`)
+    : join(
+        outDir,
+        `ownbrain-backup-${stamp}-${String(suffix).padStart(2, "0")}.db`,
+      );
+}
+
+/**
+ * Atomically publishes `stagedPath` into `outDir` WITHOUT ever overwriting an existing
+ * file, even across concurrent calls or separate OS processes targeting the exact same
+ * second. Uses kernel-atomic `linkSync` (failing with `EEXIST` on collision) with a
+ * bounded suffix search (`0..99`, advancing strictly past existing same-second slots for
+ * OB-06), falling back to exclusive `COPYFILE_EXCL` only on filesystems without hardlinks.
+ */
+function publishStagedBackupAtomically(
+  stagedPath: string,
+  outDir: string,
+  now: Date,
+): string {
   const stamp = formatUtcStamp(now);
-  // Advance strictly past the highest existing same-second suffix so repeated backups
-  // within the same second (even with keep=1) never reuse an older slot name.
   let maxSuffix = -1;
   for (const name of readdirSync(outDir)) {
     const parsed = parseBackupFileName(name);
@@ -91,17 +115,36 @@ function chooseBackupPath(outDir: string, now: Date): string {
       maxSuffix = parsed.suffix;
     }
   }
-  if (maxSuffix < 0) {
-    return join(outDir, `ownbrain-backup-${stamp}.db`);
+
+  for (let suffix = maxSuffix + 1; suffix <= 99; suffix++) {
+    const candidatePath = formatBackupCandidatePath(outDir, stamp, suffix);
+    try {
+      linkSync(stagedPath, candidatePath);
+      return candidatePath;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") {
+        continue;
+      }
+      if (code === "EXDEV" || code === "ENOTSUP" || code === "ENOSYS") {
+        try {
+          copyFileSync(stagedPath, candidatePath, fsConstants.COPYFILE_EXCL);
+          if (process.platform !== "win32") {
+            chmodSync(candidatePath, 0o600);
+          }
+          return candidatePath;
+        } catch (copyErr) {
+          if ((copyErr as NodeJS.ErrnoException).code === "EEXIST") {
+            continue;
+          }
+          throw copyErr;
+        }
+      }
+      throw err;
+    }
   }
-  const nextSuffix = maxSuffix + 1;
-  if (nextSuffix > 99) {
-    throw new Error("Too many backups created within the same second");
-  }
-  return join(
-    outDir,
-    `ownbrain-backup-${stamp}-${String(nextSuffix).padStart(2, "0")}.db`,
-  );
+
+  throw new Error("Too many backups created within the same second");
 }
 
 const BACKUP_BUSY_MAX_ATTEMPTS = 12;
@@ -181,10 +224,12 @@ export async function createBackup(
     chmodSync(options.outDir, 0o700);
   }
 
-  const backupPath = chooseBackupPath(options.outDir, options.now ?? new Date());
+  const backupNow = options.now ?? new Date();
+  let backupPath: string;
   // Stage the snapshot inside a private 0700 temp directory on the same filesystem,
-  // verify it, tighten it to 0600, and atomically rename into place so no other local user
-  // can read the backup file at any point — even when `outDir` is `/tmp` or `0755`.
+  // verify it, tighten it to 0600, and atomically publish without overwriting any existing
+  // file so concurrent backups (even in the same second across OS processes) never clobber
+  // each other and no other local user can read the file at any point.
   const stageDir = mkdtempSync(join(options.outDir, ".ownbrain-bak-"));
   const stagedPath = join(stageDir, "snapshot.db");
   try {
@@ -229,7 +274,7 @@ export async function createBackup(
     if (process.platform !== "win32") {
       chmodSync(stagedPath, 0o600);
     }
-    renameSync(stagedPath, backupPath);
+    backupPath = publishStagedBackupAtomically(stagedPath, options.outDir, backupNow);
   } finally {
     rmSync(stageDir, { recursive: true, force: true });
   }
@@ -256,8 +301,14 @@ export async function createBackup(
   if (priorBackups.length > maxPriorToKeep) {
     const toRemove = priorBackups.slice(0, priorBackups.length - maxPriorToKeep);
     for (const fileName of toRemove) {
-      unlinkSync(join(options.outDir, fileName));
-      prunedCount++;
+      try {
+        unlinkSync(join(options.outDir, fileName));
+        prunedCount++;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw err;
+        }
+      }
     }
   }
 
