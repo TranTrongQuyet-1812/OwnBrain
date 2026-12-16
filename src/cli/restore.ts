@@ -447,10 +447,23 @@ export async function runRestoreCommand(
           io.stderr(`${messages.restoreLockedSourceRequired}\n`);
           return 2;
         }
-        const rawDone = await target.transport.complete({
-          session_id: session.id,
-          standalone: true,
-        });
+        // User omitted both `--source-*` and `--standalone`: do NOT fabricate `standalone: true`
+        // so a concurrent command adding source verification keeps the store locked.
+        let rawDone;
+        try {
+          rawDone = await target.transport.complete({
+            session_id: session.id,
+          });
+        } catch (err) {
+          if (
+            err instanceof RestoreConflictError &&
+            err.code === "RESTORE_SOURCE_CHECK_REQUIRED"
+          ) {
+            io.stderr(`${messages.restoreLockedSourceRequired}\n`);
+            return 2;
+          }
+          throw err;
+        }
         const done = assertValidRestoreCompleteResult(rawDone, {
           sessionId: session.id,
           totalItems: session.total_items,

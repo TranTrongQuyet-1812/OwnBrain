@@ -951,11 +951,31 @@ export async function completeRestoreTool(
   }
 
   const nowIso = (ctx.now ?? (() => new Date()))().toISOString();
+  const allowWhenSourceCheckRequired = Boolean(
+    input.source_verified || input.standalone,
+  );
   const completed = await ctx.adapter.completeRestoreSession(
     snap.session.id,
     nowIso,
+    { allowWhenSourceCheckRequired },
   );
   if (!completed) {
+    // Distinguish concurrent upgrade to `require_source_check = true` between
+    // `readRestoreSnapshot` and `completeRestoreSession` so callers receive the exact
+    // locked-source-required status instead of a generic conflict.
+    if (!allowWhenSourceCheckRequired) {
+      const active = await ctx.adapter.getActiveRestoreSession();
+      if (
+        active &&
+        active.session.id === snap.session.id &&
+        active.session.require_source_check
+      ) {
+        throw new RestoreConflictError(
+          "RESTORE_SOURCE_CHECK_REQUIRED",
+          "This restore session requires verifying the source store before unlocking. Re-run with source verification, explicitly pass standalone confirmation, or abort the session.",
+        );
+      }
+    }
     throw new RestoreConflictError(
       "RESTORE_SESSION_NOT_ACTIVE",
       "Restore session could not be finalized because its state changed concurrently",
@@ -1335,11 +1355,37 @@ export async function runRestoreFlow(
     };
   }
 
-  // Step 6 (standalone restore): unlock B and verify target's completion confirmation!
-  const completeRes = await target.complete({
-    session_id: session.id,
-    standalone: true,
-  });
+  // Step 6 (standalone restore): only send `standalone: true` when explicitly requested
+  // (`allowStandaloneUnlock`); if another command upgraded `require_source_check = true`
+  // concurrently, the target keeps the store locked and returns RESTORE_SOURCE_CHECK_REQUIRED.
+  let completeRes: RestoreCompleteResult;
+  try {
+    completeRes = await target.complete({
+      session_id: session.id,
+      ...(allowStandaloneUnlock ? { standalone: true } : {}),
+    });
+  } catch (err) {
+    if (
+      !allowStandaloneUnlock &&
+      err instanceof RestoreConflictError &&
+      err.code === "RESTORE_SOURCE_CHECK_REQUIRED"
+    ) {
+      return {
+        status: "locked_source_required",
+        sessionId: session.id,
+        resumed: startRes.resumed,
+        totalItems: session.total_items,
+        totalBatches: session.total_batches,
+        appliedBatches,
+        skippedBatches,
+        targetMatchesFile: true,
+        sourceMatchesFile: null,
+        expectedManifestHash: session.expected_manifest_hash,
+        targetSnapshotHash: verification.actual.snapshot_hash,
+      };
+    }
+    throw err;
+  }
   assertValidRestoreCompleteResult(completeRes, {
     sessionId: session.id,
     totalItems: session.total_items,

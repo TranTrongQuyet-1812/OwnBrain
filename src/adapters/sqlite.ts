@@ -1502,8 +1502,10 @@ export class SQLiteAdapter implements StorageAdapter {
   async completeRestoreSession(
     sessionId: string,
     finishedAt: string,
+    options?: { allowWhenSourceCheckRequired?: boolean },
   ): Promise<boolean> {
     const db = this.requireDb();
+    const allowFlag = options?.allowWhenSourceCheckRequired ? 1 : 0;
     return this.runImmediateTxWithBusyRetry(db, (txDb) => {
       const info = txDb
         .prepare(
@@ -1512,9 +1514,10 @@ export class SQLiteAdapter implements StorageAdapter {
            WHERE id = ?
              AND status = 'in_progress'
              AND next_batch_index = total_batches
-             AND (SELECT COUNT(*) FROM memories) = total_items`,
+             AND (SELECT COUNT(*) FROM memories) = total_items
+             AND (? = 1 OR require_source_check = 0)`,
         )
-        .run(finishedAt, finishedAt, sessionId);
+        .run(finishedAt, finishedAt, sessionId, allowFlag);
       return Number(info.changes) > 0;
     });
   }

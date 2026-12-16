@@ -1,15 +1,19 @@
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   constants as fsConstants,
   copyFileSync,
   existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   rmSync,
+  statSync,
   unlinkSync,
+  writeSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -148,6 +152,76 @@ function publishStagedBackupAtomically(
 }
 
 const BACKUP_BUSY_MAX_ATTEMPTS = 12;
+const BACKUP_LOCK_FILE_NAME = ".ownbrain-bak-publish.lock";
+const BACKUP_LOCK_TIMEOUT_MS = 15_000;
+const BACKUP_LOCK_STALE_MS = 60_000;
+
+/**
+ * Coordinates the short `[publish -> rotate]` critical section per output directory
+ * across both same-process async calls and independent OS processes via an OS-atomic
+ * `O_CREAT | O_EXCL` lock file (`openSync(..., "wx")`). Heavy snapshot work (`VACUUM INTO`,
+ * integrity checks) stays outside the lock.
+ */
+async function withBackupPublishLock<T>(
+  outDir: string,
+  fn: () => T,
+): Promise<T> {
+  const lockPath = join(outDir, BACKUP_LOCK_FILE_NAME);
+  const deadline = Date.now() + BACKUP_LOCK_TIMEOUT_MS;
+  let acquired = false;
+
+  while (!acquired) {
+    try {
+      const fd = openSync(lockPath, "wx", 0o600);
+      try {
+        writeSync(
+          fd,
+          JSON.stringify({ pid: process.pid, createdAtMs: Date.now() }),
+          null,
+          "utf8",
+        );
+      } finally {
+        closeSync(fd);
+      }
+      acquired = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") {
+        throw err;
+      }
+      // Recover from an abandoned lock file left by a crashed process.
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > BACKUP_LOCK_STALE_MS) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // Lock was released concurrently; retry immediately.
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `Timed out waiting for backup directory lock in ${outDir}`,
+        );
+      }
+      const delayMs = 15 + Math.floor(Math.random() * 25);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      unlinkSync(lockPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        // Ignore transient cleanup failure; stale-lock check handles recovery.
+      }
+    }
+  }
+}
 
 function isSqliteBusyError(err: unknown): boolean {
   if (!(err instanceof Error)) {
@@ -226,10 +300,11 @@ export async function createBackup(
 
   const backupNow = options.now ?? new Date();
   let backupPath: string;
+  let prunedCount = 0;
   // Stage the snapshot inside a private 0700 temp directory on the same filesystem,
-  // verify it, tighten it to 0600, and atomically publish without overwriting any existing
-  // file so concurrent backups (even in the same second across OS processes) never clobber
-  // each other and no other local user can read the file at any point.
+  // verify it, tighten it to 0600, and coordinate `[publish -> rotate]` per output
+  // directory so concurrent backups (same store or different stores, same or different OS
+  // processes) never clobber each other's files or mutually delete every valid backup.
   const stageDir = mkdtempSync(join(options.outDir, ".ownbrain-bak-"));
   const stagedPath = join(stageDir, "snapshot.db");
   try {
@@ -274,42 +349,58 @@ export async function createBackup(
     if (process.platform !== "win32") {
       chmodSync(stagedPath, 0o600);
     }
-    backupPath = publishStagedBackupAtomically(stagedPath, options.outDir, backupNow);
-  } finally {
-    rmSync(stageDir, { recursive: true, force: true });
-  }
 
-  // Rotate oldest prior OwnBrain backups belonging to the SAME source DB lineage only;
-  // NEVER prune the backup just created (even if the clock stepped backwards), NEVER prune
-  // the source DB file itself, and NEVER prune backups belonging to another DB sharing `outDir`.
-  const createdFileName = basename(backupPath);
-  const priorBackups = readdirSync(options.outDir)
-    .filter((name) => {
-      if (!BACKUP_FILE_PATTERN.test(name) || name === createdFileName) {
-        return false;
-      }
-      const candidatePath = join(options.outDir, name);
-      if (areSameFilePath(candidatePath, options.dbPath)) {
-        return false;
-      }
-      return readBackupSourceTagSafe(candidatePath) === sourceTag;
-    })
-    .sort(compareBackupFileNames);
+    const published = await withBackupPublishLock(options.outDir, () => {
+      // Publish atomically without overwriting; throws before rotation if suffix slots are exhausted.
+      const publishedPath = publishStagedBackupAtomically(
+        stagedPath,
+        options.outDir,
+        backupNow,
+      );
 
-  const maxPriorToKeep = keep - 1;
-  let prunedCount = 0;
-  if (priorBackups.length > maxPriorToKeep) {
-    const toRemove = priorBackups.slice(0, priorBackups.length - maxPriorToKeep);
-    for (const fileName of toRemove) {
-      try {
-        unlinkSync(join(options.outDir, fileName));
-        prunedCount++;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-          throw err;
+      // Rotate oldest prior OwnBrain backups belonging to the SAME source DB lineage only;
+      // NEVER prune the backup just created (even if the clock stepped backwards), NEVER prune
+      // the source DB file itself, and NEVER prune backups belonging to another DB sharing `outDir`.
+      const createdFileName = basename(publishedPath);
+      const priorBackups = readdirSync(options.outDir)
+        .filter((name) => {
+          if (!BACKUP_FILE_PATTERN.test(name) || name === createdFileName) {
+            return false;
+          }
+          const candidatePath = join(options.outDir, name);
+          if (areSameFilePath(candidatePath, options.dbPath)) {
+            return false;
+          }
+          return readBackupSourceTagSafe(candidatePath) === sourceTag;
+        })
+        .sort(compareBackupFileNames);
+
+      const maxPriorToKeep = keep - 1;
+      let removed = 0;
+      if (priorBackups.length > maxPriorToKeep) {
+        const toRemove = priorBackups.slice(
+          0,
+          priorBackups.length - maxPriorToKeep,
+        );
+        for (const fileName of toRemove) {
+          try {
+            unlinkSync(join(options.outDir, fileName));
+            removed++;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+              throw err;
+            }
+          }
         }
       }
-    }
+
+      return { publishedPath, removed };
+    });
+
+    backupPath = published.publishedPath;
+    prunedCount = published.removed;
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
   }
 
   return { backupPath, keep, prunedCount };

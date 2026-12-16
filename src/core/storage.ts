@@ -454,11 +454,13 @@ export interface StorageAdapter {
   readRestoreSnapshot(sessionId: string): Promise<RestoreSnapshotResult | null>;
   /**
    * Atomically completes and unlocks an active restore session ONLY when
-   * `next_batch_index = total_batches` and `COUNT(*) FROM memories = total_items`.
+   * `next_batch_index = total_batches`, `COUNT(*) FROM memories = total_items`, AND
+   * either `require_source_check = 0` or `options.allowWhenSourceCheckRequired === true`.
    */
   completeRestoreSession(
     sessionId: string,
     finishedAt: string,
+    options?: { allowWhenSourceCheckRequired?: boolean },
   ): Promise<boolean>;
   /**
    * Atomically deletes partial memories belonging to `sessionId` and marks `sessionId`

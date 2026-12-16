@@ -1556,7 +1556,9 @@ export class D1Adapter implements StorageAdapter {
   async completeRestoreSession(
     sessionId: string,
     finishedAt: string,
+    options?: { allowWhenSourceCheckRequired?: boolean },
   ): Promise<boolean> {
+    const allowFlag = options?.allowWhenSourceCheckRequired ? 1 : 0;
     const res = await this.db
       .prepare(
         `UPDATE restore_sessions
@@ -1565,9 +1567,10 @@ export class D1Adapter implements StorageAdapter {
            AND status = 'in_progress'
            AND next_batch_index = total_batches
            AND (SELECT COUNT(*) FROM memories) = total_items
+           AND (? = 1 OR require_source_check = 0)
          RETURNING id`,
       )
-      .bind(finishedAt, finishedAt, sessionId)
+      .bind(finishedAt, finishedAt, sessionId, allowFlag)
       .all<SqlRow>();
     return res.results.length > 0;
   }

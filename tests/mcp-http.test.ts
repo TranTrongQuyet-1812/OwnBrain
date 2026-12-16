@@ -412,8 +412,8 @@ describe("MCP Streamable HTTP app (auth, scope, origin, rate-limit, size limit, 
       startOrResumeRestoreSession: (input) => adapter.startOrResumeRestoreSession(input),
       applyRestoreChunk: (input) => adapter.applyRestoreChunk(input),
       readRestoreSnapshot: (sessionId) => adapter.readRestoreSnapshot(sessionId),
-      completeRestoreSession: (sessionId, finishedAt) =>
-        adapter.completeRestoreSession(sessionId, finishedAt),
+      completeRestoreSession: (sessionId, finishedAt, options) =>
+        adapter.completeRestoreSession(sessionId, finishedAt, options),
       abortRestoreSession: (sessionId, finishedAt) =>
         adapter.abortRestoreSession(sessionId, finishedAt),
       readMergeLookupSnapshot: (input) => adapter.readMergeLookupSnapshot(input),
