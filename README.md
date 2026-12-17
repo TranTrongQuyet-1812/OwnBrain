@@ -63,23 +63,9 @@ git clone https://github.com/TranTrongQuyet-1812/OwnBrain.git
 cd OwnBrain
 npm install
 npm run build
-# (Optional) Reclaim ~350 MB after building if you only run locally:
+# (Optional) Reclaim ~350 MB after building if you only run locally (leaves ~27 MB in node_modules):
 # npm prune --omit=dev
 ```
-
-<details>
-<summary><strong>Slim local-only install</strong> (skips <code>wrangler</code> and <code>vitest</code> — ~61 MB peak download, ~27 MB final <code>node_modules</code>)</summary>
-
-```bash
-git clone https://github.com/TranTrongQuyet-1812/OwnBrain.git
-cd OwnBrain
-npm install --omit=dev
-npm install --prefix .build-tools typescript @types/node
-node .build-tools/node_modules/typescript/bin/tsc -p tsconfig.build.json --typeRoots .build-tools/node_modules/@types
-rm -rf .build-tools
-```
-
-</details>
 
 *(Optional)* If you want to run `ownbrain` from any folder instead of `node dist/cli/index.js`:
 
@@ -162,24 +148,17 @@ Only set this up if you want your laptop, desktop, work PC, or phone to share th
    - MCP endpoint: `http://127.0.0.1:3777/mcp`
    - Web Dashboard: `http://127.0.0.1:3777/` (sign in with your device token to browse/edit memories, export/import, or issue 2h/4h temporary tokens for shared PCs)
 
-3. **Create a scoped temporary token for a shared/school/work PC** (never reuse your `admin` token there):
+3. **Create a scoped temporary token for a shared/school/work PC** (never reuse your `admin` token there — works on PowerShell, CMD, macOS, and Linux):
    ```bash
-   node dist/cli/index.js token create \
-     --name "school-lab-pc" \
-     --scenes "School,General" \
-     --permissions read_write \
-     --expires 4h
+   node dist/cli/index.js token create --name "school-lab-pc" --scenes "School,General" --permissions read_write --expires 4h
    ```
+   Inspect active tokens with `node dist/cli/index.js token list` and revoke immediately when done with `node dist/cli/index.js token revoke <token-id>` (or manage them in the Web Dashboard's **Tokens** tab).
 
-4. **Generate HTTP client config** (run from inside your `ownbrain` folder):
+4. **Connect any AI client over HTTP** (secondary machines do **not** need Node.js or OwnBrain installed — just paste the generated JSON snippet into their AI client config):
    ```bash
-   node dist/cli/index.js init-client \
-     --client claude-code \
-     --mode http \
-     --url "https://your-ownbrain-url/mcp" \
-     --dir /path/to/your-project
+   node dist/cli/index.js init-client --client claude-code --mode http --url "https://your-ownbrain-url/mcp" --dir /path/to/your-project
    ```
-   Replace `<YOUR_OWNBRAIN_TOKEN>` with your token. **Never commit `.mcp.json` (or any client config containing a real token) to git.**
+   Replace `<YOUR_OWNBRAIN_TOKEN>` with that machine's token. **Never commit `.mcp.json` (or any client config containing a real token) to git.**
 
 ### Step B: Pick a remote hosting option
 
@@ -208,14 +187,9 @@ If you expose OwnBrain on a custom domain (via Cloudflare Tunnel or a Cloudflare
 3. Go to **Access → Applications → Add an application → Self-hosted** for your hostname (e.g. `brain.example.com`):
    - Add a **Service Auth** policy allowing your Service Token (for MCP clients).
    - Add an **Allow** policy with your own email + OTP/passkey (for opening the Web Dashboard in a browser).
-4. Generate an MCP config pre-filled with all **3 required HTTP headers** using `--cf-access` (run from inside your `ownbrain` folder):
+4. Generate an MCP config pre-filled with all **3 required HTTP headers** using `--cf-access` (single-line command for PowerShell, CMD, macOS, and Linux):
    ```bash
-   node dist/cli/index.js init-client \
-     --client claude-code \
-     --mode http \
-     --url "https://brain.example.com/mcp" \
-     --cf-access \
-     --dir /path/to/your-project
+   node dist/cli/index.js init-client --client claude-code --mode http --url "https://brain.example.com/mcp" --cf-access --dir /path/to/your-project
    ```
    This produces the 3 headers automatically (example for Claude Code / Cursor):
    ```json

@@ -63,23 +63,9 @@ git clone https://github.com/TranTrongQuyet-1812/OwnBrain.git
 cd OwnBrain
 npm install
 npm run build
-# (Tùy chọn) Giải phóng ~350 MB sau khi build nếu bạn chỉ chạy cục bộ:
+# (Tùy chọn) Giải phóng ~350 MB sau khi build nếu bạn chỉ chạy cục bộ (node_modules còn ~27 MB):
 # npm prune --omit=dev
 ```
-
-<details>
-<summary><strong>Cài gọn chỉ chạy cục bộ</strong> (bỏ qua <code>wrangler</code> và <code>vitest</code> — tải tổng ~61 MB, sau khi dọn chỉ còn ~27 MB trong <code>node_modules</code>)</summary>
-
-```bash
-git clone https://github.com/TranTrongQuyet-1812/OwnBrain.git
-cd OwnBrain
-npm install --omit=dev
-npm install --prefix .build-tools typescript @types/node
-node .build-tools/node_modules/typescript/bin/tsc -p tsconfig.build.json --typeRoots .build-tools/node_modules/@types
-rm -rf .build-tools
-```
-
-</details>
 
 *(Tùy chọn)* Nếu muốn gõ lệnh `ownbrain` ở bất kỳ thư mục nào thay vì `node dist/cli/index.js`:
 
@@ -162,22 +148,15 @@ Chỉ cần làm phần này nếu bạn muốn máy ở nhà, máy công ty, m�
    - Endpoint MCP: `http://127.0.0.1:3777/mcp`
    - Web Dashboard: `http://127.0.0.1:3777/` (đăng nhập bằng token để xem/sửa/xóa ký ức, xuất/nhập file, hoặc tạo nhanh token tạm 2h/4h ngay trên điện thoại).
 
-3. **Tạo token tạm giới hạn `scene` cho máy chung / máy trường** (tuyệt đối không dùng token `admin` ở máy chung):
+3. **Tạo token tạm giới hạn `scene` cho máy chung / máy trường** (tuyệt đối không dùng token `admin` ở máy chung — lệnh 1 dòng chạy được trên cả PowerShell, CMD, macOS và Linux):
    ```bash
-   node dist/cli/index.js token create \
-     --name "may-truong" \
-     --scenes "School,General" \
-     --permissions read_write \
-     --expires 4h
+   node dist/cli/index.js token create --name "may-truong" --scenes "School,General" --permissions read_write --expires 4h
    ```
+   Xem danh sách token bằng `node dist/cli/index.js token list` và thu hồi ngay khi dùng xong bằng `node dist/cli/index.js token revoke <token-id>` (hoặc quản lý trực tiếp trong tab **Token** của Web Dashboard).
 
-4. **Sinh cấu hình MCP qua HTTP** (chạy trong thư mục `ownbrain`):
+4. **Nối nhiều máy / AI client qua HTTP** (máy phụ **không cần** cài Node.js hay OwnBrain — chỉ cần dán khối JSON cấu hình kèm token riêng của máy đó vào AI client):
    ```bash
-   node dist/cli/index.js init-client \
-     --client claude-code \
-     --mode http \
-     --url "https://dia-chi-ownbrain-cua-ban/mcp" \
-     --dir /duong/dan/du-an-cua-ban
+   node dist/cli/index.js init-client --client claude-code --mode http --url "https://dia-chi-ownbrain-cua-ban/mcp" --dir /duong/dan/du-an-cua-ban
    ```
    Thay `<YOUR_OWNBRAIN_TOKEN>` bằng token vừa tạo. **Tuyệt đối không commit `.mcp.json` (hay file cấu hình có chứa token thật) lên git.**
 
@@ -208,14 +187,9 @@ Khi mở OwnBrain qua tên miền riêng (Cloudflare Tunnel hoặc Worker có cu
 3. Vào **Access → Applications → Add an application → Self-hosted** cho tên miền của bạn (ví dụ `brain.example.com`):
    - Tạo chính sách **Service Auth** cho phép Service Token vừa tạo (dành cho AI client MCP).
    - Tạo chính sách **Allow** theo email của bạn (OTP / passkey) để bạn mở Web Dashboard trên trình duyệt máy tính và điện thoại.
-4. Dùng cờ `--cf-access` để `init-client` sinh sẵn đủ **3 header bắt buộc** (chạy trong thư mục `ownbrain`):
+4. Dùng cờ `--cf-access` để `init-client` sinh sẵn đủ **3 header bắt buộc** (lệnh 1 dòng chạy được trên cả PowerShell, CMD, macOS và Linux):
    ```bash
-   node dist/cli/index.js init-client \
-     --client claude-code \
-     --mode http \
-     --url "https://brain.example.com/mcp" \
-     --cf-access \
-     --dir /duong/dan/du-an-cua-ban
+   node dist/cli/index.js init-client --client claude-code --mode http --url "https://brain.example.com/mcp" --cf-access --dir /duong/dan/du-an-cua-ban
    ```
    File cấu hình sinh ra sẽ có đủ 3 header (ví dụ với Claude Code / Cursor):
    ```json
