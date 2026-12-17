@@ -13,6 +13,7 @@
   </p>
 
   <p>
+    <a href="https://www.npmjs.com/package/ownbrain"><img src="https://img.shields.io/npm/v/ownbrain?style=flat-square&color=e5c683&labelColor=141917" alt="npm version" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-141917?style=flat-square&labelColor=1e2623" alt="MIT License" /></a>
     <img src="https://img.shields.io/badge/node-%3E%3D22.16-141917?style=flat-square&labelColor=1e2623" alt="Node.js >= 22.16" />
     <img src="https://img.shields.io/badge/TypeScript-strict-141917?style=flat-square&labelColor=1e2623" alt="TypeScript" />
@@ -56,7 +57,15 @@ This is the recommended starting point. Your memories stay in a single SQLite fi
 
 - **Node.js 22.16.0+** (22.x) or **24.0.0+** (with built-in `node:sqlite` FTS5 — Node 22.14.0 is too old).
 
-### 1. Clone and build
+### 1. Install
+
+**Fastest (via npm — installs the `ownbrain` CLI globally):**
+
+```bash
+npm install -g ownbrain
+```
+
+**Or clone and build from source** (recommended if you plan to build Docker images or deploy Cloudflare Workers):
 
 ```bash
 git clone https://github.com/TranTrongQuyet-1812/OwnBrain.git

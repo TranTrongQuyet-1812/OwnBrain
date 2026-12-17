@@ -13,6 +13,7 @@
   </p>
 
   <p>
+    <a href="https://www.npmjs.com/package/ownbrain"><img src="https://img.shields.io/npm/v/ownbrain?style=flat-square&color=e5c683&labelColor=141917" alt="Phiên bản npm" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-141917?style=flat-square&labelColor=1e2623" alt="Giấy phép MIT" /></a>
     <img src="https://img.shields.io/badge/node-%3E%3D22.16-141917?style=flat-square&labelColor=1e2623" alt="Node.js >= 22.16" />
     <img src="https://img.shields.io/badge/TypeScript-strict-141917?style=flat-square&labelColor=1e2623" alt="TypeScript" />
@@ -56,7 +57,15 @@
 
 - **Node.js 22.16.0+** (nhánh 22.x) hoặc **24.0.0+** (có sẵn `node:sqlite` FTS5 — bản Node 22.14.0 không đủ).
 
-### 1. Tải mã nguồn và build
+### 1. Cài đặt
+
+**Nhanh nhất (qua npm — cài sẵn lệnh `ownbrain` toàn cục):**
+
+```bash
+npm install -g ownbrain
+```
+
+**Hoặc tải mã nguồn và tự build** (nên dùng nếu bạn muốn build Docker hoặc deploy Cloudflare Workers):
 
 ```bash
 git clone https://github.com/TranTrongQuyet-1812/OwnBrain.git
