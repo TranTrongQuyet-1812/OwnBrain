@@ -48,9 +48,16 @@ function publishStagedExportAtomically(
     return;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    if (code === "EXDEV" || code === "ENOTSUP" || code === "ENOSYS") {
-      // Filesystems without hard-link support (e.g. some shared/network mounts) fall back to
-      // exclusive copy (`COPYFILE_EXCL`) so pre-existing output files are still never overwritten.
+    if (
+      code === "EXDEV" ||
+      code === "ENOTSUP" ||
+      code === "ENOSYS" ||
+      code === "EOPNOTSUPP" ||
+      code === "EPERM"
+    ) {
+      // Filesystems without hard-link support (e.g. macOS/BSD EOPNOTSUPP, Linux FAT32/exFAT EPERM,
+      // or cross-device/network mounts) fall back to exclusive copy (`COPYFILE_EXCL`) so
+      // pre-existing output files are still never overwritten.
       copyFileSync(stagedPath, outPath, fsConstants.COPYFILE_EXCL);
       if (process.platform !== "win32") {
         chmodSync(outPath, 0o600);

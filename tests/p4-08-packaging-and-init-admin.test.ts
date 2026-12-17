@@ -70,16 +70,21 @@ describe("P4-08 — Packaging allowlist, AI guide sync, export hard-link fallbac
     expect(pkg.private).toBe(true);
     expect(Array.isArray(pkg.files)).toBe(true);
     for (const required of [
-      "dist/",
+      "dist/**/*.js",
+      "dist/**/*.d.ts",
+      "dist/**/*.js.map",
       "skills/ownbrain/SKILL.md",
       "OWNBRAIN_PROTOCOL.md",
       "README.md",
       "README.vi.md",
       "LICENSE",
-      "migrations/",
-      "deploy/",
+      "migrations/*.sql",
+      "deploy/BACKUP_AND_RESTORE.md",
+      "deploy/CLOUDFLARE_WORKERS.md",
+      "deploy/VPS_DEPLOYMENT.md",
+      "deploy/tailscale-serve.json",
       "scripts/backup.sh",
-      "assets/",
+      "assets/*.png",
       ".env.example",
     ]) {
       expect(pkg.files).toContain(required);
@@ -100,14 +105,21 @@ describe("P4-08 — Packaging allowlist, AI guide sync, export hard-link fallbac
 
     const dockerignore = readRepo(".dockerignore");
     for (const pattern of [
-      "*.sqlite",
-      "*.sqlite-wal",
-      "*.sqlite-shm",
-      "ownbrain-export-*.json",
-      "ownbrain-export-*.md",
-      "ownbrain-export-*.csv",
-      "ownbrain-backup-*.db",
-      "live_persona.md",
+      "**/.env",
+      "**/.env.*",
+      "!.env.example",
+      "**/*.db",
+      "**/*.db-wal",
+      "**/*.db-shm",
+      "**/*.sqlite*",
+      "**/*.sqlite3*",
+      "**/live_persona.md",
+      "**/memory_export.*",
+      "**/ownbrain-export-*.json",
+      "**/ownbrain-export-*.md",
+      "**/ownbrain-export-*.csv",
+      "**/ownbrain-backup-*.db",
+      "**/*.log",
       ".wrangler",
       "docs-internal",
       "scratchpad",
@@ -116,8 +128,10 @@ describe("P4-08 — Packaging allowlist, AI guide sync, export hard-link fallbac
     }
 
     // Isolated synthetic tree in TEMP + isolated tsc build + decoy personal/internal files
+    // (including decoys planted INSIDE allowlisted directories + root `.gitignore`)
     const packDir = makeTempDir("ownbrain-p408-pack-");
     for (const rel of [
+      ".gitignore",
       "package.json",
       "LICENSE",
       "README.md",
@@ -137,7 +151,7 @@ describe("P4-08 — Packaging allowlist, AI guide sync, export hard-link fallbac
       { cwd: ROOT, stdio: "pipe" },
     );
 
-    // Plant realistic decoy files across root & nested dirs (exports, backups, WAL/SHM, Docs, tests, .env)
+    // Plant realistic decoy files across root, nested dirs, AND inside allowlisted directories
     const decoyFiles = [
       "ownbrain-export-2026-12-17.json",
       "ownbrain-export-2026-12-17.md",
@@ -163,6 +177,12 @@ describe("P4-08 — Packaging allowlist, AI guide sync, export hard-link fallbac
       ".agents/rules/ownbrain.md",
       "sub/ownbrain-export-2026-12-17.json",
       "sub/brain.db-wal",
+      "deploy/ownbrain-export-2026-12-17.json",
+      "deploy/ownbrain-export-2026-12-17.md",
+      "assets/brain.db-wal",
+      "migrations/.env",
+      "dist/ownbrain-export-2026-12-17.json",
+      "dist/brain.db",
     ];
     for (const decoy of decoyFiles) {
       const full = join(packDir, decoy);
@@ -195,6 +215,10 @@ describe("P4-08 — Packaging allowlist, AI guide sync, export hard-link fallbac
     expect(packedPaths).toContain("README.vi.md");
     expect(packedPaths).toContain("LICENSE");
     expect(packedPaths).toContain("migrations/0001_initial.sql");
+    expect(packedPaths).toContain("deploy/VPS_DEPLOYMENT.md");
+    expect(packedPaths).toContain("deploy/tailscale-serve.json");
+    expect(packedPaths).toContain("assets/logo.png");
+    expect(packedPaths).toContain(".env.example");
 
     // Must NEVER contain ANY planted decoy, test, internal doc, or SQLite/export/backup artifact
     for (const decoy of decoyFiles) {
@@ -351,31 +375,33 @@ describe("P4-08 — Packaging allowlist, AI guide sync, export hard-link fallbac
       };
     };
 
-    // Case 3a: ENOTSUP on linkSync -> falls back cleanly via COPYFILE_EXCL & writes verified JSON
-    const outFallback = join(workDir, "fallback-out.json");
-    const resFallback = runProbe({
-      dbPath,
-      outPath: outFallback,
-      failLinkCode: "ENOTSUP",
-    });
-    expect(resFallback.code, resFallback.stderr).toBe(0);
-    expect(existsSync(outFallback)).toBe(true);
-    const parsedOut = JSON.parse(readFileSync(outFallback, "utf8")) as {
-      memories: Array<{ content: string }>;
-    };
-    expect(parsedOut.memories.map((m) => m.content)).toContain(
-      "P4-08 export hardlink fallback test item",
-    );
-    expect(readdirSync(workDir).some((n) => n.startsWith(".ownbrain-exp-"))).toBe(
-      false,
-    );
+    // Case 3a: ENOTSUP, EXDEV, EOPNOTSUPP (macOS/BSD), EPERM (Linux FAT32/exFAT) -> fall back cleanly via COPYFILE_EXCL & write verified JSON
+    for (const errCode of ["ENOTSUP", "EXDEV", "EOPNOTSUPP", "EPERM"] as const) {
+      const outFallback = join(workDir, `fallback-${errCode}.json`);
+      const resFallback = runProbe({
+        dbPath,
+        outPath: outFallback,
+        failLinkCode: errCode,
+      });
+      expect(resFallback.code, `${errCode}: ${resFallback.stderr}`).toBe(0);
+      expect(existsSync(outFallback)).toBe(true);
+      const parsedOut = JSON.parse(readFileSync(outFallback, "utf8")) as {
+        memories: Array<{ content: string }>;
+      };
+      expect(parsedOut.memories.map((m) => m.content)).toContain(
+        "P4-08 export hardlink fallback test item",
+      );
+      expect(readdirSync(workDir).some((n) => n.startsWith(".ownbrain-exp-"))).toBe(
+        false,
+      );
+    }
 
-    // Case 3b: EXDEV + concurrent existing destination -> COPYFILE_EXCL refuses overwrite cleanly!
+    // Case 3b: EPERM/EXDEV + concurrent existing destination -> COPYFILE_EXCL refuses overwrite cleanly!
     const outCollision = join(workDir, "collision-out.json");
     const resCollision = runProbe({
       dbPath,
       outPath: outCollision,
-      failLinkCode: "EXDEV",
+      failLinkCode: "EPERM",
       createExistingBeforePublish: true,
     });
     expect(resCollision.code).toBe(1);
