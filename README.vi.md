@@ -9,7 +9,7 @@
 
   <p>
     <strong>Bộ nhớ dài hạn tự lưu trữ, ưu tiên cục bộ cho các AI agent lập trình.</strong><br />
-    Hỗ trợ <strong>Claude Code</strong>, <strong>Antigravity</strong>, <strong>Cursor</strong> và mọi MCP client — lưu gọn trong SQLite trên máy bạn hoặc Cloudflare D1.
+    Hỗ trợ <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Antigravity</strong>, <strong>Cursor</strong>, <strong>Windsurf</strong>, <strong>Qoder</strong>, <strong>VS Code Copilot</strong>, <strong>Cline</strong> và mọi MCP client — lưu gọn trong SQLite trên máy bạn hoặc Cloudflare D1.
   </p>
 
   <p>
@@ -103,6 +103,21 @@ node dist/cli/index.js init-client --client all --install-rules --dir /duong/dan
 ```
 
 > Thêm `--db /duong/dan/brain.db` nếu muốn đặt file SQLite ở vị trí riêng.
+
+#### Các AI client hỗ trợ MCP khác (Codex, Windsurf, Qoder, Cline, Roo Code, VS Code Copilot, Claude Desktop, Zed...)
+
+Mọi công cụ hỗ trợ chuẩn MCP `stdio` đều cắm trực tiếp được — chỉ cần thêm khối cấu hình chuẩn này (nếu cài từ mã nguồn thay vì `npm install -g ownbrain`, đổi `"command"` thành `"node"` và `"args"` thành `["/duong/dan/OwnBrain/dist/cli/index.js", "stdio"]`):
+
+```json
+{
+  "mcpServers": {
+    "ownbrain": {
+      "command": "ownbrain",
+      "args": ["stdio"]
+    }
+  }
+}
+```
 
 #### Cài toàn cục cho mọi dự án (`--global`)
 

@@ -9,7 +9,7 @@
 
   <p>
     <strong>Self-hosted, local-first long-term memory for AI coding agents.</strong><br />
-    Works with <strong>Claude Code</strong>, <strong>Antigravity</strong>, <strong>Cursor</strong>, and any MCP client — stored in your own SQLite or Cloudflare D1 database.
+    Works with <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Antigravity</strong>, <strong>Cursor</strong>, <strong>Windsurf</strong>, <strong>Qoder</strong>, <strong>VS Code Copilot</strong>, <strong>Cline</strong>, and any MCP client — stored in your own SQLite or Cloudflare D1 database.
   </p>
 
   <p>
@@ -103,6 +103,21 @@ node dist/cli/index.js init-client --client all --install-rules --dir /path/to/y
 ```
 
 > Use `--db /path/to/brain.db` if you want to store your SQLite file in a custom location.
+
+#### Other MCP clients (Codex, Windsurf, Qoder, Cline, Roo Code, VS Code Copilot, Claude Desktop, Zed...)
+
+Any client that supports standard MCP `stdio` works out of the box — add this single entry to your client's MCP config (if built from source instead of `npm install -g ownbrain`, set `"command": "node"` and `"args": ["/path/to/OwnBrain/dist/cli/index.js", "stdio"]`):
+
+```json
+{
+  "mcpServers": {
+    "ownbrain": {
+      "command": "ownbrain",
+      "args": ["stdio"]
+    }
+  }
+}
+```
 
 #### Installing globally across all projects (`--global`)
 
