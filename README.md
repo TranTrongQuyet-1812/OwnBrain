@@ -149,9 +149,11 @@ Only set this up if you want your laptop, desktop, work PC, or phone to share th
 
 1. **Create your first admin token** (OwnBrain never creates a default password):
    ```bash
-   node dist/cli/index.js token create --name "home-admin" --scenes "*" --permissions admin
+   node dist/cli/index.js init-admin
+   # Or specify a custom device name / optional expiry:
+   # node dist/cli/index.js token create --name "home-admin" --scenes "*" --permissions admin
    ```
-   Copy the `ob_...` token shown once — it is hashed with SHA-256 and never shown again.
+   Copy the `ob_...` token shown once — it is hashed with SHA-256 and never shown again. (`init-admin` creates a permanent admin token named `"admin"` and refuses if an active admin already exists.)
 
 2. **Start the server:**
    ```bash
@@ -185,7 +187,9 @@ Only set this up if you want your laptop, desktop, work PC, or phone to share th
   Uses `docker-compose.tailscale.yml`. See [deploy/VPS_DEPLOYMENT.md](deploy/VPS_DEPLOYMENT.md).
 - **Option 2 — VPS + Cloudflare Tunnel (Public HTTPS, zero open firewall ports):**
   Uses `docker-compose.tunnel.yml` with `OWNBRAIN_PUBLIC=true` and `OWNBRAIN_PUBLIC_URL=https://<your-hostname>`. See [deploy/VPS_DEPLOYMENT.md](deploy/VPS_DEPLOYMENT.md).
-- **Option 3 — Cloudflare Workers + D1 (Serverless, no VPS to maintain):**
+- **Option 3 — Single Container behind Dokploy / Reverse Proxy / Cloudflare Tunnel:**
+  Deploy the `Dockerfile` directly (CLI symlinked to `/usr/local/bin/ownbrain`), mount `/data`, set `OWNBRAIN_HOST=0.0.0.0`, `OWNBRAIN_PUBLIC=true`, `OWNBRAIN_PUBLIC_URL=https://<your-hostname>`, then run `ownbrain init-admin`, `ownbrain token list`, and `ownbrain token revoke <token-id>` inside the container/Dokploy Terminal. See [deploy/VPS_DEPLOYMENT.md](deploy/VPS_DEPLOYMENT.md).
+- **Option 4 — Cloudflare Workers + D1 (Serverless, no VPS to maintain):**
   Uses `wrangler.toml` and `migrations/`. See [deploy/CLOUDFLARE_WORKERS.md](deploy/CLOUDFLARE_WORKERS.md).
 
 ---
@@ -346,6 +350,7 @@ node dist/cli/index.js stdio [--db <path>]
 node dist/cli/index.js start [--host <host>] [--port <port>] [--public-url <https-url>]
 
 # Manage device tokens
+node dist/cli/index.js init-admin [--name <name>] [--expires <4h|7d|ISO>] [--db <path>]
 node dist/cli/index.js token create --name <name> --scenes <s1,s2> --permissions <read|read_write|admin> [--expires <4h|7d|ISO>] [--sql]
 node dist/cli/index.js token list
 node dist/cli/index.js token revoke <token-id>
@@ -356,7 +361,7 @@ node dist/cli/index.js init-client --client <antigravity|claude-code|cursor|all>
 # Create a WAL-safe SQLite backup (keeps newest 14 snapshots by default)
 node dist/cli/index.js backup [--db <path>] [--out <dir>] [--keep 14]
 
-# Portable JSON export (read-only SQLite or remote HTTP/D1, never overwrites existing files)
+# Portable JSON export (read-only SQLite or remote HTTP/D1, never overwrites existing files; store --out on a writable local filesystem)
 node dist/cli/index.js export --out <new-file.json> [--db <path> | --url <url> --token <token>] [--scene <scene>]
 
 # Resumable locked Restore into an empty target store (SQLite <-> D1; verified locally up to 20,001 items)

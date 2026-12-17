@@ -5,6 +5,19 @@
   "description": "Self-hosted long-term AI memory server via MCP",
   "type": "module",
   "license": "MIT",
+  "files": [
+    "dist/",
+    "skills/ownbrain/SKILL.md",
+    "OWNBRAIN_PROTOCOL.md",
+    "README.md",
+    "README.vi.md",
+    "LICENSE",
+    "migrations/",
+    "deploy/",
+    "scripts/backup.sh",
+    "assets/",
+    ".env.example"
+  ],
   "bin": {
     "ownbrain": "./dist/cli/index.js"
   },

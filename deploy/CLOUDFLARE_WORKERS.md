@@ -84,4 +84,4 @@ Verify with `curl`:
 
 - **Workers Free:** 100,000 requests/day, 10 ms CPU/request, 128 MB RAM, 50 subrequests/invocation.
 - **D1 Free:** 500 MB/DB (5 GB/account), 5,000,000 rows read/day, 100,000 rows written/day, max 100 bound parameters/query (OwnBrain uses `json_each(?)` so 100-scene tokens use 1 bind parameter), max 50 bytes for `LIKE` (OwnBrain uses `INSTR(...)`).
-- **Rate Limiting:** configured via `[[ratelimits]]` (`AUTH_RATE_LIMITER`, 10 failed auth attempts / 60s per `CF-Connecting-IP`). Valid Bearer tokens bypass failure counting.
+- **Rate Limiting:** configured via `[[ratelimits]]` (`AUTH_RATE_LIMITER`, 10 failed auth attempts / 60s per `CF-Connecting-IP`). Valid Bearer tokens bypass failure counting; note that clients sharing the same outbound NAT/corporate proxy IP share one `CF-Connecting-IP` bucket, so pair public domains with Cloudflare Zero Trust Access at the edge.

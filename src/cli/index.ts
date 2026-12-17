@@ -215,15 +215,18 @@ export async function runCli(
     });
   }
 
-  if (command === "token") {
-    const { runTokenCommand } = await import("./token.js");
-    return runTokenCommand(leading.rest.slice(1), {
+  if (command === "token" || command === "init-admin") {
+    const tokenMod = await import("./token.js");
+    const deps = {
       io,
       messages,
       env,
       now,
       defaultDbPath: leading.db,
-    });
+    };
+    return command === "init-admin"
+      ? tokenMod.runInitAdminCommand(leading.rest.slice(1), deps)
+      : tokenMod.runTokenCommand(leading.rest.slice(1), deps);
   }
 
   io.stderr(`${formatMessage(messages.unknownCommand, { command })}\n`);

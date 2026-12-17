@@ -19,8 +19,13 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=builder /app/dist ./dist
 
-# Create private data directory owned by non-root user `node` with 0700 permissions.
-RUN mkdir -p /data && chown -R node:node /data /app && chmod 700 /data
+# Make CLI directly executable as `ownbrain` anywhere inside container / Dokploy Terminal,
+# and create private data directory owned by non-root user `node` with 0700 permissions.
+RUN chmod +x /app/dist/cli/index.js && \
+    ln -sf /app/dist/cli/index.js /usr/local/bin/ownbrain && \
+    mkdir -p /data && \
+    chown -R node:node /data /app && \
+    chmod 700 /data
 
 USER node
 

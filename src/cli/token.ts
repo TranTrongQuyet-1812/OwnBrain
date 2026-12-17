@@ -459,6 +459,101 @@ async function runTokenRevoke(
   }
 }
 
+export async function runInitAdminCommand(
+  args: string[],
+  deps: TokenCommandDeps,
+): Promise<number> {
+  const { io, messages, env, now, defaultDbPath } = deps;
+
+  let parsedArgs;
+  try {
+    parsedArgs = parseArgs({
+      args,
+      strict: true,
+      allowPositionals: false,
+      options: {
+        name: { type: "string" },
+        expires: { type: "string" },
+        db: { type: "string" },
+        lang: { type: "string" },
+        help: { type: "boolean", short: "h" },
+      },
+    });
+  } catch (err) {
+    writeLine(io.stderr, formatParseArgsError(err, messages));
+    return 1;
+  }
+
+  const values = parsedArgs.values;
+  if (values.help) {
+    writeLine(io.stdout, messages.initAdminUsage);
+    return 0;
+  }
+
+  const currentNow = now();
+  const nowMs = currentNow.getTime();
+  const tokenName = (values.name ?? "admin").trim() || "admin";
+
+  let expiresAt: string | null = null;
+  if (values.expires !== undefined) {
+    const resolved = parseExpiryValue(values.expires, currentNow);
+    if (resolved === null) {
+      writeLine(io.stderr, messages.invalidExpiryFormat);
+      return 1;
+    }
+    expiresAt = resolved;
+  }
+
+  const dbPath = resolveDbPath(values.db, defaultDbPath, env);
+  const adapter = new SQLiteAdapter(dbPath);
+  try {
+    await adapter.init();
+    const existingTokens = await adapter.listTokens();
+    const activeAdmin = existingTokens.find((tok) => {
+      if (tok.permissions !== "admin" || tok.revoked_at !== null) {
+        return false;
+      }
+      if (tok.expires_at === null) {
+        return true;
+      }
+      const expMs = Date.parse(tok.expires_at);
+      return !Number.isNaN(expMs) && expMs > nowMs;
+    });
+
+    if (activeAdmin) {
+      writeLine(
+        io.stderr,
+        formatMessage(messages.initAdminAlreadyExists, {
+          id: activeAdmin.id,
+          name: activeAdmin.name,
+        }),
+      );
+      return 1;
+    }
+
+    const created = await createDeviceToken(
+      adapter,
+      {
+        name: tokenName,
+        allowed_scenes: ["*"],
+        permissions: "admin",
+        expires_at: expiresAt,
+      },
+      { now: currentNow },
+    );
+
+    printCreatedToken(io.stdout, created.record, created.token, messages);
+    return 0;
+  } catch (err) {
+    if (handleTokenCreateError(err, "admin", io, messages)) {
+      return 1;
+    }
+    throw err;
+  } finally {
+    await adapter.close();
+  }
+}
+
 export async function runTokenCommand(
   args: string[],
   deps: TokenCommandDeps,

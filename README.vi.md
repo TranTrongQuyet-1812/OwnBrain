@@ -149,9 +149,11 @@ Chỉ cần làm phần này nếu bạn muốn máy ở nhà, máy công ty, m�
 
 1. **Tạo token quản trị (`admin`) đầu tiên** (OwnBrain không bao giờ tự tạo mật khẩu mặc định):
    ```bash
-   node dist/cli/index.js token create --name "home-admin" --scenes "*" --permissions admin
+   node dist/cli/index.js init-admin
+   # Hoặc đặt tên / thời hạn tùy chỉnh:
+   # node dist/cli/index.js token create --name "home-admin" --scenes "*" --permissions admin
    ```
-   Sao chép chuỗi `ob_...` hiện ra **duy nhất một lần** — server chỉ lưu mã băm SHA-256.
+   Sao chép chuỗi `ob_...` hiện ra **duy nhất một lần** — server chỉ lưu mã băm SHA-256. (`init-admin` tạo token admin vĩnh viễn tên `"admin"` và tự chặn nếu đã có admin đang hoạt động.)
 
 2. **Chạy server:**
    ```bash
@@ -185,7 +187,9 @@ Chỉ cần làm phần này nếu bạn muốn máy ở nhà, máy công ty, m�
   Dùng `docker-compose.tailscale.yml`. Xem chi tiết tại [deploy/VPS_DEPLOYMENT.md](deploy/VPS_DEPLOYMENT.md).
 - **Cách 2 — VPS + Cloudflare Tunnel (HTTPS công khai, không mở cổng tường lửa VPS):**
   Dùng `docker-compose.tunnel.yml` (tự bật `OWNBRAIN_PUBLIC=true`, đặt thêm `OWNBRAIN_PUBLIC_URL=https://<ten-mien-cua-ban>`). Xem [deploy/VPS_DEPLOYMENT.md](deploy/VPS_DEPLOYMENT.md).
-- **Cách 3 — Cloudflare Workers + D1 (Serverless, không cần thuê VPS):**
+- **Cách 3 — Container đơn sau Dokploy / Reverse Proxy / Cloudflare Tunnel có sẵn:**
+  Build trực tiếp từ `Dockerfile` (đã gắn sẵn lệnh `ownbrain` tại `/usr/local/bin/ownbrain`), mount volume `/data`, đặt `OWNBRAIN_HOST=0.0.0.0`, `OWNBRAIN_PUBLIC=true`, `OWNBRAIN_PUBLIC_URL=https://<ten-mien-cua-ban>`, rồi mở Terminal trong container/Dokploy gõ trực tiếp `ownbrain init-admin`, `ownbrain token list`, `ownbrain token revoke <token-id>`. Xem [deploy/VPS_DEPLOYMENT.md](deploy/VPS_DEPLOYMENT.md).
+- **Cách 4 — Cloudflare Workers + D1 (Serverless, không cần thuê VPS):**
   Dùng `wrangler.toml` và thư mục `migrations/`. Xem [deploy/CLOUDFLARE_WORKERS.md](deploy/CLOUDFLARE_WORKERS.md).
 
 ---
@@ -343,6 +347,7 @@ node dist/cli/index.js stdio [--db <đường-dẫn>]
 node dist/cli/index.js start [--host <địa-chỉ>] [--port <cổng>] [--public-url <https-url>]
 
 # Quản lý token thiết bị
+node dist/cli/index.js init-admin [--name <tên>] [--expires <4h|7d|ISO>] [--db <đường-dẫn>]
 node dist/cli/index.js token create --name <tên> --scenes <s1,s2> --permissions <read|read_write|admin> [--expires <4h|7d|ISO>] [--sql]
 node dist/cli/index.js token list
 node dist/cli/index.js token revoke <token-id>
@@ -353,7 +358,7 @@ node dist/cli/index.js init-client --client <antigravity|claude-code|cursor|all>
 # Sao lưu SQLite an toàn khi đang chạy WAL (mặc định giữ 14 bản gần nhất)
 node dist/cli/index.js backup [--db <đường-dẫn>] [--out <thư-mục>] [--keep 14]
 
-# Xuất file JSON di động (mở SQLite chỉ đọc hoặc gọi HTTP/D1, không ghi đè file có sẵn)
+# Xuất file JSON di động (mở SQLite chỉ đọc hoặc gọi HTTP/D1, không ghi đè file có sẵn; chọn --out trên ổ đĩa cục bộ ghi được)
 node dist/cli/index.js export --out <file-moi.json> [--db <đường-dẫn> | --url <url> --token <token>] [--scene <scene>]
 
 # Phục hồi (Restore) có khóa, tiếp tục sau gián đoạn và đối chiếu vào kho đích trống (SQLite <-> D1; đã kiểm cục bộ tới 20.001 mục)

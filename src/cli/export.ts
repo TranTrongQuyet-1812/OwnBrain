@@ -1,5 +1,7 @@
 import {
   chmodSync,
+  constants as fsConstants,
+  copyFileSync,
   existsSync,
   linkSync,
   mkdirSync,
@@ -35,6 +37,28 @@ export interface ExportCommandDeps {
   now: () => Date;
   defaultDbPath?: string;
   fetchImpl?: typeof fetch;
+}
+
+function publishStagedExportAtomically(
+  stagedPath: string,
+  outPath: string,
+): void {
+  try {
+    linkSync(stagedPath, outPath);
+    return;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EXDEV" || code === "ENOTSUP" || code === "ENOSYS") {
+      // Filesystems without hard-link support (e.g. some shared/network mounts) fall back to
+      // exclusive copy (`COPYFILE_EXCL`) so pre-existing output files are still never overwritten.
+      copyFileSync(stagedPath, outPath, fsConstants.COPYFILE_EXCL);
+      if (process.platform !== "win32") {
+        chmodSync(outPath, 0o600);
+      }
+      return;
+    }
+    throw err;
+  }
 }
 
 export async function runExportCommand(
@@ -238,8 +262,9 @@ export async function runExportCommand(
     activeCount = fp.active;
     supersededCount = fp.superseded;
 
-    // Atomic publish that fails with EEXIST if `outPath` appeared concurrently.
-    linkSync(stagedPath, outPath);
+    // Atomic publish that fails with EEXIST if `outPath` appeared concurrently
+    // (or falls back to exclusive copy on filesystems without hard-link support).
+    publishStagedExportAtomically(stagedPath, outPath);
   } catch (err) {
     const code =
       err && typeof err === "object" && "code" in err
@@ -251,7 +276,11 @@ export async function runExportCommand(
       );
       return 1;
     }
-    const detail = err instanceof Error ? err.message : String(err);
+    const baseDetail = err instanceof Error ? err.message : String(err);
+    const detail =
+      code === "EROFS" || code === "EACCES" || code === "EPERM" || code === "ENOTSUP"
+        ? `${baseDetail} — choose a writable local filesystem directory for --out (${dirname(outPath)}).`
+        : baseDetail;
     io.stderr(`${formatMessage(messages.exportVerifyFailed, { detail })}\n`);
     return 1;
   } finally {
