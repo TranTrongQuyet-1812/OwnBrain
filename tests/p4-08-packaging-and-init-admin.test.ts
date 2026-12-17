@@ -61,13 +61,13 @@ describe("P4-08 — Packaging allowlist, AI guide sync, export hard-link fallbac
   // ---------------------------------------------------------------------------
   // 1. Packaging hygiene: package.json allowlist, .gitignore, .dockerignore & npm pack
   // ---------------------------------------------------------------------------
-  it("Item 1: enforces strict npm 'files' allowlist (preserving private:true) and excludes exports, backups, SQLite WAL/SHM, internal docs, and tests", () => {
+  it("Item 1: enforces strict npm 'files' allowlist and excludes exports, backups, SQLite WAL/SHM, internal docs, and tests", () => {
     const pkg = JSON.parse(readRepo("package.json")) as {
       private?: boolean;
       files?: string[];
       bin?: Record<string, string>;
     };
-    expect(pkg.private).toBe(true);
+    expect(pkg.private).not.toBe(true);
     expect(Array.isArray(pkg.files)).toBe(true);
     for (const required of [
       "dist/**/*.js",

@@ -1,10 +1,32 @@
 {
   "name": "ownbrain",
   "version": "0.1.0",
-  "private": true,
-  "description": "Self-hosted long-term AI memory server via MCP",
+  "description": "Self-hosted, local-first long-term memory MCP server for AI coding agents (SQLite + Cloudflare D1)",
   "type": "module",
   "license": "MIT",
+  "author": "Tran Trong Quyet",
+  "homepage": "https://github.com/TranTrongQuyet-1812/OwnBrain#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TranTrongQuyet-1812/OwnBrain.git"
+  },
+  "bugs": {
+    "url": "https://github.com/TranTrongQuyet-1812/OwnBrain/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ai-memory",
+    "long-term-memory",
+    "sqlite",
+    "fts5",
+    "cloudflare-d1",
+    "cloudflare-workers",
+    "claude-code",
+    "cursor",
+    "antigravity",
+    "self-hosted"
+  ],
   "files": [
     "dist/**/*.js",
     "dist/**/*.d.ts",
@@ -24,7 +46,7 @@
     ".env.example"
   ],
   "bin": {
-    "ownbrain": "./dist/cli/index.js"
+    "ownbrain": "dist/cli/index.js"
   },
   "engines": {
     "node": ">=22.16.0 <23.0.0 || >=24.0.0"
@@ -32,7 +54,8 @@
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.core.json --noEmit",
-    "build": "tsc -p tsconfig.build.json"
+    "build": "tsc -p tsconfig.build.json",
+    "prepublishOnly": "npm run build"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261202.1",
